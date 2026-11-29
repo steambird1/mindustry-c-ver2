@@ -449,6 +449,12 @@ function eliminateDeadTemps(leaves, protectedNodes, reads) {
 		const target = tokens[index];
 		if (!target || target.startsWith('@')) continue;
 		if (target.startsWith('__mc_')) continue;
+		/*
+		`__error` is read by the GAME, not by the program: nothing in the mlog
+		ever reads it, so the dead-temp pass used to erase the very message
+		that reports a stack overflow (or a bad `memsp` address).
+		*/
+		if (target === '__error') continue;
 		if (!target.startsWith('__') && !target.includes('__tempsym')) continue;
 		if ((reads.get(target) ?? 0) > 0) continue;
 		leaf.content = '';

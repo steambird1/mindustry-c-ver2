@@ -1412,7 +1412,12 @@ export class Optimizer extends ASTVisitor {
 				long as there is memory to hold the target. Without any, there is
 				nothing for `getlink <p>_block` to find.
 				*/
-				if (noMemory && entry.used === true) {
+				/*
+				A NEAR pointer (`memsp_near`, `near int *p`) names a linked
+				building of its own. Stepping it never asks `getlink` for a
+				block of THIS program's memory, so it works without one.
+				*/
+				if (noMemory && entry.used === true && entry.symbol?.isNearPointer !== true) {
 					/*
 					A `remote` pointer is a different matter: it does not live
 					HERE. Its words are read out of the other processor (`read

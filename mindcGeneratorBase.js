@@ -125,6 +125,18 @@ function overflowHandlerOf(stackCheck) {
 	if (typeof stackCheck === 'string' && stackCheck.length > 0) {
 		return callHandlerOf(stackCheck);
 	}
+	if (stackCheck && typeof stackCheck === 'object'
+		&& typeof stackCheck.message === 'string') {
+		/*
+		A caller that is not the stack wants its own message: running off the
+		end of the configured memory from `memsp` is not a stack overflow and
+		saying so sends the reader looking in the wrong place.
+		*/
+		return [
+			InstructionBuilder.set('__error', `"${stackCheck.message}"`),
+			InstructionBuilder.stop()
+		];
+	}
 	if (stackCheck === false) {
 		/*
 		`#pragma stackcheck()`: the walker does not WATCH for overflow -- no
@@ -381,7 +393,17 @@ export class FunctionRegisterer {
 			first walked forward to a position that can hold all of it. The walk
 			lands on a stack overflow when no block is large enough.
 			*/
-			if (symbol.isNearPointer === true) {
+			/*
+			`near` on a POINTER variable describes the object it points at,
+			not the two-word save slot that holds the value. Forcing the slot
+			itself into one block is unnecessary -- and the padding that
+			`__nearFit` may add is runtime-dependent, while the frame rollback
+			uses a static total, so a near pointer slot could corrupt the frame.
+			Only near ARRAYS / STRUCTS (whose own storage is the object) need
+			the fit.
+			*/
+			if (symbol.isNearPointer === true
+				&& symbol.myType?.()?.kind !== 'pointer') {
 				const nearFit = this.getFunctionCall('__nearFit', new Map([
 					['__ptrblock', '__stackframe_block'],
 					['__ptrpos', '__stackframe_pos'],
@@ -446,18 +468,48 @@ export class FunctionRegisterer {
 		const outResetStackpos = () => {
 			return this.getFunctionStackReset(functionName);
 		};
+		/*
+		A POINTER parameter is read out of its save slot by the body
+		(`MemPointerRet`), but the caller delivers it into its REGISTER pair.
+		The frame allocation above only assigns the new slot's address; without
+		this copy the body reads the previous frame's contents -- usually 0,
+		which is block 0, the first link. Scalars do not need it: their value
+		stays in the register and the slot is only a save area.
+		*/
+		const outPointerParameterStorage = () => {
+			const out = new Instruction();
+			refFunction.stackSymbols.forEach(symbol => {
+				if (symbol.kind !== 'parameter') return;
+				const type = symbol.myType?.() ?? null;
+				if (!type || type.kind !== 'pointer') return;
+				if (symbol.usesNamePointer === true || symbol.forcedNamePointer === true
+					|| symbol.isRemote === true) return;
+				if (!needsSaveSlot(symbol)) return;
+				const name = symbol.getAssemblySymbol();
+				out.concat(this.memoryObject.outputPointerStorageOf(
+					`${name}.__pointer`, `${name}_block`));
+				out.concat(this.memoryObject.outputPointerForwardCall(
+					1, `${name}.__pointer`, this, false, false));
+				out.concat(writeAtAdvancedPointer(`${name}_pos`));
+			});
+			return out;
+		};
 
 		if (dynamicSetStackpos) {
 			const jumper = InstructionBuilder.jump('{set_stackpos_end}', 'equal', '__set_stackpos', 'false');
 			const terminate = InstructionBuilder.jump('{set_stackpos_term}', 'always');
 			heapPreparation.concat(jumper);
 			heapPreparation.concat(outSetStackpos());
+			heapPreparation.concat(outPointerParameterStorage());
 			heapPreparation.concat(terminate);
 			heapPreparation.concat(new InstructionReferrer(jumper, 'set_stackpos_end'));
 			heapPreparation.concat(outResetStackpos());
 			heapPreparation.concat(new InstructionReferrer(terminate, 'set_stackpos_term'));
 		} else if (setStackpos) {
-			if (!noRecursive) heapPreparation.concat(outSetStackpos());
+			if (!noRecursive) {
+				heapPreparation.concat(outSetStackpos());
+				heapPreparation.concat(outPointerParameterStorage());
+			}
 			else heapPreparation.concat(outInitDynamicStack());
 		} else {
 			heapPreparation.concat(outResetStackpos());
@@ -1398,7 +1450,28 @@ export class MemoryManager {
 	 * @param {string} variable 
 	 * @param {FunctionRegisterer} funcReg 
 	 */
-	outputPointerBackwardCall(step, variable, funcReg, doSet = true) {
+	outputPointerBackwardCall(step, variable, funcReg, doSet = true, isNear = false) {
+		/*
+		A NEAR pointer must not read the block chain to retreat: the building
+		it points into keeps user data in slots 0/1/2, not chain metadata.
+		Retreating is a plain subtraction inside that building.
+		*/
+		if (isNear) {
+			if (Number(step) === 0) {
+				return doSet ? new Instruction() : new Instruction([
+					InstructionBuilder.set('__ptrblock', variable + '_block'),
+					InstructionBuilder.set('__ptrpos', variable + '_pos')
+				]);
+			}
+			return doSet
+				? new Instruction([
+					InstructionBuilder.op('sub', variable + '_pos', variable + '_pos', step)
+				])
+				: new Instruction([
+					InstructionBuilder.set('__ptrblock', variable + '_block'),
+					InstructionBuilder.op('sub', '__ptrpos', variable + '_pos', step)
+				]);
+		}
 		const caller = funcReg.getFunctionCall('__pointerBackward', new Map([["__ptrpos", variable + '_pos'], ["__ptrblock", variable + '_block'], ["__step", step]]), this);
 		if (doSet) {
 			caller.concat(InstructionBuilder.set(variable + '_pos', "__ptrpos"));
@@ -1429,46 +1502,81 @@ export class MemoryManager {
 	 * 
 	 * @param {FunctionRegisterer} funcReg 
 	 */
-	outputMemcpyFunction(funcReg) {
-		funcReg.addFunction('__memcpy', new Instruction([
-			InstructionBuilder.getlink('__srcblock', '__srcblock'),							// 0
-			InstructionBuilder.getlink('__tgtblock', '__tgtblock'),							// 1
-
-			InstructionBuilder.jump('{0}', 'lessThanEq', '__remain', 0, [21]),				// 2
-			InstructionBuilder.read('__tmp', '__srcblock', '__srcpos'),						// 3
-			InstructionBuilder.write('__tmp', '__tgtblock', '__tgtpos'),					// 4
-			InstructionBuilder.read('__srcmax', '__srcblock', 2),							// 5
-			InstructionBuilder.op('sub', '__srcmax', '__srcmax', 1),						// 6
-			InstructionBuilder.op('add', '__srcpos', '__srcpos', 1),						// 7
-			InstructionBuilder.op('add', '__tgtpos', '__tgtpos', 1),						// 8
-			InstructionBuilder.jump('{0}', 'lessThan', '__srcpos', '__srcmax', [13]),		// 9
-			InstructionBuilder.read('__curb', '__srcblock', 1),								// 10
-			InstructionBuilder.getlink('__srcblock', '__curb'),								// 11
-			InstructionBuilder.set('__srcpos', this.reservedSize),							// 12
-			InstructionBuilder.read('__tgtmax', '__tgtblock', 2),							// 13
-			InstructionBuilder.op('sub', '__tgtmax', '__tgtmax', 1),						// 14
-			InstructionBuilder.jump('{0}', 'lessThan', '__tgtpos', '__tgtmax', [19]),		// 15
-			InstructionBuilder.read('__curb', '__tgtblock', 1),								// 16
-			InstructionBuilder.getlink('__tgtblock', '__curb'),								// 17
-			InstructionBuilder.set('__tgtpos', this.reservedSize),							// 18
-			InstructionBuilder.op('sub', '__remain', '__remain', 1),						// 19
-			InstructionBuilder.jump('{0}', 'always', null, null, [2])						// 20
-		]), null, [], true, false, true);
+	outputMemcpyFunction(funcReg, name = '__memcpy', srcNear = false, tgtNear = false) {
+		const body = new Instruction();
+		const loopBack = InstructionBuilder.jump('{memcpy_loop}', 'always');
+		const endTest = InstructionBuilder.jump('{memcpy_end}', 'lessThanEq', '__remain', 0);
+		body.concat(InstructionBuilder.getlink('__srcblock', '__srcblock'));
+		body.concat(InstructionBuilder.getlink('__tgtblock', '__tgtblock'));
+		body.concat(new InstructionReferrer(loopBack, 'memcpy_loop'));
+		body.concat(endTest);
+		body.concat(InstructionBuilder.read('__tmp', '__srcblock', '__srcpos'));
+		body.concat(InstructionBuilder.write('__tmp', '__tgtblock', '__tgtpos'));
+		body.concat(InstructionBuilder.op('add', '__srcpos', '__srcpos', 1));
+		body.concat(InstructionBuilder.op('add', '__tgtpos', '__tgtpos', 1));
+		/*
+		A NEAR pointer stays inside its own building: there is no chain to
+		follow and no capacity slot to read. An ordinary linked cell keeps
+		user data in slots 1/2, so walking it as a chain would read garbage --
+		that is what a `memsp_near` source/destination must not do.
+		*/
+		if (!srcNear) {
+			const srcDone = InstructionBuilder.jump('{memcpy_src_ok}', 'lessThan',
+				'__srcpos', '__srcmax');
+			body.concat(InstructionBuilder.read('__srcmax', '__srcblock', 2));
+			body.concat(InstructionBuilder.op('sub', '__srcmax', '__srcmax', 1));
+			body.concat(srcDone);
+			body.concat(InstructionBuilder.read('__curb', '__srcblock', 1));
+			body.concat(InstructionBuilder.getlink('__srcblock', '__curb'));
+			body.concat(InstructionBuilder.set('__srcpos', this.reservedSize));
+			body.concat(new InstructionReferrer(srcDone, 'memcpy_src_ok'));
+		}
+		if (!tgtNear) {
+			const tgtDone = InstructionBuilder.jump('{memcpy_tgt_ok}', 'lessThan',
+				'__tgtpos', '__tgtmax');
+			body.concat(InstructionBuilder.read('__tgtmax', '__tgtblock', 2));
+			body.concat(InstructionBuilder.op('sub', '__tgtmax', '__tgtmax', 1));
+			body.concat(tgtDone);
+			body.concat(InstructionBuilder.read('__curb', '__tgtblock', 1));
+			body.concat(InstructionBuilder.getlink('__tgtblock', '__curb'));
+			body.concat(InstructionBuilder.set('__tgtpos', this.reservedSize));
+			body.concat(new InstructionReferrer(tgtDone, 'memcpy_tgt_ok'));
+		}
+		body.concat(InstructionBuilder.op('sub', '__remain', '__remain', 1));
+		body.concat(loopBack);
+		body.concat(new InstructionReferrer(endTest, 'memcpy_end'));
+		funcReg.addFunction(name, body, null, [], true, false, true);
 	}
 
 	/**
 	 * 
-	 * @param {string} target 
-	 * @param {string} source 
+	 * @param {{block: string, pos: string}} target
+	 * @param {{block: string, pos: string}} source
 	 * @param {any} size 
 	 * @param {FunctionRegisterer} funcReg 
+	 * @param {boolean} [srcNear=false]
+	 * @param {boolean} [tgtNear=false]
 	 * @returns {Instruction}
 	 */
-	outputMemcpyCall(target, source, size, funcReg) {
-		const caller = funcReg.getFunctionCall('__memcpy', 
-			new Map([["__srcblock", source + '_block'], 
-				["__srcpos", source + '_pos'], ["__tgtblock", target + '_block'], 
-				["__tgtpos", target + '_pos'], ["__remain", size]]), this);
+	outputMemcpyCall(target, source, size, funcReg, srcNear = false, tgtNear = false) {
+		const name = srcNear && tgtNear ? '__memcpyNearNear'
+			: (srcNear ? '__memcpyNearFar' : (tgtNear ? '__memcpyFarNear' : '__memcpy'));
+		if (!funcReg.functionCollection.has(name)) {
+			this.outputMemcpyFunction(funcReg, name, srcNear, tgtNear);
+		}
+		/*
+		The `memcpy` builtin resolves its pointers (a building-backed one has
+		to hand over its `_id` register); internal copies such as struct
+		assignment still pass the register prefix itself.
+		*/
+		const operand = value => (typeof value === 'string')
+			? { block: `${value}_block`, pos: `${value}_pos` }
+			: value;
+		const src = operand(source), tgt = operand(target);
+		const caller = funcReg.getFunctionCall(name,
+			new Map([["__srcblock", src.block],
+				["__srcpos", src.pos], ["__tgtblock", tgt.block],
+				["__tgtpos", tgt.pos], ["__remain", size]]), this);
 		return caller;
 	}
 }

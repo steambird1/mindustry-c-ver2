@@ -13,12 +13,12 @@ const int writepos = 60;
 
 void work(device dev, content_t target) {
     const int result = sensor(dev, target);
-    int *writer = (int*)memsp(cell2_id, writepos);
+    int *writer = (int*)memsp_near(cell2_id, writepos);
     (*writer) = result;
 }
 
 void main() {
     work(vault1, @copper);
-    print(*(memsp(cell2_id, writepos)));
+    print(*(memsp_near(cell2_id, writepos)));
     printflush(message1);
 }

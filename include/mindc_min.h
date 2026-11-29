@@ -60,7 +60,10 @@ float pow(float arg0,float arg1);
 float abs(float arg0);
 float rand(float arg0);
 void memcpy(void* arg0,void* arg1,unsigned arg2);
+/* Flat address in the compiler's configured memory, starting at `arg0`. */
 void* memsp(device arg0,int arg1);
+/* Raw slot `arg1` of one linked building; stepping stays inside it. */
+void* memsp_near(device arg0,int arg1);
 
 pdlist_t pdcreate(int size);
 null_t pdread(pdlist_t pdlist, int pos);

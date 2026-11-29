@@ -390,7 +390,7 @@ export function pointerStep(glob, pointer, step, isNear = false, backward = fals
 	if (!backward) {
 		return glob.memory.outputPointerForwardCall(step, pointer, glob.funcReg, false, true, isNear);
 	}
-	return glob.memory.outputPointerBackwardCall(step, pointer, glob.funcReg, true);
+	return glob.memory.outputPointerBackwardCall(step, pointer, glob.funcReg, true, isNear);
 }
 
 /**
@@ -561,7 +561,14 @@ function referenceRead(glob, ref, target, width) {
 	const building = ref.blockIsBuilding
 		? (ref.buildingAlias ?? `${ref.name}_block`)
 		: (ref.buildingAlias ?? ref.blockAlias ?? null);
-	return readThrough(glob, ref.name, target, width, ref.isNear, building);
+	/*
+	`MemPointerRet` names the ADDRESS OF A POINTER SLOT. The slot lives in the
+	frame (or another memory block) and may straddle a block boundary; the
+	near flag on the pointer VALUE says the POINTEE is near, not the slot.
+	Stepping the slot must therefore always use the block chain.
+	*/
+	const slotNear = (ref instanceof MemPointerRet) ? false : ref.isNear;
+	return readThrough(glob, ref.name, target, width, slotNear, building);
 }
 
 /**
@@ -585,7 +592,9 @@ function referenceWrite(glob, ref, value, width, valueBlock = null) {
 	const building = ref.blockIsBuilding
 		? (ref.buildingAlias ?? `${ref.name}_block`)
 		: (ref.buildingAlias ?? ref.blockAlias ?? null);
-	return writeThrough(glob, ref.name, value, width, ref.isNear, building, valueBlock);
+	// See `referenceRead`: the slot is an address, not the near pointee.
+	const slotNear = (ref instanceof MemPointerRet) ? false : ref.isNear;
+	return writeThrough(glob, ref.name, value, width, slotNear, building, valueBlock);
 }
 
 /**
@@ -1540,6 +1549,17 @@ export class MemPointerRet extends PointerRet {
 					value.buildingAlias ?? `${value.name}_block`, idName));
 				valueBlock = idName;
 			}
+		} else {
+			/*
+			An ordinary pointer slot holds NUMBERS. A building-backed value
+			(`&g[0]` on a fixed array) keeps the building itself in `_block`
+			while it is a register, so it has to be serialized before it is
+			written to memory -- exactly what `RefPointerRet.set` does for a
+			pointer variable. Without this, the slot held the building object,
+			which memory cannot store, and reading it back produced block 0
+			(the first link, usually `message1`).
+			*/
+			valueBlock = value.storageBlockName();
 		}
 		return new RefPointerRet(glob,
 			[...writeInstructions,
@@ -3571,8 +3591,8 @@ export function ensureArrayAccessHelper(glob, array, kind) {
  *
  * A pointer is `X_block` / `X_pos`, and `_block` has to be a number: pointers
  * are stored in memory (that is how the block chain works) and memory only
- * holds numbers. `memsp` however is handed a building, so the link index has
- * to be looked up at run time -- by walking the links and comparing with
+ * holds numbers. `memsp_near` however is handed a building, so the link index
+ * has to be looked up at run time -- by walking the links and comparing with
  * `strictEqual`, which is the only comparison that also looks at the type and
  * therefore tells `null` apart from `0`.
  *
@@ -3607,6 +3627,28 @@ export function ensureMemspHelper(glob) {
 	*/
 	body.concat(InstructionBuilder.set('__memsp_ret', '__memsp_i'));
 	reg.addFunction(key, body, null, [], true, false, true);
+	return key;
+}
+
+/**
+ * Build (once) the walk that turns `memsp(bank, addr)` into a real
+ * `(block, offset)` pair.
+ *
+ * It is `__pointerForward` with a target of its own (`__mp`), so it can carry
+ * a message about `memsp` rather than about the stack. The chain is the same
+ * one the memory manager builds: slot 1 is the next block, slot 2 its
+ * capacity, and the usable area starts at `reservedSize`.
+ *
+ * @param {Globals} glob
+ * @returns {string?} the function name
+ */
+export function ensureMemspForward(glob) {
+	const reg = glob?.funcReg;
+	if (!reg) return null;
+	const key = '__memspForward';
+	if (reg.functionCollection.has(key)) return key;
+	glob.memory.outputPointerForwardFunction(reg, key, '__mp', true,
+		{ message: 'memsp address out of range' });
 	return key;
 }
 
@@ -6299,6 +6341,15 @@ function buildRet(glob, inst, type, width, throughPointer, temporary, relevant) 
 			? fixedStorageBuildingAlias(glob, relevant) : null;
 		const ret = new RefPointerRet(glob, inst.instructions, inst.instructionReturn,
 			type, temporary, alias, false);
+		/*
+		`near` lives on the pointer TYPE here (`memsp_near` returns
+		`near* void`), so every value of that type has to keep stepping as an
+		offset. The generator's legacy Instruction path does not read the type,
+		which used to leave the flag behind and send `p[i]` through the block
+		chain.
+		*/
+		ret.setAttribute('isNearPointer', type?.isNear?.() === true
+			|| inst.getAttribute?.('isNearPointer') === true);
 		/*
 		A shared pointer normally keeps its building in `_block`, even when it
 		passes through the legacy Instruction path.

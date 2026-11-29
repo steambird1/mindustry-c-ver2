@@ -21,7 +21,7 @@ import { Instruction, InstructionBuilder, InstructionReferrer, MemoryBlock, Memo
 import { findRecursiveFunctions } from "./mindcBase.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
-import { ensureMemspHelper, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
+import { ensureMemspHelper, ensureMemspForward, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
 	RemoteStructPointerRet,
 	NameArrayRet, ArrayHandleRet, ensureArrayHandle, arrayLengthOfType, componentCountOf, isFlatComponentType, CATEGORY_ALIASES, Globals, VariableRet, ImmediateRet, BasicRet, IntRet, BitfieldRet, BoolRet, FloatRet, ContentRet, packHandle, resliceHandle, HANDLE_MASK, HANDLE_FIELD_BITS, HANDLE_LENGTH_MASK, HANDLE_LENGTH_SHIFT, HANDLE_OFFSET_MASK,
 	isNamePointerType, registerElementLayoutOf, structStorageLeafPathsOf, packedStructLookupCompatible,
@@ -204,13 +204,13 @@ export class CodeGenerator extends ASTVisitor {
 				result.concat(this.memory.outputLinkInitializer());	
 			}
 			/*
-			`memsp` needs the link INDEX of a building. For one that is named
-			directly (`auto device cell2;`) that number never changes, so find
-			it here, together with the memory blocks, instead of on every call.
+			`memsp_near` needs the link INDEX of a building. For one that is
+			named directly (`auto device cell2;`) that number never changes, so
+			find it here, together with the memory blocks, instead of on every
+			call.
 			*/
 			this._memspDevices = this.collectMemspDevices(ast);
-			// DBG
-						this._memspDevices.forEach(name => {
+			this._memspDevices.forEach(name => {
 				const symbol = this.semantic.globalScope?.lookup?.(name) ?? null;
 				if (!symbol || !symbol.isAutoDevice) return;
 				result.concat(this.outputDeviceLinkScan(symbol));
@@ -4127,9 +4127,22 @@ export class CodeGenerator extends ASTVisitor {
 						were built from.
 						*/
 						const sharedTarget = isSharedPointerType(symbol.myType?.());
+						/*
+						A POINTER symbol living in memory (a recursive local, a
+						volatile pointer) stores through `MemPointerRet.set`.
+						The bare register name has lost the value's
+						`buildingAlias`, so a building-backed `&a[i]` would be
+						written as the BUILDING instead of `a_id` -- memory
+						holds numbers, and the slot then reads back as block 0.
+						Keep the Ret object for pointers so the serialization
+						still knows which building it is.
+						*/
+						const keepsPointerValue = symbol.myType?.()?.kind === 'pointer'
+							&& evaluation instanceof PointerRet
+							&& evaluation.blockIsBuilding === true;
 						finalize.concat(this.writeSymbol(symbol,
-							(isNamePacket || isRemotePointer || sharedTarget) ? evaluation
-								: (evaluation.instructionReturn ?? 'null'),
+							(isNamePacket || isRemotePointer || sharedTarget || keepsPointerValue)
+								? evaluation : (evaluation.instructionReturn ?? 'null'),
 							node.initializer));
 					}
 				} else if (evaluation instanceof PointerRet && evaluation.blockIsBuilding) {
@@ -4641,7 +4654,7 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
-	 * Which `auto device` names are handed to `memsp` as a plain name.
+	 * Which `auto device` names are handed to `memsp_near` as a plain name.
 	 *
 	 * Their link index can be found ONCE while the memory blocks are being
 	 * bound at the start of the program, instead of on every single call.
@@ -4655,7 +4668,8 @@ export class CodeGenerator extends ASTVisitor {
 		const walk = n => {
 			if (!n || typeof n !== 'object' || seen.has(n)) return;
 			seen.add(n);
-			if (['FunctionCall', 'BuiltinCall'].includes(n.type) && n.functionName === 'memsp'
+			if (['FunctionCall', 'BuiltinCall'].includes(n.type)
+				&& n.functionName === 'memsp_near'
 				&& n.arguments && n.arguments[0]
 				&& n.arguments[0].type === 'Identifier') {
 				found.add(n.arguments[0].name);
@@ -4684,7 +4698,319 @@ export class CodeGenerator extends ASTVisitor {
 		if (!this._memspDevices.has(node.name)) return null;
 		const symbol = this.currentScope?.lookup?.(node.name) ?? null;
 		if (!symbol || !symbol.isAutoDevice) return null;
+		/*
+		Only the GLOBAL declaration is scanned at start-up. A function-local
+		`auto device` resolves to the same link at run time, but it has no
+		`__linkid` register: returning one here used to hand `memsp_near` an
+		uninitialised block number, and the write landed in an unrelated
+		building. The runtime helper handles the local case correctly.
+		*/
+		if (this.semantic.globalScope?.lookup?.(node.name) !== symbol) return null;
 		return `${symbol.getAssemblySymbol()}__linkid`;
+	}
+
+	/**
+	 * The global `auto device` symbol `node` names, or null.
+	 *
+	 * @param {ASTNode} node
+	 * @returns {SymbolEntry?}
+	 */
+	staticAutoDeviceOf(node) {
+		if (!node || node.type !== 'Identifier') return null;
+		const symbol = this.currentScope?.lookup?.(node.name) ?? null;
+		if (!symbol || symbol.isAutoDevice !== true) return null;
+		if (this.semantic.globalScope?.lookup?.(node.name) !== symbol) return null;
+		return symbol;
+	}
+
+	/**
+	 * The configured memory block `node` names, or null.
+	 *
+	 * @param {ASTNode} node
+	 * @returns {{index: number, block: {name: string, size: number}}?}
+	 */
+	configuredMemoryBlockOf(node) {
+		const symbol = this.staticAutoDeviceOf(node);
+		if (!symbol) return null;
+		const blocks = this.memory?.memoryBlocks ?? [];
+		const index = blocks.findIndex(block => block.name === node.name);
+		return index < 0 ? null : { index, block: blocks[index] };
+	}
+
+	/**
+	 * `memsp_near(cell, pos)`: a pointer into ONE linked building at its raw
+	 * slot `pos`.
+	 *
+	 * The value is a near pointer, so `p[i]` / `p++` only add to the offset.
+	 * Without that flag they would go through `__pointerForward`, which reads
+	 * slots 1 and 2 as the block chain -- and an ordinary linked cell holds
+	 * user data there, not metadata.
+	 *
+	 * @param {ASTNode} ast
+	 * @returns {Instruction}
+	 */
+	emitMemspNear(ast) {
+		if (!ast.arguments || ast.arguments.length !== 2) {
+			throw new InternalGenerationFailure('memsp_near() needs a device and a position', ast);
+		}
+		const result = new Instruction();
+		const returner = this.getTempVariable();
+		const returningSymbol = this.getTempSymbol(this.semantic.getTypeInfo('near* void'));
+		returningSymbol.isNearPointer = true;
+		/*
+		A pointer is `X_block` / `X_pos` and `_block` must be a NUMBER: pointers
+		are stored in memory, which only holds numbers. The building itself is
+		an object, so it is turned into its link index first.
+		*/
+		const direct = this.staticDeviceLinkId(ast.arguments[0]);
+		if (direct) {
+			result.concat(InstructionBuilder.set(`${returner}_block`, direct));
+		} else {
+			const blockRef = this.visitAndRead(ast.arguments[0]);
+			result.concat(blockRef);
+			const helper = ensureMemspHelper(this.glob);
+			if (!helper) throw new InternalGenerationFailure('memsp_near(): no memory helper', ast);
+			result.concat(this.functionManagement.getFunctionCall(helper,
+				new Map([['__memsp_dev', blockRef.instructionReturn]]), this.memory));
+			result.concat(InstructionBuilder.set(`${returner}_block`, '__memsp_ret'));
+		}
+		// After the call, so that the helper cannot clobber it
+		const posRef = this.visitAndRead(ast.arguments[1]);
+		result.concat(posRef);
+		const literalPos = this.literalAddressOf(posRef);
+		if (literalPos !== null && literalPos < 0) {
+			this.addError(`memsp_near(): the slot must not be negative (got ${literalPos})`,
+				ast.arguments[1]?.location ?? ast.location);
+			return new Instruction();
+		}
+		result.concat(InstructionBuilder.set(`${returner}_pos`, posRef.instructionReturn));
+		result.concat(this.writeSymbol(returningSymbol, returner));
+		result.instructionReturn = returningSymbol.getAssemblySymbol();
+		result.setAttribute('isPointer', true);
+		result.setAttribute('isNearPointer', true);
+		return result;
+	}
+
+	/**
+	 * `memsp(bank, addr)`: a FAR pointer into the compiler's flat memory space,
+	 * starting at the configured block `bank`. `addr = 0` is that block's first
+	 * usable slot; later addresses continue into the following blocks.
+	 *
+	 * @param {ASTNode} ast
+	 * @returns {Instruction}
+	 */
+	emitMemspFar(ast) {
+		if (!ast.arguments || ast.arguments.length !== 2) {
+			throw new InternalGenerationFailure('memsp() needs a memory block and an address', ast);
+		}
+		const blocks = this.memory?.memoryBlocks ?? [];
+		if (blocks.length === 0) {
+			this.addError('memsp() needs at least one configured memory block: link a '
+				+ 'memory cell, or use memsp_near() for a building of its own', ast.location);
+			return new Instruction();
+		}
+		const result = new Instruction();
+		const returner = this.getTempVariable();
+		const returningSymbol = this.getTempSymbol(this.semantic.getTypeInfo('void*'));
+		const configured = this.configuredMemoryBlockOf(ast.arguments[0]);
+		if (!configured && this.staticAutoDeviceOf(ast.arguments[0])) {
+			this.addError(`memsp() starts from a configured memory block, but `
+				+ `'${ast.arguments[0].name}' is not one of: ${blocks.map(block => block.name).join(', ')}. `
+				+ `Use memsp_near() for a raw slot in an arbitrary linked building.`,
+				ast.arguments[0].location ?? ast.location);
+			return new Instruction();
+		}
+
+		let blockOperand = null;
+		if (configured) {
+			blockOperand = `${configured.block.name}_id`;
+		} else {
+			const blockRef = this.visitAndRead(ast.arguments[0]);
+			result.concat(blockRef);
+			const helper = ensureMemspHelper(this.glob);
+			if (!helper) throw new InternalGenerationFailure('memsp(): no memory helper', ast);
+			result.concat(this.functionManagement.getFunctionCall(helper,
+				new Map([['__memsp_dev', blockRef.instructionReturn]]), this.memory));
+			/*
+			The chain metadata only exists for configured blocks, so anything
+			else must be refused before the walk reads slot 1/2 of a user cell.
+			*/
+			result.concat(InstructionBuilder.set(`${returner}_block`, '__memsp_ret'));
+			blockOperand = `${returner}_block`;
+			result.concat(this.emitMemspBlockCheck(blockOperand, blocks));
+		}
+
+		// After any helper call, so that it cannot clobber the address.
+		const addrRef = this.visitAndRead(ast.arguments[1]);
+		result.concat(addrRef);
+		const literal = this.literalAddressOf(addrRef);
+		if (literal !== null) {
+			if (literal < 0) {
+				this.addError(`memsp(): the address must not be negative (got ${literal})`,
+					ast.arguments[1]?.location ?? ast.location);
+				return new Instruction();
+			}
+			if (configured) {
+				const landing = this.flatMemspLanding(configured.index, literal, blocks);
+				if (!landing) {
+					this.addError(`memsp(): address ${literal} is past the end of the `
+						+ `configured memory (${blocks.map(block => block.name).join(', ')})`,
+						ast.arguments[1]?.location ?? ast.location);
+					return new Instruction();
+				}
+				const target = blocks[landing.index];
+				result.concat(InstructionBuilder.set(`${returner}_block`, `${target.name}_id`));
+				result.concat(InstructionBuilder.set(`${returner}_pos`, String(landing.pos)));
+				result.concat(this.writeSymbol(returningSymbol, returner));
+				result.instructionReturn = returningSymbol.getAssemblySymbol();
+				result.setAttribute('isPointer', true);
+				return result;
+			}
+			// A dynamic starting block still needs the runtime walk.
+			result.concat(InstructionBuilder.set(`${returner}_block`, blockOperand));
+			result.concat(InstructionBuilder.set(`${returner}_pos`,
+				String(this.memory.reservedSize)));
+			result.concat(this.emitMemspForward(returner, String(literal)));
+		} else {
+			/*
+			`__pointerForward` treats a negative step as "do nothing", which
+			would silently turn `memsp(bank, i - 1)` into `memsp(bank, 0)`.
+			*/
+			const ok = InstructionBuilder.jump('{memsp_addr_ok}', 'greaterThanEq',
+				addrRef.instructionReturn, 0);
+			result.concat(ok);
+			result.concat(InstructionBuilder.set('__error', '"memsp: negative address"'));
+			result.concat(InstructionBuilder.stop());
+			result.concat(new InstructionReferrer(ok, 'memsp_addr_ok'));
+			result.concat(InstructionBuilder.set(`${returner}_block`, blockOperand));
+			result.concat(InstructionBuilder.set(`${returner}_pos`,
+				String(this.memory.reservedSize)));
+			result.concat(this.emitMemspForward(returner, addrRef.instructionReturn));
+		}
+		result.concat(this.writeSymbol(returningSymbol, returner));
+		result.instructionReturn = returningSymbol.getAssemblySymbol();
+		result.setAttribute('isPointer', true);
+		return result;
+	}
+
+	/**
+	 * Emit `jump ok equal <operand> bankN_id` for every configured block, with
+	 * an `__error` path when none matches.
+	 *
+	 * @param {string} operand
+	 * @param {{name: string}[]} blocks
+	 * @returns {Instruction}
+	 */
+	emitMemspBlockCheck(operand, blocks) {
+		const result = new Instruction();
+		const jumps = blocks.map(block =>
+			InstructionBuilder.jump('{memsp_block_ok}', 'equal', operand, `${block.name}_id`));
+		jumps.forEach(jump => result.concat(jump));
+		result.concat(InstructionBuilder.set('__error', '"memsp: not a configured memory block"'));
+		result.concat(InstructionBuilder.stop());
+		jumps.forEach(jump => result.concat(new InstructionReferrer(jump, 'memsp_block_ok')));
+		return result;
+	}
+
+	/**
+	 * Walk the pointer's own block chain by `step`, with a message that names
+	 * `memsp` rather than the stack.
+	 *
+	 * @param {string} pointer `X_block` / `X_pos` registers
+	 * @param {string} step
+	 * @returns {Instruction}
+	 */
+	emitMemspForward(pointer, step) {
+		const result = new Instruction();
+		const helper = ensureMemspForward(this.glob);
+		if (!helper) throw new InternalGenerationFailure('memsp(): no forward helper');
+		result.concat(this.functionManagement.getFunctionCall(helper, new Map([
+			['__mpblock', `${pointer}_block`],
+			['__mppos', `${pointer}_pos`],
+			['__step', step]
+		]), this.memory));
+		result.concat(InstructionBuilder.set(`${pointer}_block`, '__mpblock'));
+		result.concat(InstructionBuilder.set(`${pointer}_pos`, '__mppos'));
+		return result;
+	}
+
+	/**
+	 * Map a flat address (relative to `startIndex`'s usable area) onto a
+	 * configured block and a raw slot inside it.
+	 *
+	 * @param {number} startIndex
+	 * @param {number} address
+	 * @param {{name: string, size: number}[]} blocks
+	 * @returns {{index: number, pos: number}?}
+	 */
+	flatMemspLanding(startIndex, address, blocks) {
+		const reserved = this.memory?.reservedSize ?? 4;
+		let remain = address;
+		for (let i = startIndex; i < blocks.length; i++) {
+			const usable = Number(blocks[i].size) - reserved;
+			if (!Number.isFinite(usable) || usable <= 0) continue;
+			if (remain < usable) return { index: i, pos: remain + reserved };
+			remain -= usable;
+		}
+		return null;
+	}
+
+	/**
+	 * The numeric value an already-generated operand carries, when it is a
+	 * literal with no instructions behind it.
+	 *
+	 * @param {Instruction|import('./mindcInfrastructure.js').VariableRet} value
+	 * @returns {number?}
+	 */
+	literalAddressOf(value) {
+		if (!value) return null;
+		if ((value.instructions?.length ?? 0) > 0) return null;
+		const text = String(value.instructionReturn ?? value.name ?? '').trim();
+		if (!/^-?\d+(?:\.0+)?$/.test(text)) return null;
+		return Number(text);
+	}
+
+	/**
+	 * Whether a `memcpy`-style argument is a near pointer.
+	 *
+	 * @param {ASTNode?} node
+	 * @param {any} [value]
+	 * @returns {boolean}
+	 */
+	isNearPointerExpression(node, value = null) {
+		const type = node?.dataType ?? null;
+		if (type && type.isTypeInfo && type.kind === 'pointer'
+			&& type.isNear?.() === true) {
+			return true;
+		}
+		return value?.getAttribute?.('isNearPointer') === true;
+	}
+
+	/**
+	 * The `(block operand, position register)` pair `memcpy` has to hand its
+	 * helper.
+	 *
+	 * A building-backed pointer (`&arr[i]` on a fixed array) keeps the
+	 * BUILDING in `_block`; the helper starts with `getlink`, so handing it
+	 * the building would ask `getlink` for a link index it never had. The
+	 * pointer's own storage name converts it (`bank1` -> `bank1_id`), exactly
+	 * as storing the pointer into memory does.
+	 *
+	 * @param {any} value
+	 * @param {ASTNode?} node
+	 * @returns {{block: string, pos: string}}
+	 */
+	memcpyPointerOperand(value, node) {
+		const type = node?.dataType ?? null;
+		const pointer = ExportRet(this.glob, value, type);
+		if (pointer instanceof PointerRet) {
+			return {
+				block: pointer.storageBlockName(),
+				pos: `${pointer.name}_pos`
+			};
+		}
+		const name = value?.instructionReturn ?? value?.name ?? 'null';
+		return { block: `${name}_block`, pos: `${name}_pos` };
 	}
 
 	/**
@@ -6251,7 +6577,8 @@ export class CodeGenerator extends ASTVisitor {
 				if (asPointer) {
 					result.concat(node.operator === '++'
 						? this.memory.outputPointerForwardCall(1, result.instructionReturn, this.functionManagement, false, true, result.getAttribute('isNearPointer'))
-						: this.memory.outputPointerBackwardCall(1, result.instructionReturn, this.functionManagement, false, true));
+						: this.memory.outputPointerBackwardCall(1, result.instructionReturn,
+							this.functionManagement, true, result.getAttribute('isNearPointer')));
 					if (node.argument.type !== 'Identifier') {
 						result.concat(this.processLValGetter(node.argument)
 							.replace('pointer_block_entry', `${result.instructionReturn}_block`)
@@ -7580,6 +7907,17 @@ export class CodeGenerator extends ASTVisitor {
 				}
 				return this.resolveMemberExpression(left);
 			}
+			/*
+			`((int*)memsp_near(cell, 4))[1]` / `((int*)&x)[0]`: the cast VALUE
+			is the address, so it is a perfectly good base for a subscript or a
+			`.` access. The old fallback handed back a `null` immediate, which
+			made the subscript read/write through `null_block` / `null_pos`.
+			*/
+			case 'CastExpression': {
+				const castValue = ExportRet(glob, this.visitAndRead(left), left.dataType);
+				if (castValue instanceof PointerRet) return castValue;
+				return new ImmediateRet(glob, 'null', left.dataType);
+			}
 			case 'UnaryExpression': {
 				if (left.getAttribute('isDereference')) {
 					// *p : the address IS the value of p
@@ -7896,7 +8234,14 @@ export class CodeGenerator extends ASTVisitor {
 		// `get()` + `materialize()`: the argument ends up in a temporary symbol of
 		// its own, so that evaluating the *next* argument (which may call a function,
 		// possibly this very one) cannot clobber it.
-		const value = (slice || conditionalHandle) ? null : argument.get().materialize();
+		/*
+		Keep the ORIGINAL value as well as the materialized one: `materialize`
+		copies into a fresh temporary and drops `buildingAlias` /
+		`blockIsBuilding`, which is exactly the fact a memory-resident pointer
+		parameter needs in order to serialize `bank1` to `bank1_id`.
+		*/
+		const rawValue = (slice || conditionalHandle) ? null : argument.get();
+		const value = rawValue ? rawValue.materialize() : null;
 		/*
 		An array handed to a parameter that takes NAMES: store the NAME of every
 		element (see NameArrayRet). This is what makes an access inside the
@@ -8173,8 +8518,42 @@ export class CodeGenerator extends ASTVisitor {
 			return valueClassOf(glob, slotType).create(glob,
 				[InstructionBuilder.set(slotName, value.name)], slotName, slotType, false);
 		}
-		// Reusing the storage the argument already owns is free and avoids a copy
-		let delivery = value.rename(slotName);
+		/*
+		A POINTER parameter that lives in the callee's memory (a recursive
+		function, or a volatile parameter) is read back from its save slot, so
+		what travels has to be the NUMBER a memory cell can hold. A
+		building-backed value (`&g[0]` on a fixed array) keeps the building
+		OBJECT in `_block` while it is a register; handing that to the callee
+		and copying it into the slot wrote a building into memory, where it
+		reads back as 0 (block 0 = the first link, usually `message1`).
+		Serialize it here, where the value's own alias is still known.
+		*/
+		const memoryResidentPointer = paramSymbol?.accessThroughPointer === true
+			&& slotType?.kind === 'pointer'
+			&& !isSharedPointerType(slotType)
+			&& value instanceof RefPointerRet;
+		let delivery;
+		if (memoryResidentPointer) {
+			/*
+			A building-backed value that was copied into a temporary no longer
+			remembers its building there, so ask the ORIGINAL Ret. A numeric
+			value's `_block` is already the number memory wants.
+			*/
+			const blockOperand = (rawValue instanceof PointerRet && rawValue.blockIsBuilding)
+				? rawValue.storageBlockName()
+				: value.storageBlockName();
+			delivery = new RefPointerRet(glob, [
+				value.instructions,
+				InstructionBuilder.set(`${slotName}_block`, blockOperand),
+				InstructionBuilder.set(`${slotName}_pos`, `${value.name}_pos`)
+			], slotName, slotType, false);
+			if (paramSymbol?.isNearPointer === true) {
+				delivery.setAttribute('isNearPointer', true);
+			}
+		} else {
+			// Reusing the storage the argument already owns is free and avoids a copy
+			delivery = value.rename(slotName);
+		}
 		if (slotType && value.type && !this.semantic.isSameType(slotType, value.type)) {
 			// Types differ enough to require an explicit conversion
 			delivery.concat(this.copyObject(slotName, slotName, slotType, value.type));
@@ -9180,40 +9559,16 @@ export class CodeGenerator extends ASTVisitor {
 				result.concat(targetSpace);
 				result.concat(sourceSpace);
 				result.concat(sizeValue);
-				result.concat(this.memory.outputMemcpyCall(targetSpace.instructionReturn, 
-					sourceSpace.instructionReturn, sizeValue.instructionReturn, this.functionManagement));
+				result.concat(this.memory.outputMemcpyCall(
+					this.memcpyPointerOperand(targetSpace, ast.arguments[0]),
+					this.memcpyPointerOperand(sourceSpace, ast.arguments[1]),
+					sizeValue.instructionReturn, this.functionManagement,
+					this.isNearPointerExpression(ast.arguments[1], sourceSpace),
+					this.isNearPointerExpression(ast.arguments[0], targetSpace)));
 				return result;
 			},
-			memsp: ast => {
-				let result = new Instruction();
-				const returner = this.getTempVariable();
-				const returningSymbol = this.getTempSymbol(this.semantic.getTypeInfo('void*'));
-				/*
-				A pointer is `X_block` / `X_pos` and `_block` must be a NUMBER,
-				because pointers end up in memory (and memory only holds
-				numbers). The building itself is an object, so it has to be
-				turned into its link index first.
-				*/
-				const direct = this.staticDeviceLinkId(ast.arguments[0]);
-				if (direct) {
-					result.concat(InstructionBuilder.set(`${returner}_block`, direct));
-				} else {
-					const blockRef = this.visitAndRead(ast.arguments[0]);
-					result.concat(blockRef);
-					const helper = ensureMemspHelper(this.glob);
-					result.concat(this.functionManagement.getFunctionCall(helper,
-						new Map([['__memsp_dev', blockRef.instructionReturn]]), this.memory));
-					result.concat(InstructionBuilder.set(`${returner}_block`, '__memsp_ret'));
-				}
-				// After the call, so that the helper cannot clobber it
-				const posRef = this.visitAndRead(ast.arguments[1]);
-				result.concat(posRef);
-				result.concat(InstructionBuilder.set(`${returner}_pos`, posRef.instructionReturn));
-				result.concat(this.writeSymbol(returningSymbol, returner));
-				result.instructionReturn = returningSymbol.getAssemblySymbol();
-				result.setAttribute('isPointer', true);
-				return result;
-			},
+			memsp: ast => this.emitMemspFar(ast),
+			memsp_near: ast => this.emitMemspNear(ast),
 			/*
 			`vecalias(&a, b)`: the binding of Phase 5, written as an intrinsic.
 			The `&` has already been turned into a one-word NAME pointer to the

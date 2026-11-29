@@ -13,8 +13,8 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **321 passed, 0 failed**（250 shape assertions, 1431 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
-| `node ..\tools\negative.mjs` | `negative/` | **125 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
+| `node ..\tools\check.mjs` | `check/` | **334 passed, 0 failed**（252 shape assertions, 1496 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\negative.mjs` | `negative/` | **129 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **14 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
 | `node ..\tools\runall.mjs` | 14 个目录：`suite/` `mem/` `arr/` `arr2/` `ptr2/` `stack/` `tests/` `uc/` `cases/` `exttests/` `hdr/` `t/` `big/` `u/` | **267/275**（8 个已知坏例以 KNOWN-GAP 如实上报，不算失败） | 能编译、能跑完不崩；带 `EXPECT:` 的还比对输出 |
@@ -104,7 +104,7 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 
 ## check/ 的编号约定
 
-`check/` 用 `tNN_主题.c` 命名，**编号 1–308 已用满，没有空号**，下一个用例是 `t309`。
+`check/` 用 `tNN_主题.c` 命名，**编号 1–321 已用满，没有空号**，下一个用例是 `t322`。
 另有 13 个不带编号的（`m1`–`m3`、`n1`–`n2`、`rw1`–`rw2`、`seq1`、`memsp2`–`memsp3`），
 它们早于编号制，保留原名。
 
@@ -153,7 +153,10 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 | `t64`–`t67` | 内容数组转换、`embedded` 辅助 get/set、长度推导 |
 | `t68`–`t71` | 结构体数组（全局 / 嵌套 / 局部）、`sizeof` 与 `lenof` |
 | `t72`–`t74` | 字符串拼接（编译期与运行期）、短路求值、`lenof` 的维度 |
-| `t75`–`t77` | `memsp`、直接与运行期 `read`/`write` |
+| `t75`–`t77` | `memsp_near`、直接与运行期 `read`/`write` |
+| `t309`–`t314` | `memsp_near` 的 near 步进、`memsp` 的扁平地址/跨块、运行期地址、局部 `auto device`、near `memcpy`、near/far 混合 `memcpy` |
+| `t315`–`t319` | 递归指针参数/局部指针的栈槽传递与 building 序列化、volatile 指针、near 参数、far `memsp` 参数 |
+| `t320`–`t321` | 递归 near 指针局部变量、volatile near 指针的槽读取 |
 | `t78`, `t138`–`t142` | `byname` 限定符：基本、局部、赋值、全局目标、作为参数、两个指针 |
 | `t79`–`t99`, `t101`–`t106`, `t108`, `t120`–`t123` | `remote` 与 handle：`@this`、数组、写入、lookup、混合、转发、双向、递增、指向数组元素 |
 | `t83`–`t89` | 结构体名字指针与 `*remote` 结构体指针 |

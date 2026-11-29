@@ -7,7 +7,7 @@ auto device bank1;
 
 int *pick(int n) {
     device d = getlink(n);
-    return (int*)memsp(d, 3);
+    return (int*)memsp_near(d, 3);
 }
 
 void main() {

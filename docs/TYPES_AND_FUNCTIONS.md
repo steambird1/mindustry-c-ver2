@@ -244,7 +244,8 @@ The order of these functions are defined as follows:
 | `void ulocate(const string_t action, ...)` | **`action` must be a string literal.** (See remarks and examples to learn more) |
 | `device uradar(const string_t condit1, const string_t condit2, const string_t condit3, const string_t sorting,int reserved, int order)` | `reserved` should always be 0. |
 | `float adiff(float a, float b)` | Act as "angle diff". |
-| `void* memsp(device cell, int location)` | Return a pointer pointing to a particular memory space. |
+| `void* memsp(device bank, int address)` | A far pointer into the compiler's flat memory space, starting at the configured block `bank` (`address = 0` is its first usable slot). |
+| `void* memsp_near(device cell, int pos)` | A near pointer to raw slot `pos` of one linked building; stepping it never crosses blocks. |
 
 * `ulocate`: The last 4 parameters represent the output of resultX, resultY, found and building device handle.
   Pass them as nominal pointers (`&x`, `&found`, `&building`). The old `(volatile type*)` output-cast form has been removed.

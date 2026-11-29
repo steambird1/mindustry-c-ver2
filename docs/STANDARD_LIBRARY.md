@@ -79,7 +79,7 @@ ulocate("building", "core", false, &x, &y, &found, &building);
 | `void op(...)` | 原始 `op` 指令。 |
 | `void jump(...)` | 原始 `jump` 指令。 |
 | `bool stricteq(...)` | 严格相等比较。 |
-| `null_t read(device source, null_t reference)` | 原始 `read`；优先使用数组/memsp。 |
+| `null_t read(device source, null_t reference)` | 原始 `read`；优先使用数组/`memsp_near`。 |
 | `void write(null_t value, device source, null_t reference)` | 原始 `write`。 |
 | `null_t asm(string_t code)` / `asm("...")` | 原始指令字符串，支持 `${expr}` 替换；见 [asm.md](asm.md)。 |
 
@@ -134,14 +134,23 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 | `byname(&x)` | 请求名字指针，见语言文档 §8。 |
 | `remote(processor, name)` | 绑定另一个处理器上的变量/数组/指针，见语言文档 §9。 |
 
-### 4.2 `memcpy` 与 `memsp`
+### 4.2 `memcpy`、`memsp` 与 `memsp_near`
 
 | 签名 | 说明 |
 |---|---|
-| `void memcpy(void *dst, void *src, unsigned size)` | 复制 `size` 个内存单元（内建）。 |
-| `void *memsp(device cell, int location)` | 取得某个 memory cell/bank 中 `location` 处的指针。 |
+| `void memcpy(void *dst, void *src, unsigned size)` | 复制 `size` 个内存单元（内建）。near/far 指针会自动选择对应的循环。 |
+| `void *memsp(device bank, int address)` | 进入编译器配置的**扁平内存空间**：`address = 0` 是 `bank` 的第一个可用槽（slot 4），越过块尾后继续到后面的配置块。只接受配置过的 memory block。 |
+| `void *memsp_near(device cell, int pos)` | 指向**单个已链接建筑**的原始槽位 `pos`。它返回 near 指针：`p[i]`/`p++` 只做 `pos + i`，不会跨块。 |
 
-`memsp` 适合直接操作链接的内存块；普通数组优先使用数组语法。`auto device` 的 cell 名字在 `memsp` 中可以被优化成启动时记录 link id。
+- 全局扁平地址也可以写成 `(void *)(n)`；`(int)p` 会算回这个扁平地址（从第一个配置内存块的可用区算起）。
+- `memsp` 的第一个参数要是一个 `auto device` 声明，并且名字与内存配置里的块名一致（例如 `auto device bank1;` + 配置块 `bank1`）；运行期拿到的 `device`（`getlink`、参数）也可以，编译器会检查它确实是配置块之一。
+- `memsp` 访问的是编译器自己使用的同一片内存：全局变量、栈帧都在这片空间里，写入前确认地址没有覆盖它们。每块开头的 0–3 是链元数据。
+- `memsp_near` 适合直接操作链接的 cell/bank；普通数组优先使用数组语法。
+- 对 near 指针用 `memset_near`（`memset` 的参数是普通指针，会按 far 步进）。`memcpy` 会自动按实参类型选择 near/far 循环。
+- `auto device` 的名字在 `memsp_near` 中会被优化成启动时记录的 link id。
+- near 会从初始化式推断：`int *p = (int*)memsp_near(cell, 0)` 中的 `p` 就是 near。若先声明后赋值，请写 `near int *p;`；把 near 值赋给已声明的 far 指针（或反过来）会被拒绝。
+- near 指针传给普通指针参数时会在函数边界丢掉 near；参数需要写 `near T *p`。函数返回 near 指针时，调用方需显式写 `(near T*)`（返回类型上的 `near` 目前解析器还不接受）。
+- `memsp_near` 可以访问配置内存块的原始槽位，包括 0–3 的链元数据；不要覆盖它们，除非确实要手工维护内存链。
 
 ### 4.3 `pdlist_t`：本地伪列表
 

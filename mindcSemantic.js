@@ -1272,7 +1272,20 @@ export class SemanticAnalyzer extends ASTVisitor {
 			{ name: 'abs', returnType: 'float', parameters: ['float']},
 			{ name: 'rand', returnType: 'float', parameters: ['float']},
 			{ name: 'memcpy', returnType: 'void', parameters: ['void*', 'void*', 'unsigned']},
+			/*
+			`memsp(bank, addr)` enters the COMPILER's flat memory space at a
+			configured memory block: addr 0 is the first usable slot of that
+			block, and later addresses continue into the following configured
+			blocks. It is an ordinary (far) pointer.
+
+			`memsp_near(cell, pos)` is a pointer into ONE linked building at its
+			raw slot `pos`. It is a near pointer: stepping it only adds to the
+			offset, so it can never wander into another building. The type is
+			spelled `near* void` because `getTypeInfo` puts a qualifier written
+			BEFORE the base on the base level; `near*` puts it on the pointer.
+			*/
 			{ name: 'memsp', returnType: 'void*', parameters: ['device', 'int']},
+			{ name: 'memsp_near', returnType: 'near* void', parameters: ['device', 'int']},
 			{ name: 'byname', returnType: 'void*', parameters: [], hasVarArgs: true, special: 'byname' },
 			/*
 			`vecalias(&a, b)` binds a handle cell to an array, `veccpy(a, b)`
@@ -2966,6 +2979,23 @@ export class SemanticAnalyzer extends ASTVisitor {
                 
                 // 类型检查初始化表达式
                 const initType = this.getExpressionType(declarator.initializer);
+                /*
+                A pointer initialized from a near value IS a near pointer,
+                even when the declaration does not repeat the qualifier:
+                `int *p = (int*)memsp_near(cell, 0);` has to step inside the
+                cell only. The cast above keeps `near`, so this is the normal
+                spelling and `p[1]` becomes `pos + 1` without extra syntax.
+                */
+                if (initType && initType.isTypeInfo && initType.kind === 'pointer'
+                    && initType.isNear?.() === true
+                    && finalType && finalType.kind === 'pointer'
+                    && varSymbol.isNearPointer !== true) {
+                    varSymbol.isNearPointer = true;
+                    if (!(finalType.qualifiers ?? []).includes('near')) {
+                        finalType.qualifiers = [...(finalType.qualifiers ?? []), 'near'];
+                    }
+                    declarator.dataType = varSymbol.extractType();
+                }
                 /*
                 `int s[] = r;`: settled here, because the length has to come from
                 what `s` is given, and that is not known until now.
@@ -4989,6 +5019,38 @@ export class SemanticAnalyzer extends ASTVisitor {
 		this.visit(node.expression, {
 			givenType: node.dataType
 		});
+		/*
+		`near` is not a promise a cast may drop. A pointer that does not cross
+		blocks cannot become a plain (far) pointer just because the source wrote
+		`(int*)`: the value still only walks inside one building, and stepping
+		it with the block chain would read that building's slot 1/2 as chain
+		metadata. Keep the qualifier on the pointer level, so
+		`(int*)memsp_near(cell, 0)` is a near `int*` and `p[1]` is `pos + 1`.
+		*/
+		const castSourceType = this.getExpressionType(node.expression);
+		/*
+		A near pointer's offset is relative to ITS building, so there is no
+		flat address to hand out: `(int)` would read that building's slot 3
+		(user data) as a block base and invent a number. The far form
+		(`(int)*memsp` / `(void*)n`) is the one that has a flat meaning.
+		*/
+		if (castSourceType && castSourceType.isTypeInfo
+			&& castSourceType.kind === 'pointer' && castSourceType.isNear?.() === true
+			&& node.dataType && node.dataType.name === 'int') {
+			this.addError('Cannot convert a near pointer to an integer address: '
+				+ 'its offset is relative to one building, not to the flat memory '
+				+ 'space. Convert a far pointer instead, or use memsp_near for raw access.',
+				node.location);
+			return;
+		}
+		if (castSourceType && castSourceType.isTypeInfo
+			&& castSourceType.kind === 'pointer' && castSourceType.isNear?.() === true
+			&& node.dataType && node.dataType.kind === 'pointer'
+			&& node.dataType.isNear?.() !== true) {
+			const near = node.dataType.duplicate();
+			near.qualifiers = [...(near.qualifiers ?? []), 'near'];
+			node.dataType = near;
+		}
 	}
 
 	/**
@@ -5333,6 +5395,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 				if (argType && argType.isTypeInfo && argType.kind === 'array'
 						&& widthOfType(argType) === 1) {
 					ptrType.qualifiers = ['byname'];
+				}
+				/*
+				The address of a NEAR object is near too: `&nearBuf[0]` can
+				never leave that object's block, so the pointer must keep
+				stepping by offset.
+				*/
+				if (argType?.isNear?.() === true) {
+					ptrType.qualifiers = [...(ptrType.qualifiers ?? []), 'near'];
 				}
 				node.dataType = ptrType;
 				break;
@@ -7178,6 +7248,29 @@ export class SemanticAnalyzer extends ASTVisitor {
         let rightType = this.getExpressionType(node.right);
 
         if (!leftType || !rightType) {
+            return;
+        }
+
+        /*
+        A near pointer and a far pointer are stepped DIFFERENTLY: near adds
+        to the offset, far reads the block chain. Storing one into a variable
+        of the other flavour would make every later `p[i]` wrong (or wander
+        through a building's user data), so refuse it instead of guessing.
+        Declarations infer the flavour from their initializer; a variable
+        assigned later has to spell `near` out.
+        */
+        if (node.operator === '=' && leftType.kind === 'pointer'
+            && rightType.kind === 'pointer'
+            && (leftType.isNear?.() === true) !== (rightType.isNear?.() === true)) {
+            const where = node.left.type === 'Identifier'
+                ? `'${node.left.name}'`
+                : (node.left.type === 'MemberExpression' ? 'this pointer member' : 'this pointer');
+            this.addError(rightType.isNear?.() === true
+                ? `Cannot store a near pointer into ${where}: ${where} is a far (block-chain) `
+                    + `pointer. Declare it with 'near' so stepping stays inside one building.`
+                : `Cannot store a far pointer into ${where}: ${where} is a near pointer and `
+                    + `stepping it does not cross memory blocks.`,
+                node.location);
             return;
         }
 
@@ -10915,6 +11008,7 @@ export class SemanticAnalyzer extends ASTVisitor {
                     if (argType) {
                         const ptrType = new TypeInfo('', 'pointer', 2);
                         ptrType.pointerTo = argType;
+                        if (argType.isNear?.() === true) ptrType.qualifiers = ['near'];
                         return ptrType;
                     }
                     return null;
@@ -11314,6 +11408,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			// Return a pointer
 			const ptrType = new TypeInfo('', 'pointer', 2);
 			ptrType.pointerTo = argType;
+			if (argType?.isNear?.() === true) ptrType.qualifiers = ['near'];
 			return ptrType;
 		}
 		

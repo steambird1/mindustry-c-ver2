@@ -3,7 +3,7 @@ auto device cellA;
 auto device cellB;
 int pick(int k) { return k; }
 void put(device d, int pos, int v) {
-    int *w = (int*)memsp(d, pos);
+    int *w = (int*)memsp_near(d, pos);
     (*w) = v;
 }
 void main() {

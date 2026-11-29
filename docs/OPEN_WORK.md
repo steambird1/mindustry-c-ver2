@@ -2595,3 +2595,63 @@ returned an operand.
   loop → logical → ternary → loop pipeline). Full runners: check 321,
   negative 125, nomem 18, runall 267/275 (same eight known gaps),
   loadorder 14 + 2 exempt.
+
+### 7.63 `memsp` is far, `memsp_near` is near
+
+- `memsp(bank, addr)` now means the compiler's **flat memory space**: `addr = 0`
+  is the first usable slot (slot 4) of the configured block `bank`, and later
+  addresses continue into the following configured blocks. It is an ordinary
+  far pointer, and only a configured memory block is accepted.
+- `memsp_near(cell, pos)` is the old raw-slot form: a pointer into ONE linked
+  building at slot `pos`. It returns a NEAR pointer, so `p[i]` / `p--` only add
+  to the offset. The old `memsp` did not set that flag, and stepping went
+  through `__pointerForward`, which read the user cell's slots 1/2 as chain
+  metadata: a subscript silently ended the program or jumped into another
+  building.
+- Nearness travels from an initializer (`int *p = (int*)memsp_near(...)`) and
+  through casts; assigning a near value to a declared-far pointer (or vice
+  versa) is refused, because one flag cannot describe both stepping rules.
+- `memcpy` picks a far/far, near/far, far/near or near/near helper from its
+  argument types. A near side never reads capacity/next; a far side keeps the
+  chain walk. Building-backed pointers (`&arr[i]`) are serialized to their
+  `_id` before the helper starts.
+- Function-local `auto device` names no longer take the start-up `__linkid`
+  fast path (only global declarations are scanned); they fall back to the
+  run-time link search.
+- `(void *)(n)` / `(int)p` already express the same flat address space from the
+  first configured block, and are unchanged.
+- Cases: t309 (near subscripting), t310 (constant flat address crossing a
+  block), t311 (run-time flat address), t312 (function-local device), t313
+  (near `memcpy`), t314 (mixed near/far `memcpy`); negatives for a user cell,
+  an out-of-range constant, a near/far assignment mismatch and a near pointer
+  converted to an integer. Full runners: check 332, negative 129, nomem 18,
+  runall 267/275 (same eight known gaps), loadorder 14 + 2 exempt.
+
+### 7.64 Recursive pointer values: delivery and serialization
+
+- Recursive functions keep pointer variables in save slots (`X.__pointer`)
+  and read them through `MemPointerRet`; the caller delivers arguments into
+  `X_block` / `X_pos`. The callee prologue now copies incoming pointer
+  PARAMETERS into their new save slots on the new-call path, so `rec(n, p)`
+  reads the argument instead of the previous frame's contents (usually 0).
+- Parameter delivery for a memory-resident pointer now serializes a
+  building-backed value (`&g[0]` -> `g_id`) before handing it over;
+  `MemPointerRet.set` does the same for ordinary memory stores. This also
+  fixes `volatile int *p; p = &g[0];`.
+- A near pointer's save slot is no longer given `__nearFit`: `near` describes
+  the pointee, not the two-word slot. The fit can add runtime-dependent
+  padding that the static frame rollback cannot account for.
+- Reading or writing a pointer SLOT (`MemPointerRet`) always steps the slot
+  address with the block chain. The near flag on the value describes the
+  POINTEE; using it for the slot made a recursive/volatile near pointer read
+  the second word through a plain `op add`, which is wrong when the slot
+  straddles a block boundary.
+- Cases: t315 (recursive pointer parameter), t316 (recursive local pointer),
+  t317 (volatile building-backed pointer), t318 (near pointer parameter),
+  t319 (far `memsp` parameter), t320 (recursive near local), t321 (volatile
+  near pointer).
+- Remaining pre-existing gap, not covered here: an UNUSED pointer local in a
+  recursive function can still loop in the recursive preservation trampoline.
+  Used pointer parameters, and used far/building-backed/near locals, are fixed.
+  Full runners: check 334, negative 129, nomem 18, runall 267/275 (same eight
+  known gaps), loadorder 14 + 2 exempt.
