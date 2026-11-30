@@ -149,7 +149,7 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 - 对 near 指针用 `memset_near`（`memset` 的参数是普通指针，会按 far 步进）。`memcpy` 会自动按实参类型选择 near/far 循环。
 - `auto device` 的名字在 `memsp_near` 中会被优化成启动时记录的 link id。
 - near 会从初始化式推断：`int *p = (int*)memsp_near(cell, 0)` 中的 `p` 就是 near。若先声明后赋值，请写 `near int *p;`；把 near 值赋给已声明的 far 指针（或反过来）会被拒绝。
-- near 指针传给普通指针参数时会在函数边界丢掉 near；参数需要写 `near T *p`。函数返回 near 指针时，调用方需显式写 `(near T*)`（返回类型上的 `near` 目前解析器还不接受）。
+- near 指针传给普通指针参数时会在函数边界丢掉 near；参数需要写 `near T *p`。函数可以直接声明为 `near T *f()`，返回值按 near 指针步进，调用方不需要再写 `(near T*)`。声明说明符里的 `near` 修饰最外层指针；多层指针的内层需要显式写 `*near`，例如 `int *near *p` 的内层指针是 near、外层是 far。
 - `memsp_near` 可以访问配置内存块的原始槽位，包括 0–3 的链元数据；不要覆盖它们，除非确实要手工维护内存链。
 
 ### 4.3 `pdlist_t`：本地伪列表

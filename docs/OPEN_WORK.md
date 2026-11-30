@@ -2655,3 +2655,31 @@ returned an operand.
   Used pointer parameters, and used far/building-backed/near locals, are fixed.
   Full runners: check 334, negative 129, nomem 18, runall 267/275 (same eight
   known gaps), loadorder 14 + 2 exempt.
+
+### 7.65 `near` on function return types and nested pointer levels
+
+- `near int *f()` is now a function declaration, not a variable declaration
+  that then fails at the body. `lookaheadForFunction()` skipped qualifiers
+  from a hand-written list that did not include `near` (nor `byname`,
+  `restrict`, `remote`); it now shares the token list with
+  `parseTypeQualifiers()` and accepts `inline` in any order.
+- A function's return type is stored as text. `getTypeNameFromTypeNode()`
+  printed `near int *` as `near int*`, which `getTypeInfo()` reads as a FAR
+  pointer to a near int. `functionReturnTypeName()` resolves a near-qualified
+  pointer return type to a `TypeInfo` and prints that instead, so call sites
+  see a near pointer without the `(near T*)` cast.
+- `typeInfoFromTypeNode()` now applies the same rule as variable declarations:
+  `near` written in the declaration specifiers belongs on the outermost
+  pointer. This also fixes `near int *p` parameters and `(near int*)` casts,
+  which previously kept the qualifier on the pointee only.
+- Nested pointer qualifiers round-trip. `TypeInfo.toString()` and
+  `getTypeNameFromTypeNode()` used to print an inner qualifier as `near*`,
+  which reads back as a qualifier on the NEXT (outer) level. They now separate
+  a qualifier from the following `*` (`int* near *`), so `int *near *p` keeps
+  its inner level. This applies to `const`/`volatile`/`remote`/`byname` too.
+- Both near↔far conversions stay explicit: assignment already refuses a
+  near/far mismatch and initialisation infers the flavour. Function-boundary
+  delivery (an argument or return value losing `near`) is unchanged by this
+  fix; tightening it is a separate policy change.
+- Cases: t322 (near function return), t323 (near outer pointer of a double
+  pointer), negative `near_nested_pointer_type` (canonical nested type text).

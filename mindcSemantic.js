@@ -14,6 +14,36 @@ import { MemoryBlockInfo } from "./mindcGeneratorBase.js";
 import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK } from "./mindcInfrastructure.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
+/*
+The words `getTypeInfo()` reads as qualifiers. The type-to-text printer needs
+them to decide where a `*` may be glued to the previous word: `int* near*`
+reads back as "near on the OUTER pointer", while the printer meant "near on the
+inner one". Writing `int* near *` keeps the levels apart.
+*/
+const TYPE_QUALIFIER_WORDS = new Set([
+	'const', 'volatile', 'near', 'extern', 'auto', 'static', 'persistent',
+	'register', 'remote', 'byname', 'byvaluename', 'restrict', 'shared'
+]);
+
+/**
+ * Append one pointer layer to a rendered type string.
+ *
+ * A qualifier has to stay in its own whitespace-delimited chunk. Gluing the
+ * next `*` onto it (`near*`) makes `getTypeInfo()` move that qualifier to the
+ * pointer the star creates, which is the NEXT level. A separating space keeps
+ * `near` on the level that owns it.
+ *
+ * @param {string} text The type rendered so far.
+ * @param {string[]} qualifiers The qualifiers of the pointer being added.
+ * @returns {string}
+ */
+function appendPointerLayer(text, qualifiers) {
+	const lastWord = String(text).trim().split(/\s+/).pop() ?? '';
+	const separator = TYPE_QUALIFIER_WORDS.has(lastWord) ? ' ' : '';
+	return text + separator + '*'
+		+ (qualifiers.length > 0 ? ' ' + qualifiers.join(' ') : '');
+}
+
 export class VariableLinker {
 	/**
 	 * 
@@ -688,7 +718,7 @@ export class TypeInfo {
 			if ((t.kind === 'pointer' || t.kind === 'array') && t.pointerTo) {
 				const inner = render(t.pointerTo);
 				if (t.kind === 'pointer') {
-					return inner + '*' + (own.length > 0 ? ' ' + own.join(' ') : '');
+					return appendPointerLayer(inner, own);
 				}
 				/*
 				An array has no separate surface syntax -- C writes
@@ -2244,7 +2274,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 		// 获取返回类型名称
 		// Added after correctional conversation.
 		this.checkOverloading(node);
-		const returnTypeName = this.getTypeNameFromTypeNode(node.returnType);
+		const returnTypeName = this.functionReturnTypeName(node.returnType);
 		if (!returnTypeName) {
 			this.addError(`Invalid return type for function '${node.name}'`, node.returnType.location);
 			return;
@@ -2255,7 +2285,7 @@ export class SemanticAnalyzer extends ASTVisitor {
             funcSymbol = new SymbolEntry(
                 node.name,
                 {
-                    returnType: this.typeToString(this.getTypeNameFromTypeNode(node.returnType)),
+                    returnType: this.functionReturnTypeName(node.returnType),
                     parameters: node.parameters.map(param => ({
                         name: param.name,
                         type: this.getTypeNameFromTypeNode(param) /*param.type.typeName*/
@@ -2268,7 +2298,7 @@ export class SemanticAnalyzer extends ASTVisitor {
             );
             this.currentScope.addSymbol(funcSymbol);
         } else {
-            funcSymbol.type.returnType = this.typeToString(this.getTypeNameFromTypeNode(node.returnType));
+            funcSymbol.type.returnType = this.functionReturnTypeName(node.returnType);
             funcSymbol.type.parameters = node.parameters.map(param => ({
                 name: param.name,
                 type: this.getTypeNameFromTypeNode(param)
@@ -2448,7 +2478,7 @@ export class SemanticAnalyzer extends ASTVisitor {
      * @returns {void}
      */
     validateFunctionRedeclaration(existing, node) {
-        const returnType = this.typeToString(this.getTypeNameFromTypeNode(node.returnType));
+        const returnType = this.functionReturnTypeName(node.returnType);
         if (existing.type?.returnType && returnType !== existing.type.returnType) {
             this.addError(`Function '${node.name}' is redeclared with return type `
                 + `'${returnType}', previously '${existing.type.returnType}'`,
@@ -4843,6 +4873,29 @@ export class SemanticAnalyzer extends ASTVisitor {
 			}
 			result = array;
 		}
+		/*
+		`near int *p` is the language's spelling for a NEAR POINTER, not for a
+		pointer to a near int: a qualifier written in the declaration specifiers
+		describes the declared object's outermost pointer. Variable declarations
+		already do this (`visitVariableDeclaration` pushes the qualifier onto the
+		outermost pointer); parameters, casts and function return types go
+		through here, so they need the same rule.
+		*/
+		const declaredPointerDepth = (typeNode.pointerDepth ?? 0)
+			+ (typeNode.type?.pointerDepth ?? 0);
+		const baseQualifiers = (typeNode.type && typeof typeNode.type === 'object')
+			? (typeNode.type.getAttribute?.('qualifiers') ?? typeNode.type.qualifiers ?? [])
+			: (typeNode.getAttribute?.('qualifiers') ?? typeNode.qualifiers ?? []);
+		let pointerLevel = result;
+		while (pointerLevel?.kind === 'array') pointerLevel = pointerLevel.pointerTo;
+		if (declaredPointerDepth > 0
+			&& baseQualifiers.includes('near')
+			&& pointerLevel?.kind === 'pointer'
+			&& pointerLevel.isNear?.() !== true) {
+			pointerLevel.qualifiers = [
+				...new Set([...(pointerLevel.qualifiers ?? []), 'near'])
+			];
+		}
 		return result;
 	}
 
@@ -4874,7 +4927,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 		const levelQuals = typeNode.pointerQualifiers ?? typeNode.type?.pointerQualifiers ?? [];
 		for (let i = 0; i < depth; i++) {
 			const own = levelQuals[i] ?? [];
-			ptrSuffix += '*' + (own.length > 0 ? ' ' + own.join(' ') : '');
+			ptrSuffix = appendPointerLayer(ptrSuffix, own);
 		}
 		
 		if (typeNode.type === 'TypeSpecifier' && typeNode.getAttribute('qualifiers')) {
@@ -4929,6 +4982,32 @@ export class SemanticAnalyzer extends ASTVisitor {
         
         return null;
     }
+
+	/**
+	 * The type name a function's return type is stored under.
+	 *
+	 * `getTypeNameFromTypeNode()` alone keeps `near int *f()` as the text
+	 * `near int*`, which `getTypeInfo()` reads as a FAR pointer to a near int.
+	 * The declared spelling means a near POINTER, so a near-qualified pointer
+	 * return type is resolved to a TypeInfo first and printed back from that.
+	 *
+	 * @param {any} typeNode A function declaration's `returnType`.
+	 * @returns {string|null}
+	 */
+	functionReturnTypeName(typeNode) {
+		const name = this.getTypeNameFromTypeNode(typeNode);
+		if (!name || !typeNode) return name;
+
+		const declaredPointerDepth = (typeNode.pointerDepth ?? 0)
+			+ (typeNode.type?.pointerDepth ?? 0);
+		const baseQualifiers = (typeNode.type && typeof typeNode.type === 'object')
+			? (typeNode.type.getAttribute?.('qualifiers') ?? typeNode.type.qualifiers ?? [])
+			: (typeNode.getAttribute?.('qualifiers') ?? typeNode.qualifiers ?? []);
+		if (declaredPointerDepth === 0 || !baseQualifiers.includes('near')) return name;
+
+		const info = this.typeInfoFromTypeNode(typeNode);
+		return info ? this.typeToString(info) : name;
+	}
 
     visitIdentifier(node) {
 		if (node.name === '__func__') {

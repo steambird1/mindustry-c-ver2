@@ -32,6 +32,19 @@ const TOKEN_INSERT_TEXT = {
 	[TokenType.COLON]: ':'
 };
 
+/**
+ * Everything `parseTypeQualifiers()` accepts. `lookaheadForFunction()` has to
+ * skip the same set before the type, or a declaration such as
+ * `near int *f()` is not recognised as a function at all.
+ */
+const TYPE_QUALIFIER_TOKENS = [
+	TokenType.CONST, TokenType.VOLATILE,
+	TokenType.STATIC, TokenType.PERSISTENT,
+	TokenType.EXTERN, TokenType.AUTO, TokenType.REGISTER,
+	TokenType.NEAR, TokenType.BYNAME, TokenType.RESTRICT,
+	TokenType.SHARED, TokenType.REMOTE
+];
+
 function describeExpectedToken(type, value = null) {
 	if (value !== null && value !== undefined) return `'${value}'`;
 	return TOKEN_DISPLAY[type] ?? String(type);
@@ -887,11 +900,7 @@ export class Parser {
 
     parseTypeQualifiers() {
         const qualifiers = [];
-        while (this.matchTokenTypeAt(this.currentTokenIndex, [
-            TokenType.CONST, TokenType.VOLATILE,
-            TokenType.STATIC, TokenType.PERSISTENT, TokenType.EXTERN, TokenType.AUTO, TokenType.REGISTER,
-			TokenType.NEAR, TokenType.BYNAME, TokenType.RESTRICT, TokenType.SHARED, TokenType.REMOTE
-        ])) {
+        while (this.matchTokenTypeAt(this.currentTokenIndex, TYPE_QUALIFIER_TOKENS)) {
 			const qualifierToken = this.consumeToken();
             qualifiers.push(qualifierToken.value);
         }
@@ -1024,19 +1033,19 @@ export class Parser {
         let startIndex = this.currentTokenIndex;
         let currentIndex = startIndex;
         
-        // 跳过类型限定符和存储类说明符
-        while (this.matchTokenTypeAt(currentIndex, [
-            TokenType.CONST, TokenType.VOLATILE, TokenType.SHARED,
-            TokenType.STATIC, TokenType.PERSISTENT, TokenType.EXTERN, TokenType.AUTO, TokenType.REGISTER
-        ])) {
-            currentIndex++;
+        // 跳过类型限定符、存储类说明符和 inline（任意顺序）
+        while (true) {
+            if (this.matchTokenTypeAt(currentIndex, TYPE_QUALIFIER_TOKENS)
+                || this.matchTokenTypeAt(currentIndex, [TokenType.INLINE])) {
+                currentIndex++;
+                continue;
+            }
+            break;
         }
 
 		// (手动编写)
 		// 注意：如果最后一个是 Identifier，是函数名！
 		let endedAsIdentifier = false;
-
-        if (this.matchTokenTypeAt(currentIndex, [TokenType.INLINE])) currentIndex++;
 
         // 跳过类型说明符
         while (this.matchTokenTypeAt(currentIndex, [
@@ -1080,7 +1089,7 @@ export class Parser {
         while (this.matchTokenTypeAt(currentIndex, [TokenType.MULTIPLY])) {
             currentIndex++;
             // 跳过指针限定符
-            while (this.matchTokenTypeAt(currentIndex, [TokenType.CONST, TokenType.VOLATILE])) {
+            while (this.matchTokenTypeAt(currentIndex, TYPE_QUALIFIER_TOKENS)) {
                 currentIndex++;
             }
         }
