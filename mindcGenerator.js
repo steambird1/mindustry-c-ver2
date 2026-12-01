@@ -818,7 +818,12 @@ export class CodeGenerator extends ASTVisitor {
 			symbol.memoryAllocationFailed = true;
 			if (!canUseRegisters) {
 				this.heapMemoryRequired = true;
-				this.addError(`Cannot assign memory for symbol ${symbol.describe()}`);
+				const hasPrivateBlock = this.memory.memoryBlocks
+					.some(block => block.role !== 'shared');
+				this.addError(`Cannot assign memory for symbol ${symbol.describe()}`
+					+ (hasPrivateBlock ? ''
+						: ': no private memory block is configured, and a shared '
+							+ 'block cannot hold the stack or a private object'));
 				return;
 			}
 			this.addWarning(`Not enough memory for ${symbol.describe()}; it will be held in registers instead`);
