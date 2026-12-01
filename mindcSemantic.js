@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 // at run time is `MemoryBlockInfo`, and it is a type name, so nothing here
 // reads a binding from `mindcGeneratorBase.js` while this module's body runs.
 import { MemoryBlockInfo } from "./mindcGeneratorBase.js";
-import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK } from "./mindcInfrastructure.js";
+import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf } from "./mindcInfrastructure.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
 /*
@@ -5107,6 +5107,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 		`(int*)memsp_near(cell, 0)` is a near `int*` and `p[1]` is `pos + 1`.
 		*/
 		const castSourceType = this.getExpressionType(node.expression);
+		/*
+		A shared pointer is a portable memory address. A name/remote pointer is
+		not a memory address at all, and a near pointer is tied to one building,
+		so neither can be reinterpreted as shared (or the other way round).
+		*/
+		const castSourceSpace = pointerAddressSpaceOf(castSourceType);
+		const castTargetSpace = pointerAddressSpaceOf(node.dataType);
+		if (castSourceSpace && castTargetSpace && castSourceSpace !== castTargetSpace) {
+			const incompatible = ['name', 'remote', 'near'];
+			if ((castSourceSpace === 'shared' && incompatible.includes(castTargetSpace))
+				|| (castTargetSpace === 'shared' && incompatible.includes(castSourceSpace))) {
+				this.addError(`Cannot convert a '${castSourceSpace}' pointer to `
+					+ `'${castTargetSpace}': a shared pointer is a portable memory `
+					+ `address, while name/remote/near pointers are not`,
+					node.location);
+				return;
+			}
+		}
 		/*
 		A near pointer's offset is relative to ITS building, so there is no
 		flat address to hand out: `(int)` would read that building's slot 3
@@ -11254,6 +11272,22 @@ export class SemanticAnalyzer extends ASTVisitor {
         if (this.typeToString(targetType) === this.typeToString(sourceType)) {
             return true;
         }
+		/*
+		Address spaces are part of the VALUE, not a removable qualifier.
+		Adding `shared` to a plain pointer is allowed (like `T*` -> `const T*`),
+		but dropping it is not: the stored value would change from a portable
+		(building/stable-id) form to a processor-local link id. Name, remote and
+		near pointers are different representations again and never convert
+		implicitly.
+		*/
+		const pointerLike = kind => kind === 'pointer' || kind === 'array';
+		const targetSpace = pointerLike(targetType.kind) ? pointerAddressSpaceOf(targetType) : null;
+		const sourceSpace = pointerLike(sourceType.kind) ? pointerAddressSpaceOf(sourceType) : null;
+		if (targetSpace && sourceSpace && targetSpace !== sourceSpace
+			&& (targetSpace === 'shared' || sourceSpace === 'shared')) {
+			const addsShared = targetSpace === 'shared' && sourceSpace === 'ordinary';
+			if (!addsShared) return false;
+		}
 		if (!strictCompatible) {
 			if (specialContents.includes(targetType.name) && specialContents.includes(sourceType.name)) {
 				/*

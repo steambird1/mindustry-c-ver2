@@ -30,7 +30,7 @@ import { ensureMemspHelper, ensureMemspForward, remoteDeviceRegOf, remoteNameReg
 	symbolRef, ExportRet, valueClassOf, readThrough, writeThrough, pointerStep,
 	RegistryStructRet, NamePointerRet, MemoryNamePointerRet,
 	arrayRetOf, selectArrayImplementation, accessCostOf,
-	pointerToValue, valueToPointer, contentTypeOf, SPECIAL_CONTENT_TYPES, fixedBuildingAliasOf, isSharedPointerType, isNameableRegisterStruct,
+	pointerToValue, valueToPointer, contentTypeOf, SPECIAL_CONTENT_TYPES, fixedBuildingAliasOf, isSharedPointerType, isNameableRegisterStruct, pointerAddressSpaceOf,
 	arithmetic, widthOfType, knownContentIdOf, memberTypeOf, InvalidCastException, InfrastructureNotImplementedExpection,
 	ENCODED_OFFSET, ENCODED_RADIX
  } from "./mindcInfrastructure.js";
@@ -5382,6 +5382,17 @@ export class CodeGenerator extends ASTVisitor {
 			return value.convertTo(target);
 		}
 		if (this.semantic.isSameType(sourceType, intType) && target.kind === 'pointer') {
+			return value.convertTo(target);
+		}
+		/*
+		Pointer -> pointer across address spaces. `convertTo` used to return
+		the same value whenever the two types had the same width, which
+		quietly dropped the shared representation. The same-width fast path
+		now leaves this conversion to the address-space branch.
+		*/
+		const sourceSpace = pointerAddressSpaceOf(sourceType);
+		const targetSpace = pointerAddressSpaceOf(target);
+		if (sourceSpace && targetSpace && sourceSpace !== targetSpace) {
 			return value.convertTo(target);
 		}
 		// float -> integer : truncate, unless the value is already integral
