@@ -1,11 +1,13 @@
-/* EXPECT: 42 42 7 */
+/* EXPECT: 42 7 7 */
 /*
 A shared pointer and an ordinary pointer describe the same memory address
-with different block halves. An explicit cast in either direction changes the
-representation:
-  shared -> ordinary : building -> local link id
-  ordinary -> shared : local link id -> building
-The payload and the offset survive both conversions.
+with different block halves. `shared -> ordinary` needs an explicit cast
+because the stored block half changes from a building to a local link id.
+The payload and the offset survive the conversion, so writing through the
+ordinary pointer changes the shared cell.
+
+The reverse direction (`ordinary -> shared`) is implicit for a statically
+known address; t271/t272/t288 cover the array/aggregate forms.
 */
 auto device message1;
 shared int data[4];
@@ -17,11 +19,11 @@ void main() {
     int *p = (int*)sp;
     print(*p);
 
-    shared int *sp2 = (shared int*)p;
-    print(*sp2);
-
-    *sp2 = 7;
+    *p = 7;
     print(data[1]);
+
+    shared int *q = &data[1];
+    print(*q);
 
     printflush(message1);
     stop();

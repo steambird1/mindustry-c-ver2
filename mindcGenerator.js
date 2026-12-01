@@ -5569,6 +5569,11 @@ export class CodeGenerator extends ASTVisitor {
 					this.reportSharedPointerPrivateBlock(sourceNode, match?.[1] ?? '?');
 					return value.get();
 				}
+				if (error instanceof InfrastructureNotImplementedExpection
+					&& isSharedPointerType(target)) {
+					this.reportSharedPointerTarget(sourceNode);
+					return value.get();
+				}
 				throw error;
 			}
 		}

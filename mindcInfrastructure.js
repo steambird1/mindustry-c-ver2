@@ -671,13 +671,14 @@ export function convertPointerAddressSpace(glob, value, dst, srcSpace, dstSpace)
 			building = `${value.name}_block`;
 		} else {
 			/*
-			The ordinary pointer holds the local link id. `getlink` turns it
-			back into the building object; a shared pointer keeps that object
-			until it is written to memory.
+			The ordinary pointer only holds a run-time link id. A building
+			lookup would work locally, but the landing block might be private;
+			a shared pointer needs a statically known shared block, just like
+			the shared pointer ABI does when it is written to memory.
 			*/
-			building = `${target}_building`;
-			instructions.push(InstructionBuilder.getlink(building,
-				value.blockAlias ?? `${value.name}_block`));
+			throw new InfrastructureNotImplementedExpection(
+				'a shared pointer needs a statically known shared building '
+				+ 'to serialize');
 		}
 		instructions.push(InstructionBuilder.set(`${target}_block`, building));
 		instructions.push(InstructionBuilder.set(`${target}_pos`, `${value.name}_pos`));
@@ -694,7 +695,14 @@ export function convertPointerAddressSpace(glob, value, dst, srcSpace, dstSpace)
 			instructions.push(stableIdToLocalId(glob, `${value.name}_block`, id));
 		}
 		instructions.push(InstructionBuilder.set(`${target}_pos`, `${value.name}_pos`));
-		return new RefPointerRet(glob, instructions, target, dst, true, null, false);
+		/*
+		Keep the statically known building even though the value is ordinary
+		now. A later ordinary -> shared cast can then recover the shared block
+		instead of asking for a run-time `getlink` that might see a private
+		block.
+		*/
+		return new RefPointerRet(glob, instructions, target, dst, true,
+			value.buildingAlias ?? null, false);
 	}
 	throw new InfrastructureNotImplementedExpection(
 		`cannot convert a '${srcSpace}' pointer to '${dstSpace}'`);
