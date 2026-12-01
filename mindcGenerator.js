@@ -4792,6 +4792,96 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
+	 * A compile-time literal argument, or null.
+	 *
+	 * Only a literal (and a negated literal) is folded here; turning an
+	 * arbitrary expression into a constant is the AST optimizer's job.
+	 * @param {ASTNode?} node
+	 * @returns {number|null}
+	 */
+	literalNumericArgument(node) {
+		if (!node) return null;
+		if (node.type === 'NumericLiteral') {
+			const value = Number(node.value);
+			return Number.isFinite(value) ? value : null;
+		}
+		if (node.type === 'UnaryExpression' && node.operator === '-'
+			&& node.argument?.type === 'NumericLiteral') {
+			const value = Number(node.argument.value);
+			return Number.isFinite(value) ? -value : null;
+		}
+		return null;
+	}
+
+	/**
+	 * `(shared T*)memsp(bank, literal)`.
+	 *
+	 * Unlike an ordinary cast, this can be resolved completely at compile
+	 * time: `memsp` already computed the landing block and slot, and a literal
+	 * address makes both static. The result is a normal shared pointer with a
+	 * BUILDING in `_block` (not a bare stable id), so every later use keeps the
+	 * same representation; serialization to memory still writes the stable id.
+	 *
+	 * The landing block must be shared. A private landing is rejected here:
+	 * letting it through would hand another processor an address it must not
+	 * reach.
+	 *
+	 * @param {ASTNode} sourceNode
+	 * @param {TypeInfo} target
+	 * @param {VariableRet} value
+	 * @returns {VariableRet|null} null when the node is not memsp/memsp_near
+	 */
+	sharedMemspValue(sourceNode, target, value) {
+		if (!['FunctionCall', 'BuiltinCall'].includes(sourceNode?.type)) return null;
+		const name = sourceNode.functionName;
+		if (name !== 'memsp' && name !== 'memsp_near') return null;
+		const location = sourceNode.location ?? null;
+		if (name === 'memsp_near') {
+			this.addError('memsp_near() returns a near pointer tied to one '
+				+ 'building, so it cannot become a shared pointer. Use memsp() '
+				+ 'with a shared memory block instead',
+				location, { code: 'E_SHARED_POINTER_NEAR' });
+			return value.get();
+		}
+		const blocks = this.memory?.memoryBlocks ?? [];
+		const configured = this.configuredMemoryBlockOf(sourceNode.arguments?.[0]);
+		if (!configured) {
+			this.addError('a shared memsp() must start from a configured memory '
+				+ 'block: only those have a program-level stable id',
+				location, { code: 'E_SHARED_POINTER_DYNAMIC_TARGET' });
+			return value.get();
+		}
+		const literal = this.literalNumericArgument(sourceNode.arguments?.[1]);
+		if (literal === null) {
+			this.addError('a shared memsp() needs a literal address: a run-time '
+				+ 'address may land in a private block, so its stable id is not '
+				+ 'known while compiling',
+				location, { code: 'E_SHARED_POINTER_DYNAMIC_TARGET' });
+			return value.get();
+		}
+		const landing = this.flatMemspLanding(configured.index, literal, blocks);
+		if (!landing) {
+			// The memsp() call itself has already reported the out-of-range
+			// address; do not pile a second diagnostic on it.
+			return value.get();
+		}
+		const block = blocks[landing.index];
+		if (block.role !== 'shared') {
+			this.addError(`a shared pointer cannot land in the private memory `
+				+ `block '${block.name}': mark that block shared, or start from `
+				+ `a shared block with a smaller address`,
+				location, { code: 'E_SHARED_POINTER_PRIVATE_BLOCK' });
+			return value.get();
+		}
+		const result = this.glob.tmp(target, 'pointer');
+		return new RefPointerRet(this.glob, [
+			value.instructions,
+			InstructionBuilder.set(`${result}_block`, block.name),
+			InstructionBuilder.set(`${result}_pos`, String(landing.pos))
+		], result, target, true, block.name, true);
+	}
+
+	/**
 	 * `memsp(bank, addr)`: a FAR pointer into the compiler's flat memory space,
 	 * starting at the configured block `bank`. `addr = 0` is that block's first
 	 * usable slot; later addresses continue into the following blocks.
@@ -5392,6 +5482,10 @@ export class CodeGenerator extends ASTVisitor {
 		*/
 		const sourceSpace = pointerAddressSpaceOf(sourceType);
 		const targetSpace = pointerAddressSpaceOf(target);
+		if (targetSpace === 'shared' && sourceNode) {
+			const memspValue = this.sharedMemspValue(sourceNode, target, value);
+			if (memspValue !== null) return memspValue;
+		}
 		if (sourceSpace && targetSpace && sourceSpace !== targetSpace) {
 			return value.convertTo(target);
 		}
