@@ -205,7 +205,7 @@ export class FunctionRegisterer {
 			memoryObject.outputPointerBackwardFunction(this, '__stackframe_backward', '__stackframe_', true, stackUnderflow);
 			memoryObject.outputNearFitFunction(this, '__nearFit', '__ptr', true, stackCheck);
 		}
-		const blockCount = memoryObject.memoryBlocks.length;
+		const blockCount = memoryObject.memoryBlocks.filter(block => block.role === 'shared').length;
 		const helperMode = sharedIdMode === 'on'
 			|| (sharedIdMode !== 'off' && blockCount >= 4);
 		if (helperMode && blockCount > 0) {
@@ -250,7 +250,8 @@ export class FunctionRegisterer {
 	 * @param {MemoryManager} memoryObject
 	 */
 	outputSharedIdFunctions(memoryObject) {
-		const blocks = memoryObject.memoryBlocks ?? [];
+		const blocks = (memoryObject.memoryBlocks ?? [])
+			.filter(block => block.role === 'shared');
 		if (blocks.length === 0) return;
 		const toBuilding = new Instruction([
 			InstructionBuilder.set('__shared_building', 'null')
@@ -924,10 +925,28 @@ export class MemoryAllocationException extends Error {
 }
 
 export class MemoryBlock {
-	constructor(name, size) {
+	/**
+	 * @param {string} name
+	 * @param {number} size
+	 * @param {{role?: 'shared'|'private', stableId?: number|null}} [options]
+	 */
+	constructor(name, size, options = {}) {
 		this.name = name;
 		this.size = size;
+		/*
+		A block is PRIVATE unless it is explicitly marked shared. Only a shared
+		block can be the target of a `shared` pointer; keeping the default
+		private is what stops a shared pointer from silently reaching stack or
+		private globals.
+		*/
+		this.role = options.role === 'shared' ? 'shared' : 'private';
+		this.stableId = Number.isInteger(options.stableId) && options.stableId > 0
+			? options.stableId : null;
 		this.occupation = new Array(size);
+	}
+
+	get isShared() {
+		return this.role === 'shared';
 	}
 }
 
@@ -1104,14 +1123,63 @@ export class MemoryManager {
 		const hasMemory = this.memoryBlocks.length > 0;
 		this.memoryPositionStack = [new MemoryBlockInfo(0, this.reservedSize, !hasMemory, this)];
 		this.variableReference = new Map();
+		this.validateConfiguration();
+		/*
+		A program-level logical id: it is independent of the runtime `@links`
+		order, so it can be stored in shared memory. Only shared blocks get one;
+		a private block has no portable identity at all.
+		*/
+		let nextStableId = 1;
 		this.memoryBlocks.forEach((single, index) => {
-			/*
-			A program-level logical id: it is independent of the runtime
-			`@links` order, so it can be stored in shared memory.
-			*/
-			if (!single.stableId) single.stableId = index + 1;
+			if (single.role === 'shared') {
+				if (!single.stableId) single.stableId = nextStableId;
+				nextStableId = Math.max(nextStableId, single.stableId + 1);
+			} else {
+				single.stableId = null;
+			}
 			for (let i = 0; i < 4; i++) {
 				single.occupation[i] = '__internal_reserve';
+			}
+		});
+	}
+
+	/**
+	 * Reject a configuration the compiler cannot represent, instead of
+	 * silently mapping a shared pointer to the wrong block.
+	 */
+	validateConfiguration() {
+		const names = new Set();
+		const stableIds = new Set();
+		this.memoryBlocks.forEach((block, index) => {
+			block.role = block.role === 'shared' ? 'shared' : 'private';
+			if (block.stableId !== null && block.stableId !== undefined) {
+				if (!Number.isInteger(block.stableId) || block.stableId <= 0) {
+					throw new Error(`Memory block '${block.name}' has an invalid stable id `
+						+ `'${block.stableId}': expected a positive integer`);
+				}
+			}
+			if (!Number.isInteger(block.size) || block.size <= 0) {
+				throw new Error(`Memory block '${block.name}' has an invalid size `
+					+ `'${block.size}': expected a positive integer`);
+			}
+			if (!block.occupation || block.occupation.length !== block.size) {
+				block.occupation = new Array(block.size);
+			}
+			if (names.has(block.name)) {
+				throw new Error(`Duplicate memory block name '${block.name}': every `
+					+ `configured block needs its own name`);
+			}
+			names.add(block.name);
+			if (block.role !== 'shared' && block.stableId) {
+				throw new Error(`Memory block '${block.name}' is private but has a `
+					+ `stable id; only shared blocks can be addressed by shared pointers`);
+			}
+			if (block.role === 'shared' && block.stableId) {
+				if (stableIds.has(block.stableId)) {
+					throw new Error(`Duplicate stable id ${block.stableId} on memory `
+						+ `block '${block.name}': shared blocks must have distinct ids`);
+				}
+				stableIds.add(block.stableId);
 			}
 		});
 	}
@@ -1181,6 +1249,15 @@ export class MemoryManager {
 	outputLinkInitializer() {
 		let result = new Instruction();
 		let baseAddress = 0;
+		/*
+		Program-level neighbours are ordered by stable id, not by the physical
+		block order: a private block may sit between two shared ones, and a
+		shared pointer must never step into it.
+		*/
+		const shared = this.memoryBlocks
+			.filter(block => block.role === 'shared')
+			.sort((a, b) => (a.stableId ?? 0) - (b.stableId ?? 0));
+		const sharedIndex = new Map(shared.map((block, index) => [block, index]));
 		result.concat(InstructionBuilder.set('null_block', 'null'));
 		result.concat(InstructionBuilder.set('null_pos', 'null'));
 		for (let i = 0; i < this.memoryBlocks.length; i++) {
@@ -1203,13 +1280,15 @@ export class MemoryManager {
 			/*
 			Stable-id neighbours for shared pointers. Keeping these in
 			registers avoids changing the four reserved cells of every block;
-			local pointer walking keeps using slots 0/1.
+			local pointer walking keeps using slots 0/1. A private block has no
+			stable id, so both neighbours are 0 there.
 			*/
+			const order = sharedIndex.get(this.memoryBlocks[i]);
 			result.concat(InstructionBuilder.set(`__mc_prevstable_${i}`,
-				String(i === 0 ? 0 : this.memoryBlocks[i - 1].stableId)));
+				String(order === undefined || order === 0 ? 0 : shared[order - 1].stableId)));
 			result.concat(InstructionBuilder.set(`__mc_nextstable_${i}`,
-				String(i === this.memoryBlocks.length - 1 ? 0
-					: this.memoryBlocks[i + 1].stableId)));
+				String(order === undefined || order === shared.length - 1
+					? 0 : shared[order + 1].stableId)));
 			baseAddress += this.memoryBlocks[i].size - this.reservedSize;
 		}
 		return result;

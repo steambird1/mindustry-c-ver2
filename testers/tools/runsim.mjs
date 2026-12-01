@@ -69,12 +69,53 @@ async function collectExtensions(source) {
 	return { source: text, extensions };
 }
 
-export async function compileAndRun(source, memoryBlocks = [{ name: 'bank1', size: 64 }, { name: 'bank2', size: 64 }], extraAttributes = {}) {
+export const DEFAULT_MEMORY_BLOCKS = [
+	/*
+	The shared-pointer tests need one block that may be the target of a
+	`shared` pointer. The compiler itself defaults to private; the test harness
+	opts in explicitly so a normal program keeps its stack in a private block.
+	*/
+	{ name: 'bank1', size: 64, role: 'shared' },
+	{ name: 'bank2', size: 64, role: 'private' }
+];
+
+/**
+ * A test may configure its own blocks:
+ *     // MEMORY: bank1=64:shared, bank2=64:private
+ *     // MEMORY: bank1=64:shared:1, bank2=64:shared:2
+ * The third field is the role, the optional fourth the explicit stable id.
+ * @param {string} source
+ * @returns {{name: string, size: number, role: string, stableId: number|null}[]?}
+ */
+function parseMemoryAnnotation(source) {
+	const match = String(source).match(/\/\/\s*MEMORY:\s*([^\n]*)/);
+	if (!match) return null;
+	const blocks = [];
+	for (const part of match[1].split(',')) {
+		const [name, rest] = part.split('=').map(value => value.trim());
+		if (!name || !rest) continue;
+		const [sizeText, roleText, stableText] = rest.split(':').map(value => value.trim());
+		const size = parseInt(sizeText);
+		if (!Number.isInteger(size) || size <= 0) continue;
+		const stableId = stableText ? parseInt(stableText) : null;
+		blocks.push({
+			name,
+			size,
+			role: roleText === 'shared' ? 'shared' : 'private',
+			stableId: Number.isInteger(stableId) ? stableId : null
+		});
+	}
+	return blocks.length ? blocks : null;
+}
+
+export async function compileAndRun(source, memoryBlocks = null, extraAttributes = {}) {
+	memoryBlocks = memoryBlocks ?? parseMemoryAnnotation(String(source)) ?? DEFAULT_MEMORY_BLOCKS;
 	const config = new AttributeClass();
 	config.setAttribute('targetVersion', 154.3);
 	for (const [k, v] of Object.entries(extraAttributes)) config.setAttribute(k, v);
 	const { source: prepared, extensions } = await collectExtensions(source);
-	const compiler = new Compiler(prepared, memoryBlocks.map(b => new MemoryBlock(b.name, b.size)), config,
+	const compiler = new Compiler(prepared, memoryBlocks.map(b =>
+		new MemoryBlock(b.name, b.size, { role: b.role, stableId: b.stableId })), config,
 		extensions.length ? [...defaultExtensions, ...extensions] : undefined);
 	const log = console.log; console.log = () => {};
 	const result = await compiler.compile();

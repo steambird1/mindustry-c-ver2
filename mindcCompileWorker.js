@@ -15,7 +15,8 @@ AST 节点对象）。放在主线程意味着：
 
 协议
 ----
-  主线程 -> worker : { id: number, code: string, memory: [{name, size}] }
+  主线程 -> worker : { id: number, code: string,
+                       memory: [{name, size, role?: 'shared'|'private', stableId?: number}] }
   worker -> 主线程 : { id, ok, success, code, fatalError, errors, warnings }
                    | { id, ok: false, error, stack }
 
@@ -121,7 +122,10 @@ self.onmessage = async event => {
 	const { id, code, memory } = event.data ?? {};
 	try {
 		const blocks = Array.isArray(memory)
-			? memory.map(block => new MemoryBlock(String(block?.name), Number(block?.size) || 64))
+			? memory.map(block => new MemoryBlock(String(block?.name), Number(block?.size), {
+				role: block?.role,
+				stableId: block?.stableId
+			}))
 			: [];
 
 		const compiler = new Compiler(code ?? '', blocks, null);

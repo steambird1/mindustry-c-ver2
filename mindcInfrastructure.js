@@ -442,7 +442,19 @@ export function isSharedPointerType(type) {
 export function stableIdOfBlock(glob, name) {
 	const block = (glob.memory?.memoryBlocks ?? [])
 		.find(candidate => candidate.name === name);
-	return block?.stableId ?? 0;
+	return (block && block.role === 'shared') ? (block.stableId ?? 0) : 0;
+}
+
+/**
+ * Whether a configured memory block may be the target of a shared pointer.
+ * @param {Globals} glob
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function isSharedMemoryBlock(glob, name) {
+	const block = (glob.memory?.memoryBlocks ?? [])
+		.find(candidate => candidate.name === name);
+	return !!block && block.role === 'shared';
 }
 
 /**
@@ -465,7 +477,8 @@ export function stableIdToBuilding(glob, idOperand, target) {
 		]);
 	}
 	const result = new Instruction([InstructionBuilder.set(target, 'null')]);
-	for (const block of glob.memory?.memoryBlocks ?? []) {
+	for (const block of (glob.memory?.memoryBlocks ?? [])
+		.filter(candidate => candidate.role === 'shared')) {
 		result.concat(InstructionBuilder.select(target, 'equal', idOperand,
 			String(block.stableId ?? 0), block.name, target));
 	}
@@ -488,7 +501,8 @@ export function buildingToStableId(glob, buildingOperand, target) {
 		]);
 	}
 	const result = new Instruction([InstructionBuilder.set(target, '0')]);
-	for (const block of glob.memory?.memoryBlocks ?? []) {
+	for (const block of (glob.memory?.memoryBlocks ?? [])
+		.filter(candidate => candidate.role === 'shared')) {
 		result.concat(InstructionBuilder.select(target, 'equal', buildingOperand,
 			block.name, String(block.stableId ?? 0), target));
 	}
