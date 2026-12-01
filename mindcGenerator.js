@@ -808,6 +808,7 @@ export class CodeGenerator extends ASTVisitor {
 		if (!result.success || !result.position) {
 			if (allocationRole === 'shared') {
 				this.heapMemoryRequired = true;
+				symbol.memoryAllocationFailed = true;
 				this.addError(`Cannot place shared object '${symbol.getAssemblySymbol()}' `
 					+ `in a shared memory block: add one, or make an existing block larger`,
 					symbol.location);
