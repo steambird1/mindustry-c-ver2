@@ -131,6 +131,7 @@ print(lenof(mem));    // 4
 | `near` | 存储位置限定符：要求分配在“近”内存/同一内存块附近，避免跨块。它不改变值的宽度。可用于函数返回类型（`near int *f()`）；声明说明符里的 `near` 作用于最外层指针，内层指针要写 `*near`。 |
 | `remote` | 变量/数组/指针位于**另一个处理器**，见 §9。位置很重要：`remote int *p` 与 `int *remote p` 含义不同。 |
 | `byname` | 指针用“名字”表示，1 个寄存器，见 §8。 |
+| `shared` | 地址空间限定符。`shared T *p` 表示目标在共享内存；`shared T data[4]` 表示对象放在共享块；`shared T *shared p` 表示指针对象本身也放在共享块。见 §5.2。 |
 | `auto` | 不是类型推断；用于 `auto device`、`auto` 参数/结构体成员，见 §6。 |
 
 `inline` 是 C99 关键字；它可以让函数内联。`#pragma noinline` 可以阻止自动内联，`inline` 关键字的优先级更高。
@@ -171,6 +172,42 @@ print(lenof(mem));    // 4
 | `persistent` 局部/全局 | 处理器/程序生命周期 | 加载后第一次使用；未初始化时置零（指针除外） |
 | 文件作用域普通变量 | 本次运行 | 每次运行重新初始化或置零 |
 | `extern` / `remote` | 由所有者/另一端决定 | 不在本程序重置 |
+
+### 5.2 共享内存与 `shared`
+
+内存块配置现在有“用途”和“稳定 ID”：
+
+- `private`（默认）：承载栈、私有全局变量和临时量；
+- `shared`：承载 `shared` 对象和共享指针槽；只有共享块有稳定的 `stableId`。
+
+```c
+shared int data[4];            // 对象放在 shared 块
+shared int *p = &data[1];      // 目标在 shared 块；p 本身是私有指针
+shared int *shared volatile slot;  // 指针对象也放在 shared 块
+```
+
+- `shared T *p` 只描述**目标**；`p` 的存储仍是私有的，除非再写 `*shared`。
+- `shared T x` / `shared T *shared p` 只允许文件作用域对象；局部 `shared` 对象没有固定块，会被拒绝。
+- `int *shared p` 把普通指针放进共享块，但指向私有数据时值不可移植，编译器会要求写成 `shared T *shared p`。
+
+地址空间转换规则：
+
+- 普通指针 → `shared` 指针：允许隐式（类似 `T*` → `const T*`），因为增加了“可在另一侧解析”的承诺；
+- `shared` 指针 → 普通指针：必须显式 cast，因为会丢掉可移植的 building/stable-id 表示；
+- `shared` 与 `byname` / `byvaluename` / `remote` / `near` 之间不转换：它们不是同一类地址，显式 cast 也会被拒绝。
+
+`memsp` 的静态地址也可以直接变成共享指针：
+
+```c
+auto device bank2;
+shared int *p = (shared int*)memsp(bank2, 8);
+```
+
+- 起始块和字面地址在编译期已知时，landing 块必须是 `shared`，否则报错；
+- 运行期地址无法证明 landing 块，暂不支持转 `shared`；
+- `memsp_near` 是 near 指针，和 `shared` 语义冲突，拒绝转换。
+
+两个处理器必须使用相同的共享块配置和相同的 `shared` 对象声明顺序；`stableId` 可以显式配置，留空时按共享块声明顺序分配。私有栈不会再落入共享块，避免共享指针误指栈帧。
 
 ---
 

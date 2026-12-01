@@ -119,6 +119,11 @@ For grammar introduction (about the features unique to Mindustry-C) and examples
   pointers; `#pragma optimize(pointer)` and `struct_pointer`.
 - `auto` parameters, `auto` struct members, and function overloading.
 - `remote` access to another processor's variables, arrays, and pointers.
+- `shared` memory: configure a block as `shared`, place objects with
+  `shared T data[...]`, and store portable pointers with `shared T *p` or
+  `shared T *shared slot`. Ordinary pointers convert to shared implicitly;
+  the reverse needs an explicit cast. `memsp` with a literal address folds
+  into a shared pointer when its landing block is shared.
 - Memory blocks, function stack, recursion (memory-heavy), `asm`, and raw
   Mindustry instructions.
 - Optimizer: constant folding, loop simulation, constant switch folding,

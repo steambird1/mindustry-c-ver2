@@ -2360,6 +2360,43 @@ initializer or assignment (`E_SHARED_POINTER_LOCAL_TARGET`), naming the local
 array; `negative/shared_pointer_local_array_element*.c` cover both paths and
 check that no internal compiler error is reported.
 
+### 7.57.1 Memory block roles, shared storage and address spaces
+
+- A configured memory block now has a `role`: `private` (the default) or
+  `shared`. Only shared blocks receive a program-level `stableId`; private
+  blocks have none. `MemoryManager` validates duplicate names, invalid sizes,
+  duplicate/invalid stable ids, and a stable id on a private block.
+- Allocation has two cursors. Stack frames, temporaries, private globals and
+  ordinary objects use the private cursor; `shared` objects use the shared
+  cursor. A private allocation never spills into a shared block, and a shared
+  object never lands in a private one.
+- Object-level `shared` selects the shared cursor: `shared int data[4]`,
+  `shared struct S s`, and `shared int *shared slot` (the pointer object
+  itself). `shared T *p` only marks the pointee; `p` stays private. Local
+  shared objects and shared parameters are refused. `int *shared p` is refused
+  when the pointee is ordinary: its stored value would not be portable.
+- A shared pointer is still building-backed in registers and a stable id in
+  memory. The new `buildingToLocalId`, `localIdToStableId` and
+  `stableIdToLocalId` helpers cover the remaining address-space mappings.
+- Ordinary pointers convert to shared pointers implicitly; the reverse needs
+  an explicit cast. `shared` never converts to/from `byname`, `remote` or
+  `near`, even with a cast. `isTypeCompatible` only applies the rule when one
+  side is actually shared, so existing name/near/remote behaviour is unchanged.
+- `(shared T*)memsp(bank, literal)` is folded at compile time: the landing
+  block and slot are already known, so the result keeps the building directly
+  and serialization later writes its stable id. A private landing block is a
+  compile error; a run-time address is refused because its landing block is
+  unknown; `memsp_near` is refused as a near/shared conflict.
+- `copyObject`/`writeThrough`/`readThrough` handle a building-backed two-word
+  slot directly. The old width-2 path always ran the slot address through the
+  block chain, which called `getlink` on a building object.
+- Tests: t268/t269/t271/t272/t277/t278/t288–t291 were migrated to explicit
+  shared objects and shared slots; t330 covers both cast directions, t331
+  covers `memsp` folding, t332 covers private/shared allocation separation.
+  Negative tests cover a private landing, a dynamic `memsp`, `memsp_near`,
+  shared→ordinary without a cast, shared↔name, and a shared slot with an
+  ordinary target.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the
