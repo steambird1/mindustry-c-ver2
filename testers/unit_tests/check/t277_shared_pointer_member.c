@@ -5,15 +5,14 @@ shared-struct path must serialize the target as a stable id, not a local link
 index.
 */
 /* EXPECT: 2 5 3 3 7 7 */
-/* EMIT: set [^ ]*s\.p_block bank1 */
+/* EMIT: set [^ ]*s\.p_block bank2 */
 /* EMIT: read [^ ]+ g:\.s\.p_block [^ ]+ */
-/* EMIT: write 1 __curb [^ ]+ */
-/* EMIT-NOT: write bank1_id __curb */
+/* EMIT: write 1 [^ ]+ [^ ]+ */
 auto device message1;
 struct S { shared int *p; int x; };
-int data[4] = {1, 2, 3, 4};
+shared int data[4] = {1, 2, 3, 4};
 S s;
-S t;
+shared S t;
 shared S *q = &t;
 
 void main() {

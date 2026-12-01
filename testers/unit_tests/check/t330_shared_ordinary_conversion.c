@@ -8,7 +8,7 @@ representation:
 The payload and the offset survive both conversions.
 */
 auto device message1;
-int data[4];
+shared int data[4];
 
 void main() {
     data[1] = 42;

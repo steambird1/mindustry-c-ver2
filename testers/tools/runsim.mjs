@@ -75,8 +75,8 @@ export const DEFAULT_MEMORY_BLOCKS = [
 	`shared` pointer. The compiler itself defaults to private; the test harness
 	opts in explicitly so a normal program keeps its stack in a private block.
 	*/
-	{ name: 'bank1', size: 64, role: 'shared' },
-	{ name: 'bank2', size: 64, role: 'private' }
+	{ name: 'bank1', size: 64, role: 'private' },
+	{ name: 'bank2', size: 64, role: 'shared' }
 ];
 
 /**

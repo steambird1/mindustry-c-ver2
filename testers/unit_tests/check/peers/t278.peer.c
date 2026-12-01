@@ -4,11 +4,11 @@ array, and publish its address through a shared pointer member of the shared
 struct. The member is written as a stable id, not this processor's link index.
 */
 auto device message1;
-volatile int main_ready = 0;
-volatile int peer_done = 0;
-int shared_data[4];
+shared volatile int main_ready = 0;
+shared volatile int peer_done = 0;
+shared int shared_data[4];
 struct S { shared int *p; int x; };
-volatile struct S shared_state;
+shared volatile struct S shared_state;
 shared struct S *q = &shared_state;
 
 void main() {

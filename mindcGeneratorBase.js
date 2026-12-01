@@ -953,16 +953,30 @@ export class MemoryBlock {
 export const MEMORY_RESERVE_SIZE = 4;
 
 export class MemoryBlockInfo {
-	constructor(block, position, full, parent = null) {
+	constructor(block, position, full, parent = null, role = 'private') {
 		this.block = block;
 		this.position = position;
 		this.full = full;
 		this.parent = parent;
+		this.role = role;
 		this.reservedSize = MEMORY_RESERVE_SIZE;
 	}
 
 	duplicate() {
-		return new MemoryBlockInfo(this.block, this.position, this.full, this.parent);
+		return new MemoryBlockInfo(this.block, this.position, this.full, this.parent, this.role);
+	}
+
+	/**
+	 * The next block this cursor may use. Private and shared regions do not
+	 * spill into each other: a stack frame must never be allocated in a shared
+	 * block, and a shared object must never land in a private one.
+	 */
+	nextBlockOfRole() {
+		const blocks = this.parent?.memoryBlocks ?? [];
+		for (let index = this.block + 1; index < blocks.length; index++) {
+			if ((blocks[index].role ?? 'private') === this.role) return index;
+		}
+		return -1;
 	}
 
 	// This function now only ESTIMATES (given the internal reservations!)
@@ -989,6 +1003,7 @@ export class MemoryBlockInfo {
 		if (this.parent) {
 			const block = this.parent.memoryBlocks[this.block];
 			if (!block) return false;
+			if ((block.role ?? 'private') !== this.role) return false;
 			return (this.currentRemain() > 0) && (!block.occupation[this.position]);
 		}
 		else return true;
@@ -996,11 +1011,11 @@ export class MemoryBlockInfo {
 
 	skipToNextPage() {
 		if (this.parent) {
-			// `>=` also covers "there is no block at all", which must end the walk
-			if (this.block >= this.parent.memoryBlocks.length - 1) {
+			const next = this.nextBlockOfRole();
+			if (next < 0) {
 				this.full = true;
 			} else {
-				this.block++;
+				this.block = next;
 				this.position = this.reservedSize;
 			}
 		} else {
@@ -1121,9 +1136,23 @@ export class MemoryManager {
 		to succeed on a block that does not exist).
 		*/
 		const hasMemory = this.memoryBlocks.length > 0;
-		this.memoryPositionStack = [new MemoryBlockInfo(0, this.reservedSize, !hasMemory, this)];
 		this.variableReference = new Map();
 		this.validateConfiguration();
+		const privateIndex = this.memoryBlocks.findIndex(block => block.role !== 'shared');
+		const sharedIndex = this.memoryBlocks.findIndex(block => block.role === 'shared');
+		/*
+		The private cursor drives globals, stack frames and temporaries. The
+		shared cursor drives objects explicitly placed in shared memory. They
+		are separate so neither region can silently borrow the other's space.
+		*/
+		this.memoryPositionStack = [new MemoryBlockInfo(
+			privateIndex < 0 ? 0 : privateIndex,
+			this.reservedSize,
+			!hasMemory || privateIndex < 0,
+			this,
+			'private')];
+		this.sharedState = sharedIndex < 0 ? null : new MemoryBlockInfo(
+			sharedIndex, this.reservedSize, false, this, 'shared');
 		/*
 		A program-level logical id: it is independent of the runtime `@links`
 		order, so it can be stored in shared memory. Only shared blocks get one;
@@ -1206,15 +1235,16 @@ export class MemoryManager {
 		return this.memoryBlocks[this.currentState().block].size - this.currentState().position;
 	}
 	
-	assign(name, size) {
+	assign(name, size, role = 'private') {
 		if (this.memoryBlocks.length === 0) {
 			throw new MemoryAllocationException(name, size);
 		}
-		if (this.currentState().full) {
+		const state = role === 'shared' ? this.sharedState : this.currentState();
+		if (!state || state.full) {
 			throw new MemoryAllocationException(name, 0);
 		}
-		const pos = this.currentState().duplicate();
-		this.forwarding(size);
+		const pos = state.duplicate();
+		state.forwarding(size);
 		return pos;
 	}
 	

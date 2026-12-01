@@ -9,6 +9,7 @@ too, so the cross-block case is not replaced by a register layout.
 */
 /* EXPECT: 65 42 */
 /* EMIT: set __arrstep __arridx */
+// MEMORY: bank1=64:private, bank2=64:private
 auto device message1;
 
 int a[70] = array("traditional");

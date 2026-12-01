@@ -30,7 +30,7 @@ import { ensureMemspHelper, ensureMemspForward, remoteDeviceRegOf, remoteNameReg
 	symbolRef, ExportRet, valueClassOf, readThrough, writeThrough, pointerStep,
 	RegistryStructRet, NamePointerRet, MemoryNamePointerRet,
 	arrayRetOf, selectArrayImplementation, accessCostOf,
-	pointerToValue, valueToPointer, contentTypeOf, SPECIAL_CONTENT_TYPES, fixedBuildingAliasOf, isSharedPointerType, isNameableRegisterStruct, pointerAddressSpaceOf,
+	pointerToValue, valueToPointer, contentTypeOf, SPECIAL_CONTENT_TYPES, fixedBuildingAliasOf, isSharedPointerType, isSharedStorageType, isNameableRegisterStruct, pointerAddressSpaceOf,
 	arithmetic, widthOfType, knownContentIdOf, memberTypeOf, InvalidCastException, InfrastructureNotImplementedExpection,
 	ENCODED_OFFSET, ENCODED_RADIX
  } from "./mindcInfrastructure.js";
@@ -436,6 +436,34 @@ export class CodeGenerator extends ASTVisitor {
 		const kind = (type && type.kind) ? type.kind : 'basic';
 		const isStructLike = ['struct', 'union'].includes(kind);
 		const isPointerLike = ['pointer', 'array'].includes(kind);
+		/*
+		`shared` on the OBJECT (`shared int data[4]`, `int *shared slot`)
+		places it in a shared block. `shared int *p` is different: only the
+		pointee is shared, and `p` itself stays private.
+		*/
+		const sharedStorage = isSharedStorageType(type);
+		if (sharedStorage && symbol.kind !== 'function') {
+			if (symbol.kind === 'parameter') {
+				this.addError(`'${symbol.name}' is a shared object parameter: a `
+					+ `shared object needs a fixed memory block, while a parameter `
+					+ `lives in the current stack frame`, symbol.location);
+			} else if (symbol.scope !== this.semantic?.globalScope) {
+				this.addError(`'${symbol.name}' is a local shared object: only `
+					+ `file-scope objects can be placed in a shared block`,
+					symbol.location);
+			}
+			/*
+			A pointer STORED in shared memory must also point at shared memory:
+			its two cells are read by another processor, so a processor-local
+			link id would be meaningless there.
+			*/
+			if (kind === 'pointer' && !isSharedPointerType(type)) {
+				this.addError(`'${symbol.name}' is stored in shared memory but `
+					+ `points to ordinary memory: write 'shared T *shared `
+					+ `${symbol.name}' so the stored address is portable`,
+					symbol.location);
+			}
+		}
 
 		/* ---------- 1. Does it have to live in memory? ---------- */
 		const recursive = this.isInRecursiveFunction(symbol);
@@ -527,7 +555,8 @@ export class CodeGenerator extends ASTVisitor {
 		register: the name alone is enough to find it. Not inside a recursive
 		function though -- the register would be gone when the call returns.
 		*/
-		const staysInRegister = !forced && (addressedByName || addressedAsOutput);
+		const staysInRegister = !forced && !sharedStorage
+			&& (addressedByName || addressedAsOutput);
 
 		if (staysInRegister) {
 			symbol.accessThroughPointer = false;
@@ -540,7 +569,7 @@ export class CodeGenerator extends ASTVisitor {
 			if (!symbol.namePointersOnly && (onlyBuiltinOutputs || takenByNamePointers)) {
 				symbol.namePointersOnly = true;
 			}
-		} else if ((forced || selfVolatile) && symbol.kind !== 'function') {
+		} else if ((forced || selfVolatile || sharedStorage) && symbol.kind !== 'function') {
 			if (isStructLike) {
 				// A struct in memory is reached through a pointer (recursive processor)
 				symbol.implementAsPointer = true;
@@ -660,7 +689,7 @@ export class CodeGenerator extends ASTVisitor {
 					of its own, so asking the allocator for them would waste the
 					very resource the cost model just spent.
 					*/
-					if (this.automaticArraySelectionAllowed(symbol)
+					if (!sharedStorage && this.automaticArraySelectionAllowed(symbol)
 						&& this.arrayStyleFor(symbol).type !== 'traditional') {
 						symbol.size = type ? type.size : symbol.size;
 						symbol.implementAsPointer = true;
@@ -682,6 +711,13 @@ export class CodeGenerator extends ASTVisitor {
 					// BE ADVISED: This implementation means that struct and union ARE CONSIDERED
 					// 'access through pointer' but not a real pointer.
 					break;
+			}
+			if (sharedStorage) {
+				symbol.needMemoryAllocation = true;
+				if (kind === 'pointer' || kind === 'basic') {
+					symbol.accessThroughPointer = true;
+				}
+				if (kind === 'pointer') symbol.implementAsPointer = true;
 			}
 		}
 	}
@@ -713,9 +749,21 @@ export class CodeGenerator extends ASTVisitor {
 			return;
 		}
 
-		const allocator = (size, requireNear, name) => {
+		const sharedStorage = isSharedStorageType(symbol.myType());
+		const allocationRole = sharedStorage ? 'shared' : 'private';
+		const allocator = (size, requireNear, name, role = allocationRole) => {
 			let allocated = false;
 			let location = null;
+			if (role === 'shared') {
+				try {
+					location = this.memory.assign(name, size, 'shared');
+					allocated = true;
+				} catch (e) {
+					allocated = false;
+					location = null;
+				}
+				return { position: location, near: false, success: allocated };
+			}
 			if (requireNear) {
 				let attempt = this.memory.currentState().duplicate(), skippedPage = 0;
 				while (!attempt.full && attempt.currentRemain() < size) {
@@ -758,6 +806,13 @@ export class CodeGenerator extends ASTVisitor {
 		symbol.needMemoryAllocation = true;
 		const result = allocator(symbol.size, symbol.isNearPointer, symbol.getAssemblySymbol());
 		if (!result.success || !result.position) {
+			if (allocationRole === 'shared') {
+				this.heapMemoryRequired = true;
+				this.addError(`Cannot place shared object '${symbol.getAssemblySymbol()}' `
+					+ `in a shared memory block: add one, or make an existing block larger`,
+					symbol.location);
+				return;
+			}
 			const canUseRegisters = this.canDegradeToRegisters(symbol);
 			symbol.memoryAllocationFailed = true;
 			if (!canUseRegisters) {
@@ -1520,11 +1575,29 @@ export class CodeGenerator extends ASTVisitor {
 			if (error instanceof InfrastructureNotImplementedExpection
 				&& isSharedPointerType(target?.type)
 				&& /shared pointer/i.test(String(error.message))) {
-				this.reportSharedPointerTarget(node);
+				if (/private memory block/i.test(String(error.message))) {
+					const match = String(error.message).match(/private memory block '([^']+)'/);
+					this.reportSharedPointerPrivateBlock(node, match?.[1] ?? '?');
+				} else {
+					this.reportSharedPointerTarget(node);
+				}
 				return new Instruction([], 'null', new Map([['disallowReplacement', true]]));
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * Report a shared pointer aimed at a block configured as private.
+	 * @param {any} [node]
+	 * @param {string} blockName
+	 */
+	reportSharedPointerPrivateBlock(node, blockName) {
+		const location = node?.location ?? node ?? null;
+		this.addError(`a shared pointer cannot refer to the private memory block `
+			+ `'${blockName}': mark that block shared, or put the shared data in `
+			+ `a block with role 'shared'`,
+			location, { code: 'E_SHARED_POINTER_PRIVATE_BLOCK' });
 	}
 
 	/**
@@ -5487,7 +5560,17 @@ export class CodeGenerator extends ASTVisitor {
 			if (memspValue !== null) return memspValue;
 		}
 		if (sourceSpace && targetSpace && sourceSpace !== targetSpace) {
-			return value.convertTo(target);
+			try {
+				return value.convertTo(target);
+			} catch (error) {
+				if (error instanceof InfrastructureNotImplementedExpection
+					&& /private memory block/i.test(String(error.message))) {
+					const match = String(error.message).match(/private memory block '([^']+)'/);
+					this.reportSharedPointerPrivateBlock(sourceNode, match?.[1] ?? '?');
+					return value.get();
+				}
+				throw error;
+			}
 		}
 		// float -> integer : truncate, unless the value is already integral
 		if (['float', 'double'].includes(sourceType.name)) {

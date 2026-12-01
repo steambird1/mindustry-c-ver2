@@ -660,6 +660,10 @@ export function convertPointerAddressSpace(glob, value, dst, srcSpace, dstSpace)
 			if (symbol) alias = fixedArrayStorageAlias(glob, symbol)
 				?? fixedStorageBuildingAlias(glob, symbol);
 		}
+		if (alias && !isSharedMemoryBlock(glob, alias)) {
+			throw new InfrastructureNotImplementedExpection(
+				`a shared pointer cannot refer to the private memory block '${alias}'`);
+		}
 		let building;
 		if (alias) {
 			building = alias;
@@ -710,6 +714,19 @@ export function readThrough(glob, pointer, target, width = 1, isNear = false, bu
 		// so the block may be read straight from there instead of a copy.
 		return glob.memory.outputPointerFetchOf(pointer, target);
 	}
+	/*
+	A building-backed slot is already a real building; running its block half
+	through `__pointerForward` would `getlink` a building object. The two
+	cells of a pointer slot are allocated together, so they are in one block.
+	*/
+	if (buildingAlias) {
+		const next = glob.tmp(glob.semantic.getTypeInfo('int'));
+		return new Instruction([
+			InstructionBuilder.read(`${target}_block`, buildingAlias, `${pointer}_pos`),
+			InstructionBuilder.op('add', next, `${pointer}_pos`, 1),
+			InstructionBuilder.read(`${target}_pos`, buildingAlias, next)
+		]);
+	}
 	return new Instruction([
 		glob.memory.outputPointerFetchOf(pointer, `${target}_block`),
 		peekNext(glob, pointer, isNear),
@@ -733,6 +750,14 @@ export function writeThrough(glob, pointer, value, width = 1, isNear = false,
 			return InstructionBuilder.write(value, buildingAlias, `${pointer}_pos`);
 		}
 		return glob.memory.outputPointerStorageOf(pointer, value);
+	}
+	if (buildingAlias) {
+		const next = glob.tmp(glob.semantic.getTypeInfo('int'));
+		return new Instruction([
+			InstructionBuilder.write(valueBlock ?? `${value}_block`, buildingAlias, `${pointer}_pos`),
+			InstructionBuilder.op('add', next, `${pointer}_pos`, 1),
+			InstructionBuilder.write(`${value}_pos`, buildingAlias, next)
+		]);
 	}
 	return new Instruction([
 		glob.memory.outputPointerStorageOf(pointer, valueBlock ?? `${value}_block`),
@@ -1450,6 +1475,11 @@ export class PointerRet extends VariableRet {
 	storageBlockName() {
 		if (isSharedPointerType(this.type)) {
 			if (this.blockIsBuilding && this.buildingAlias) {
+				if (!isSharedMemoryBlock(this.glob, this.buildingAlias)) {
+					throw new InfrastructureNotImplementedExpection(
+						`a shared pointer cannot refer to the private memory block `
+						+ `'${this.buildingAlias}'`);
+				}
 				const id = stableIdOfBlock(this.glob, this.buildingAlias);
 				if (id > 0) return String(id);
 			}
@@ -1672,6 +1702,10 @@ export class RefPointerRet extends PointerRet {
 					?? glob.generator?.currentScope?.lookup?.(base) ?? null;
 				if (symbol) alias = fixedArrayStorageAlias(glob, symbol)
 					?? fixedStorageBuildingAlias(glob, symbol);
+			}
+			if (alias && !isSharedMemoryBlock(glob, alias)) {
+				throw new InfrastructureNotImplementedExpection(
+					`a shared pointer cannot refer to the private memory block '${alias}'`);
 			}
 			blockIsBuilding = !!alias || value.blockIsBuilding;
 			blockValue = alias ?? (value.blockIsBuilding ? `${value.name}_block` : null);
@@ -1938,6 +1972,11 @@ export class MemoryRefRet extends VariableRet {
 			if (!(converted instanceof PointerRet) || !converted.blockIsBuilding) {
 				throw new InfrastructureNotImplementedExpection(
 					'a shared pointer needs a building-backed value to serialize');
+			}
+			if (converted.buildingAlias && !isSharedMemoryBlock(glob, converted.buildingAlias)) {
+				throw new InfrastructureNotImplementedExpection(
+					`a shared pointer cannot refer to the private memory block `
+					+ `'${converted.buildingAlias}'`);
 			}
 			if (converted.buildingAlias) {
 				const id = stableIdOfBlock(glob, converted.buildingAlias);
