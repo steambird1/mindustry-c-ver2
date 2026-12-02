@@ -334,7 +334,7 @@ int enc[4] = array("encoded", {1, 2, 3, 4});
 | `embedded_divided` | 每个元素一个寄存器，读取用选择链；适合小数组。 |
 | `embedded_lookup` | 用 `lookup` + `sensor` 的表；需要 v150 和内容表。单 cell 元素或单寄存器 packed struct 可用。 |
 | `embedded_lookup_item` / `_liquid` / `_unit` / `_block` | 显式指定 lookup 表类别，跨处理器时尤其有用。 |
-| `encoded` | 整个常量数组编码成 base-57 字符串表；只适合常量、不可写。 |
+| `encoded` | 整个常量数组编码成 base-57 字符串表；v150+；只读，可作为只读 handle 和 slice 的来源，写入/`veccpy` 目标会被拒绝。 |
 
 `array("...")` 必须给字符串字面量；`encoded` 必须同时给内容列表。具体布局也可能因为“内存不够/指令预算”回退或换用别的实现；`#pragma optimize(array)` 打开自动布局选择，显式 `array()` 请求优先。
 - `embedded_divided` 支持单 cell 元素、`byname` 指针元素和由单寄存器叶子（单 cell、`byname` 指针、位域 storage cell、嵌套 registry struct）组成的 flat struct 元素。struct 元素按 `<array>_<i>.<leaf>` 命名；位域字段共享 `<array>_<i>.__bitsN`，`byname` 成员是 `<array>_<i>.p`。
@@ -354,7 +354,7 @@ a = mem;          // 绑定；之后 a[2] 访问 mem[2]
 - 句柄是一个**一维 span**：长度字段 16 bit（最多 65535 个元素），get/set 行号和切片起点各 12 bit。多维数组展平后才能作为句柄传递；超过长度上限时应改用 memory 指针。
 - 切片是**元素序列的视图**，不是地址：`g[i]` 去掉一维并把剩余维度展平；`slice(x, 起点[, 终点])` 取显式的 `[起点, 终点)` 区间（终点省略即到结尾）；`&a[i]` / `a + i` 是 memory 数组的地址写法，等价于从该元素到数组末尾的视图。handle 复用根数组的 helper，起点偏移打包在句柄里，所以复制和重新绑定都保持原来的起点，`slice(h, i)` 还能在已有偏移上继续叠加。
 - `embedded` 数组也有切片：`e[i]`（多维克）和 `slice(e, s, e)` 都可用，因为 helper 本来就是“下标 → 元素”的描述。但 `&e[i]` / `e + i` 是地址运算，embedded 没有地址，会被拒绝并提示改用 `slice`。
-- 切片根不能是 remote 数组（helper 行号是本处理器的），也不能是 `encoded` / `lookup` 常量表（没有可写的存储）；元素占多个寄存器的数组也不行。起点上限 4095 个元素（常量在编译期检查，运行时检查）。
+- 切片根必须“可读且有长度”：remote 数组不行（helper 行号是本处理器的），`lookup` 常量表也不行（下标是内容 id，不是位置）；元素占多个寄存器的数组同样不行。`encoded` 常量表可以切片（元素 `i` 就是第 `i` 个值，helper 本来就是 `select` 链），但视图只读；`&table[i]` / `table + i` 仍被拒绝（常量表没有地址）。起点上限 4095 个元素（常量在编译期检查，运行时检查）。
 - 视图可以直接用：`lenof(slice(...))`、`sizeof(slice(...))`、`slice(a,1,4)[i]`。绑定到 `int b[]` 保留长度；绑定到**具体长度**的数组（`int b[3] = ...`）会被拒绝——它有自己的存储，复制元素请用 `veccpy(b, slice(...))`。
 - 使用前必须绑定；未绑定使用是编译错误。
 - 可以重新绑定；`a = b;` 把句柄复制过去（当两边都是句柄时），不是复制元素。
@@ -507,7 +507,7 @@ remote int *p = remote(processor1, qq);      // 指针本身在对端
 - 复合字面量支持标准 C99 写法 `(type){ ... }`：标量得到值，结构体/联合体/数组得到带作用域生命周期的隐藏对象；`&(T){ ... }` 可取地址，`(struct P){ ... }.field` 和 `(int[]){ ... }[i]` 可直接后缀访问。旧的 `(type)({ ... })` 仍可用；裸 `{ ... }` 仍保持原来的 `null_t` 语义。未写长度的数组维度由初始化器（含 `[index]` designator）推断。
 - 当复合字面量直接作为**数组声明的初始化器**时（`int a[3] = (int[]){...}`、`int a[] = (int[]){...}`），它初始化 `a` 自己的存储，不是 `a` 到隐藏对象的别名；元素类型、维度和长度会被校验。指针/表达式上下文仍保留隐藏对象。
 - cast 的抽象数组类型按“基类型 → 指针层级 → 数组维度”构造，因此 `(struct P[2][2])` 和 `(int *[2][2])` 保留真实形状。多维寄存器数组支持单 cell 元素和单寄存器叶子的 flat struct（含位域 storage、`byname` 成员）；普通指针/union/含数组的 struct 元素使用 memory 布局。
-- `handle` 是**一维 span**：多维数组可以传给 `int s[]`/`int s[N]` 并用行优先扁平下标访问；固定 `int s[2][3]` 参数保留形状，嵌套下标由编译器展平。handle 的 length 字段是 16 bit（最多 65535 个元素），set/get 行号和切片起点各 12 bit。memory 数组和 `embedded` 数组都可以切片（`g[i]`、`slice(x, s[, e])`），起点随句柄传递；`&a[i]` / `a + i` 是 memory 地址写法，embedded 上会被拒绝。`const` 句柄是只读值，常量表（encoded/packed）只能以只读句柄参与条件选择，写入、`veccpy`/`vecalias` 目标或传给可写参数都会被拒绝。
+- `handle` 是**一维 span**：多维数组可以传给 `int s[]`/`int s[N]` 并用行优先扁平下标访问；固定 `int s[2][3]` 参数保留形状，嵌套下标由编译器展平。handle 的 length 字段是 16 bit（最多 65535 个元素），set/get 行号和切片起点各 12 bit。memory 数组、`embedded` 数组和 `encoded` 常量表都可以切片（`g[i]`、`slice(x, s[, e])`），起点随句柄传递；`&a[i]` / `a + i` 是 memory 地址写法，embedded/encoded 上会被拒绝。`const` 句柄是只读值，常量表（encoded/packed）天生只读：它们能以只读句柄参与条件选择，也能被切片为只读视图，但写入、`veccpy`/`vecalias` 目标或传给可写参数都会被拒绝。
 - 嵌套 designator 和 union designator 暂不支持；多维数组指针 `int (*p)[3]` 暂不支持。
 - 前向声明：`struct P;`、`union P;`、`typedef struct P P;` 声明一个不完整类型；后续定义补全同一个类型对象。完成前只能通过指针使用它；按值声明变量/成员或 `sizeof` 会被拒绝。互指结构体和模板结构体（含 `auto` 成员）都可以这样写。
 - 函数原型：`int f(int);` 可以出现在定义之前，调用方不必先看到函数体。原型与定义按参数类型合并，重复原型合法；两个定义、返回类型不一致会报错。未调用的原型可以没有定义，调用了就会报 “declared but never defined”。`auto` 原型只加入模板条目，不自行展开版本。

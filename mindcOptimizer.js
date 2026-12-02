@@ -6048,9 +6048,13 @@ export class Optimizer extends ASTVisitor {
 				if (!symbol.arrayHasRuntimeWrite) {
 					/*
 					Nothing writes to it any more, so it can live in the cheapest
-					constant representation instead of in memory.
+					constant representation instead of in memory -- but `encoded`
+					reads a base-57 string with the v150 string instructions, so
+					below v150 the array keeps the layout the generator's
+					conservative path picks (memory, or divided registers).
 					*/
-					if (!symbol.requestedArrayImplementation) {
+					const version = this.compiler?.config?.getAttribute('targetVersion') ?? 0;
+					if (!symbol.requestedArrayImplementation && version >= 150) {
 						symbol.requestedArrayImplementation = 'encoded';
 						/*
 						This is the compiler's choice, not an `array("encoded")`

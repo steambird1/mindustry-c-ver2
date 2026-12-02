@@ -112,16 +112,17 @@ int part[] = slice(a, 1, 4);  // an explicit [1, 4) range: lenof 3
 Rules:
 
 - **`slice(x, start[, end])` is the general form.** `end` is exclusive; omitting it
-  means "to the end of `x`". It works on a memory array, an `embedded` array and a
-  handle, because it is defined on the element **sequence**, not on an address.
+  means "to the end of `x`". It works on a memory array, an `embedded` array, an
+  `encoded` constant table (read-only) and a handle, because it is defined on the
+  element **sequence**, not on an address.
 - **`g[i]` drops a dimension.** It flattens the remaining ones: `grid[i]` is a 1-D
   row, and from a 3-D array `g3[i]` is the flattened 2-D remainder (`lenof` is the
   product of the remaining dimensions). A register layout can carry it too — the
-  root's helper is an index-to-element description (`select`, or lookup), and the
+  root's helper is an index-to-element description (a `select` chain), and the
   slice offset is simply added to the index.
 - **`&a[i]` and `a + i` are addresses**, and only a **memory** array has one. On an
-  `embedded` array they are refused (`&e[i]` has no address; `e + i` would step
-  registers), with a message pointing at `slice(e, i)`.
+  `embedded` or `encoded` array they are refused (`&e[i]` has no address; `e + i`
+  would step registers), with a message pointing at `slice(e, i)`.
 - The start may be a run-time value. The length is then packed into the handle at
   run time (`slice(a, i, j)` costs two or three instructions more, not a new
   helper).
@@ -134,10 +135,15 @@ Rules:
   first (`int b[] = ...;`) if you need the array's cell count. Binding it to an open handle (`int b[] = ...`) keeps the
   length for `lenof`; a **concrete** array (`int b[3] = slice(...)`) is refused —
   it has storage of its own, so use `veccpy(b, slice(...))` to copy the elements.
-- The root must be readable through a helper: a remote array is refused (helper
-  line numbers are local), and so are `encoded` / `lookup` constant tables (there
-  is no writable storage to view) and arrays whose elements occupy several
-  registers (a handle reaches one cell at a time).
+- The root must be readable through a helper and have a length. A remote array
+  is refused (helper line numbers are local), and so is a `lookup` table (its
+  subscript is a content id, not a position) and arrays whose elements occupy
+  several registers (a handle reaches one cell at a time).
+- An `encoded` constant table IS viewable: element `i` really is the i-th
+  value, and its handle helper is already an index-to-element description
+  (`select` over the literals). The view is **read-only** -- the table has no
+  cells -- so bind it to a `const` handle. `&table[i]` and `table + i` stay
+  refused: there is no address to take.
 - The start is 12 bits wide (4095 elements); a constant start beyond that is refused
   at compile time. A run-time start is not checked.
 - Struct member arrays are not slices yet: bound the member from a function that
@@ -159,6 +165,10 @@ print(lenof(h));                             // fine
 h[0] = 9;                                    // compile error
 ```
 
+- An `encoded` table is read-only **by construction**, whether or not the
+  declaration says `const`: its elements are the base-57 representation, so
+  `h[0] = 9`, `veccpy` into it and passing it to `int s[]` are refused. Such
+  tables need v150 (their dynamic subscript reads a string).
 - A conditional is read-only when **either** branch is; a copy of a read-only handle
   must be declared `const` too, and passing one to `int s[]` is refused (declare the
   parameter `const int s[]` if the callee does not write).
@@ -180,7 +190,7 @@ Like `vecalias` / `veccpy`, `slice` is a reserved builtin name.
 | :-: | :-: |
 | `int lenof(array)` | Number of elements in a dimension: `lenof(grid)` is the row count, `lenof(grid[0])` is the length of a row. Takes an **array**, not a pointer — `lenof` on a pointer is an error. |
 | `int widthof(type_or_expr)` | Registers the value occupies. Works on a type name (`widthof(int[4])`) or on an expression. |
-| `array slice(array x, int start[, int end])` | A **view** of `x`'s element sequence, starting at `start` and ending before `end` (omitted: to the end). Returns a handle, so it works on a memory array, an `embedded` array and another handle. See [Slices](#slices). |
+| `array slice(array x, int start[, int end])` | A **view** of `x`'s element sequence, starting at `start` and ending before `end` (omitted: to the end). Returns a handle, so it works on a memory array, an `embedded` array, an `encoded` constant table (read-only) and another handle. See [Slices](#slices). |
 
 ### Binding And Copying
 
