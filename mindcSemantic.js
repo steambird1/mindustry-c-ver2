@@ -3275,7 +3275,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				branch.symbol.handleReadonly === true
 				|| branch.symbol.isConst === true
 				|| this.isReadonlyArrayType(branch.symbol.myType?.())
-				|| branch.symbol.requestedArrayImplementation === 'encoded');
+				|| this.arrayImplementationOf(branch.symbol) === 'encoded');
 			if ((this.isReadonlyArrayType(type) || readonlyBranch)
 				&& symbol.isConst !== true) {
 				this.addError(
@@ -3324,7 +3324,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 					: this.flatArrayTypeOf(elementBase);
 				if ((this.isReadonlyArrayType(type)
 					|| this.isReadonlyArrayType(slice.symbol.myType?.())
-					|| slice.symbol.isConst === true)
+					|| slice.symbol.isConst === true
+					|| this.arrayImplementationOf(slice.symbol) === 'encoded')
 					&& symbol.isConst !== true) {
 					this.addError(
 						`Cannot bind a slice of a read-only array to '${declarator.name}': `
@@ -3895,6 +3896,27 @@ export class SemanticAnalyzer extends ASTVisitor {
 				initializer.location);
 			return;
 		}
+		const contents = (args.length >= 2 && args[1].type === 'InitializerList') ? args[1] : null;
+		/*
+		An encoded array is READ with the v150 string instructions: a dynamic
+		subscript emits `read "<base-57 table>" index`. Choosing the layout
+		below v150 would therefore ship code the target cannot run. Refuse the
+		request and name the layouts that need no string access.
+		*/
+		if (requested === 'encoded' && (this.targetVersion ?? 0) < 150) {
+			this.addError(
+				`array("encoded") requires v150 or higher: its elements are read with `
+				+ `the v150 string instructions. Use array("embedded_divided", ...) or a `
+				+ `plain array for an older target`,
+				initializer.location);
+			/*
+			Consume the `array(...)` builtin so the error above is the only
+			one: leaving it in place makes the generator say the identifier
+			'array' is undeclared.
+			*/
+			if (contents) declarator.initializer = contents;
+			return;
+		}
 		/*
 		One name per element only works for layout-compatible elements. A
 		`byname` pointer is one register; an ordinary pointer, struct or union
@@ -3943,7 +3965,6 @@ export class SemanticAnalyzer extends ASTVisitor {
 				return;
 			}
 		}
-		const contents = (args.length >= 2 && args[1].type === 'InitializerList') ? args[1] : null;
 		if (requested === 'encoded' && !contents) {
 			this.addError(`An encoded array must be given its contents: array("encoded", {...})`,
 				initializer.location);
@@ -5407,10 +5428,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 						const implementation = this.arrayImplementationOf(rootSymbol);
 						if (implementation !== 'memory' && implementation !== 'remote') {
 							this.addError(
-								`Cannot take the address of '${rootSymbol.name}[...]': its `
-								+ `layout is ${implementation ? `'${implementation}'` : 'a register layout'}, `
-								+ `so the elements are separate registers. Use `
-								+ `'slice(${rootSymbol.name}, i)' for a view`,
+								implementation === 'encoded'
+									? `Cannot take the address of '${rootSymbol.name}[...]': it `
+										+ `is an encoded constant table, which has no address. Use `
+										+ `'slice(${rootSymbol.name}, i)' for a view`
+									: `Cannot take the address of '${rootSymbol.name}[...]': its `
+										+ `layout is ${implementation ? `'${implementation}'` : 'a register layout'}, `
+										+ `so the elements are separate registers. Use `
+										+ `'slice(${rootSymbol.name}, i)' for a view`,
 								node.location);
 							return;
 						}
@@ -6358,7 +6383,7 @@ export class SemanticAnalyzer extends ASTVisitor {
                 branch.symbol.handleReadonly === true
                 || branch.symbol.isConst === true
                 || this.isReadonlyArrayType(branch.symbol.myType?.())
-                || branch.symbol.requestedArrayImplementation === 'encoded');
+                || this.arrayImplementationOf(branch.symbol) === 'encoded');
             if (readonly) {
                 if (left.isConst !== true && left.handleReadonly !== true) {
                     this.addError(
@@ -6605,13 +6630,19 @@ export class SemanticAnalyzer extends ASTVisitor {
             || source.arrayParamRep === 'handle'
             || this.hasOpenDimension(sourceType);
         const requested = source.requestedArrayImplementation ?? null;
+        /*
+        A slice is a read-only VIEW of an element sequence, so it needs a
+        readable index -> element description and a length -- not storage that
+        can be written. `encoded` is exactly that: its helper selects a literal.
+        `lookup` is different: its index is a CONTENT id, not a position, so a
+        range has no element meaning.
+        */
         if (!isHandle && requested && requested !== 'traditional'
-            && requested !== 'embedded' && requested !== 'embedded_divided') {
-            const reason = requested === 'encoded'
-                ? `it is a constant table with no writable storage`
-                : requested.startsWith('embedded_lookup')
-                    ? `it is a lookup table, indexed by content rather than by position`
-                    : `it was asked to use the '${requested}' layout`;
+            && requested !== 'embedded' && requested !== 'embedded_divided'
+            && requested !== 'encoded') {
+            const reason = requested.startsWith('embedded_lookup')
+                ? `it is a lookup table, indexed by content rather than by position`
+                : `it was asked to use the '${requested}' layout`;
             this.addError(`Cannot slice '${source.name}': ${reason}`, node.location);
             return;
         }
@@ -6683,8 +6714,14 @@ export class SemanticAnalyzer extends ASTVisitor {
         }
         let type = this.flatArrayTypeOf(sourceType,
             length === null ? NaN : length);
+        /*
+        `encoded` is read-only BY CONSTRUCTION, like a `const` table: its
+        elements have no cells, so the view may never promise a write. That is
+        true even when the declaration itself is not spelled `const`.
+        */
         if (source.handleReadonly === true || source.isConst === true
-            || this.isReadonlyArrayType(sourceType)) {
+            || this.isReadonlyArrayType(sourceType)
+            || this.arrayImplementationOf(source) === 'encoded') {
             type = this.readonlyArrayType(type);
         }
         node.dataType = type;
@@ -6830,15 +6867,28 @@ export class SemanticAnalyzer extends ASTVisitor {
         */
         const requested = symbol.requestedArrayImplementation ?? null;
         if (requested && requested !== 'traditional') {
-            const registerSlice = requested === 'embedded'
-                || requested === 'embedded_divided';
+            /*
+            A register layout reaches an element by an index -> cell
+            description, which is all a view needs. `encoded` is a register
+            description too (a select over literals), so a row of a constant
+            table is viewable even though nothing may be written through it.
+            */
+            const viewable = requested === 'embedded'
+                || requested === 'embedded_divided'
+                || requested === 'encoded';
             if (pointerForm) {
+                if (requested === 'encoded') {
+                    return fail(
+                        `Cannot take an address into '${root.name}': it is an `
+                        + `encoded constant table, which has no address. Use `
+                        + `'slice(${root.name}, i)' for a view`);
+                }
                 return fail(
                     `Cannot take an address into '${root.name}': its layout is `
                     + `'${requested}', and the elements are separate registers. `
                     + `Use 'slice(${root.name}, i)' for a view`);
             }
-            if (!registerSlice) {
+            if (!viewable) {
                 return fail(
                     `Cannot slice '${root.name}': '${requested}' is not an element `
                     + `sequence that can be viewed`);
@@ -6969,7 +7019,8 @@ export class SemanticAnalyzer extends ASTVisitor {
     bindSliceHandle(declarator, symbol, slice, type) {
         if (symbol.isConst === true || this.isReadonlyArrayType(type)
             || slice.symbol.isConst === true
-            || this.isReadonlyArrayType(slice.symbol.myType?.())) {
+            || this.isReadonlyArrayType(slice.symbol.myType?.())
+            || this.arrayImplementationOf(slice.symbol) === 'encoded') {
             type = this.readonlyArrayType(type);
             symbol.handleReadonly = true;
         }
@@ -7004,6 +7055,12 @@ export class SemanticAnalyzer extends ASTVisitor {
     markArrayReachableByHandle(symbol) {
         const root = this.arrayRootOf(symbol ?? null) ?? symbol ?? null;
         if (!root) return;
+        /*
+        A constant table is marked too, even though it has no storage: the
+        flag is what stops the optimizer from folding `g[1]` (a ROW of a
+        multi-dimensional constant table) into the row's values, which would
+        leave the handle binding with no array to pack.
+        */
         root.arrayEscapes = true;
         root.nativeBlockUnsafe = true;
     }
@@ -7233,6 +7290,19 @@ export class SemanticAnalyzer extends ASTVisitor {
             return;
         }
         /*
+        An encoded table is read-only BY CONSTRUCTION, even when the
+        declaration is not spelled `const`: its elements are the base-57
+        representation, and there is no cell for a copied value to land in.
+        */
+        if (destinationImpl === 'encoded') {
+            this.addError(
+                `Cannot veccpy into '${destinationSymbol?.name ?? 'it'}': it is an `
+                + `encoded constant table with no cells for the copied elements to `
+                + `land in`,
+                destination.location);
+            return;
+        }
+        /*
         The loop needs a bound, so the destination has to have a length to
         count up to. Every layout has one except a handle, and that was just
         refused above.
@@ -7305,6 +7375,27 @@ export class SemanticAnalyzer extends ASTVisitor {
         return { alias, target };
     }
 
+    /**
+     * The array an element write names, looking through nested subscripts:
+     * `enc[i]` and `grid[i][j]` both answer the root symbol.
+     *
+     * Only a named array has a layout to ask about; a pointer or a struct
+     * member expression answers null.
+     *
+     * @param {any} left the assignment target
+     * @returns {SymbolEntry?}
+     */
+    arrayRootOfElement(left) {
+        if (!left || left.type !== 'MemberExpression') return null;
+        let cursor = left;
+        while (cursor?.type === 'MemberExpression'
+            && cursor.getAttribute?.('computed') === true) {
+            cursor = cursor.children?.[0] ?? cursor.object ?? null;
+        }
+        if (cursor?.type !== 'Identifier') return null;
+        return this.symbolOfArrayExpression(cursor);
+    }
+
     visitAssignmentExpression(node) {
         this.visit(node.left);
         /*
@@ -7369,6 +7460,21 @@ export class SemanticAnalyzer extends ASTVisitor {
                     `Cannot assign to '${alias.name}': it is an alias of '${target.name}', which is `
                     + `an encoded constant table with no cells for the write to land in. Give `
                     + `'${alias.name}' its own storage instead of aliasing a constant`,
+                    node.location);
+                return;
+            }
+            /*
+            A DIRECT write to an encoded table. The elements are the
+            representation itself, so there is no cell for the value to land
+            in. Without this the constant-index form reached the generator as
+            an immediate and crashed with "Invalid cast: cannot store int into
+            int"; the dynamic form threw an infrastructure error.
+            */
+            const writeRoot = this.arrayRootOfElement(node.left);
+            if (writeRoot && this.arrayImplementationOf(writeRoot) === 'encoded') {
+                this.addError(
+                    `Cannot assign to '${writeRoot.name}': it is an encoded constant `
+                    + `table with no cells for the write to land in`,
                     node.location);
                 return;
             }

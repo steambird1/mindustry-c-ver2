@@ -3448,7 +3448,8 @@ class PackedSlotRet extends VariableRet {
  *
  * The numbers are per-access estimates used only to *compare* layouts;
  * the traditional layout additionally needs `length * size` memory
- * cells, and everything but the traditional layout needs v150.
+ * cells. `encoded` and `lookup` need v150 (they read their elements out of
+ * a string / content table); a divided register layout works on any target.
  */
 export function accessCostOf(kind, length, digits = 1) {
 	switch (kind) {
@@ -5407,7 +5408,7 @@ export function ensureArrayHandle(glob, array) {
  *     bits  0..11  get helper line number   (12 bits)
  *     bits 12..23  set helper line number   (12 bits)
  *     bits 24..39  length, element count    (16 bits)
- *     bits 40..51  size, cells per element  (12 bits)
+ *     bits 40..51  slice offset             (12 bits)
  *
  * The length field used to be 12 bits, which capped every handle at 4095
  * elements -- exactly the limit a flattened multidimensional array can hit.
@@ -5828,7 +5829,13 @@ export function selectArrayImplementation(info) {
 			candidates.push({ type: 'embedded', implement: 'lookup',
 				cost: accessCostOf('embedded.lookup', length) });
 		}
-		if (isConst && singleCell) {
+		/*
+		`encoded` reads its elements out of a base-57 string with the v150
+		string instructions, so it is not a candidate below v150. The cost
+		model must make the same choice: a layout the target cannot run is
+		not cheaper, it is wrong.
+		*/
+		if (version >= 150 && isConst && singleCell) {
 			const mapping = buildEncodedMapping(values ?? new Array(length).fill(0));
 			candidates.push({ type: 'encoded', implement: null,
 				cost: accessCostOf('encoded', length, mapping.digits) });
@@ -5879,7 +5886,7 @@ export function selectArrayImplementation(info) {
 		&& lookupNames.length >= length && lookupValuesOk) {
 		add('embedded', 'lookup', 'embedded.lookup');
 	}
-	if (isConst && singleCell) {
+	if (version >= 150 && isConst && singleCell) {
 		const mapping = buildEncodedMapping(values ?? new Array(length).fill(0));
 		add('encoded', null, 'encoded', { digits: mapping.digits });
 	}

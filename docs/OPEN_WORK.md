@@ -114,7 +114,7 @@ open. What remains is the known gaps recorded in §6 and `testers/INFO.md`.
 | qualifier/type matrix (§7.57) | **done**; shared scalar/array decay, aggregate pointer members, and aggregate array elements keep their fixed-storage building, including dynamic indices | §7.57 |
 | unified byname name packets (§7.58) | **partial**; register structs (flat or nested, including device/string_t), ordinary/shared pointer members and `byname` pointer members use name packets, arrays still rejected | §7.58 |
 | C99 VLA (§7.59) | **partial**; parameter and recursive function-scope VLAs, `[*]` prototype parameters, function-scope VLA typedefs, multidimensional runtime strides, runtime stack allocation, runtime `sizeof`/`lenof`; block/loop VLAs and inner `[*]` remain out of scope | §7.59 |
-| slice views (§7.60) | **done**; `g[i]` for memory and embedded, `slice(x,start[,end])` intrinsic, handle reslicing, direct subscripts, read-only propagation; `&a[i]`/`a+i` remain memory-only; tests t298/t299 + 8 negatives | §7.60 |
+| slice views (§7.60) | **done**; `g[i]` for memory, embedded and encoded, `slice(x,start[,end])` intrinsic, handle reslicing, direct subscripts, read-only propagation; `&a[i]`/`a+i` remain memory-only; tests t298/t299 and t327–t329 + negatives | §7.60, §7.66 |
 | `m = remote(@this, r)` (§6) | **done** �?`be3aeb8`, `negative/remote_as_value_refused.c`; `remote()` is a binding form and is refused as a value | §7.3, §6 |
 | §4 harness debt | **closed** — `2dc683e` fixed the roots; §4.4's note was stale | §4 |
 
@@ -2492,7 +2492,9 @@ check that no internal compiler error is reported.
   handle's own width (`1`), so bind it first when the cell count is wanted.
 - Read-only (const) sources produce read-only handles, so writes, `veccpy`
   targets, `vecalias` targets and writable parameters are refused as usual.
-  `encoded` / `lookup` tables and remote arrays are not slice roots.
+  A constant table (`encoded`) IS a slice root -- see §7.66 -- but its views
+  are always read-only. `lookup` tables (their subscript is a content id, not
+  a position) and remote arrays are not slice roots.
 - A concrete array has storage of its own, so `int b[3] = slice(...)` and
   `b = slice(...)` are refused: the spelling is a binding, not a copy. Use
   `veccpy(b, slice(...))`, which now packs a slice SOURCE before reading its
@@ -2507,12 +2509,13 @@ check that no internal compiler error is reported.
   propagation may replace an argument node.
 - Limits: the start offset is 12 bits (4095 elements); a constant beyond it
   is refused, a run-time one is not checked. Struct member arrays
-  (`int b[] = s.m;`) and `encoded`/`lookup` roots remain out of scope. The
-  first argument of `slice` must be a name or handle, not a pointer.
+  (`int b[] = s.m;`) and `lookup` roots remain out of scope. The first
+  argument of `slice` must be a name or handle, not a pointer.
 - Cases: t298 (ranges, runtime bounds, handle reslicing, conditional,
   `vecalias`, direct subscript, alias-root write), t299 (`embedded` rows and
   ranges, writes through the view, a row at a runtime index, argument and
-  conditional), nomem n17 (embedded views without a memory block). Negatives: `slice_of_remote`, `slice_of_encoded`,
+  conditional), nomem n17 (embedded views without a memory block), and §7.66
+  for `encoded` tables. Negatives: `slice_of_remote`, `slice_of_lookup`,
   `slice_pointer_source`, `slice_bad_bounds`, `slice_into_pointer_param`,
   `slice_into_concrete_array`, `embedded_address_refused`,
   `embedded_pointer_arith_refused`.
@@ -2696,3 +2699,48 @@ returned an operand.
   fix; tightening it is a separate policy change.
 - Cases: t322 (near function return), t323 (near outer pointer of a double
   pointer), negative `near_nested_pointer_type` (canonical nested type text).
+
+### 7.66 Encoded tables are read-only views
+
+§7.60 refused `encoded` as a slice root because it has no writable storage.
+That conflated two capabilities: a slice needs a readable index -> element
+description and a length, and an ENCODED TABLE HAS BOTH. Its element `i` is
+the i-th value (unlike `lookup`, whose subscript is a content id), and the
+handle helper is already a `select` chain over the literals. So the root rule
+is now "readable + known length", and writeability is a separate question.
+
+- `slice(table, start[, end])` and a row of a multi-dimensional encoded table
+  (`g[i]`) are views over the flattened values. They reuse the table's helper;
+  the start rides in the handle's 12-bit offset field, so no per-view helper is
+  built and access cost is unchanged.
+- The view is READ-ONLY: an encoded table is a `const` table by construction.
+  `const int v[] = slice(...)` is accepted; `int v[] = ...` is refused like any
+  other slice of a read-only array, and a write through the view, `veccpy` or
+  `vecalias` into the table, and a writable parameter are refused.
+- `&table[i]` / `table + i` stay refused: a constant table has no address, and
+  the diagnostic points at `slice`.
+- The layout now requires v150. A dynamic subscript reads the base-57 table
+  with `read "<table>" index`, which is a v150 string instruction; v148/v149
+  used to emit it anyway. The explicit request is refused, and every automatic
+  selector skips `encoded` below v150: the `#pragma optimize(array)` cost
+  model, the out-of-memory fallback, and the optimizer's
+  `finalizeConstantArrays` (which turns a fully known LOCAL array into a
+  constant table). The array falls back to `embedded_divided` /
+  `traditional`.
+- Writes to an explicit encoded table that was not spelled `const` are refused
+  at semantic time. Before this, a constant-index write reached the generator
+  as an immediate and crashed with `Invalid cast: cannot store int into int`,
+  and a dynamic one threw an infrastructure error; `veccpy` into it did the
+  same.
+- `markArrayReachableByHandle` still marks the table: the flag is what stops
+  the optimizer from folding `g[1]` (a ROW) into the row's values, which would
+  leave the handle binding with nothing to pack.
+- Cases: t327 (static and run-time ranges, slice of a slice, read-only
+  parameter), t328 (constant and run-time rows, flattened range), t329
+  (`VERSION: 149`; the cost model and the optimizer's local-array path both
+  stop emitting a string read). Negatives:
+  `encoded_needs_v150`, `encoded_element_write`, `encoded_element_write_dynamic`,
+  `encoded_address_refused`, `encoded_slice_write`, `encoded_veccpy_target`,
+  `slice_of_lookup` (the encoded/lookup distinction).
+  `negative/slice_of_encoded.c` is gone: its fact is now a positive.
+- Full runners after this change: check 342, negative 136, nomem 18.
