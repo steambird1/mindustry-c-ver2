@@ -13,7 +13,7 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **336 passed, 0 failed**（254 shape assertions, 1504 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\check.mjs` | `check/` | **339 passed, 0 failed**（257 shape assertions, 1519 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
 | `node ..\tools\negative.mjs` | `negative/` | **130 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **14 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
@@ -104,7 +104,7 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 
 ## check/ 的编号约定
 
-`check/` 用 `tNN_主题.c` 命名，**编号 1–323 已用满，没有空号**，下一个用例是 `t324`。
+`check/` 用 `tNN_主题.c` 命名，**编号 1–326 已用满，没有空号**，下一个用例是 `t327`。
 另有 13 个不带编号的（`m1`–`m3`、`n1`–`n2`、`rw1`–`rw2`、`seq1`、`memsp2`–`memsp3`），
 它们早于编号制，保留原名。
 
@@ -158,6 +158,7 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 | `t315`–`t319` | 递归指针参数/局部指针的栈槽传递与 building 序列化、volatile 指针、near 参数、far `memsp` 参数 |
 | `t320`–`t321` | 递归 near 指针局部变量、volatile near 指针的槽读取 |
 | `t322`–`t323` | `near` 函数返回类型、多层指针的最外层 near（内层 near 由 negative 的 `near_nested_pointer_type` 钉住类型文本） |
+| `t324`–`t326` | 递归函数里未使用的指针局部/指针参数的保存槽（`__pointerForward` 不再被当成死代码删掉）、纯标量递归不生成指针 helper |
 | `t78`, `t138`–`t142` | `byname` 限定符：基本、局部、赋值、全局目标、作为参数、两个指针 |
 | `t79`–`t99`, `t101`–`t106`, `t108`, `t120`–`t123` | `remote` 与 handle：`@this`、数组、写入、lookup、混合、转发、双向、递增、指向数组元素 |
 | `t83`–`t89` | 结构体名字指针与 `*remote` 结构体指针 |

@@ -687,13 +687,33 @@ export class FunctionRegisterer {
 	markStackHelpersUsed() {
 		const helpers = new Set(['__stackframe_forward', '__stackframe_backward',
 			'__nearFit', '__pointerForward', '__pointerBackward']);
-		let anyStack = false, anyNear = false;
+		let anyStack = false, anyNear = false, anyPointerSlot = false;
 		this.functionCollection.forEach((func, name) => {
 			if (helpers.has(name)) return;
 			this.refreshStackOffsets(func);
 			if (func.stackTotal > 0) anyStack = true;
 			func.stackSymbols.forEach(symb => {
-				if (symb.isNearPointer === true) anyNear = true;
+				/*
+				A near POINTER's slot does not use `__nearFit` (see
+				`getFunctionStackAssignment`): `near` describes the pointee, not
+				the two-word save slot. Only arrays / structs, whose own storage
+				is the object, still need the fit.
+				*/
+				if (symb.isNearPointer === true
+					&& symb.myType?.()?.kind !== 'pointer') anyNear = true;
+				/*
+				A RECURSIVE function keeps pointer-valued symbols in save slots
+				and reads them back through `__pointerForward` from its
+				preservation routine. That routine is emitted after the helpers
+				have already been rendered, so a pointer nobody touches in the
+				body (`int *p;`) would leave `calls` at 0 and the helper would be
+				dropped -- `set @counter ___pointerForward` then jumps to an
+				undefined register (0), i.e. the start of the program.
+				Non-recursive functions never copy pointer parameters into slots
+				this way, so they are deliberately excluded.
+				*/
+				if (func.recursive && needsSaveSlot(symb)
+					&& symb.implementAsPointer === true) anyPointerSlot = true;
 			});
 		});
 		const bump = name => {
@@ -706,6 +726,14 @@ export class FunctionRegisterer {
 		}
 		if (anyNear) {
 			bump('__nearFit');
+		}
+		if (anyPointerSlot) {
+			/*
+			Only forward: pointer save slots are walked forward. VLA rollback
+			needs the backward walker, but its call is emitted while the BODY is
+			generated, already before this point.
+			*/
+			bump('__pointerForward');
 		}
 		/*
 		A handler named by `#pragma stackcheck(fn)` / `#pragma stackunderflow(fn)`

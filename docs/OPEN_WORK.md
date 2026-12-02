@@ -2650,10 +2650,23 @@ returned an operand.
   t317 (volatile building-backed pointer), t318 (near pointer parameter),
   t319 (far `memsp` parameter), t320 (recursive near local), t321 (volatile
   near pointer).
-- Remaining pre-existing gap, not covered here: an UNUSED pointer local in a
-  recursive function can still loop in the recursive preservation trampoline.
-  Used pointer parameters, and used far/building-backed/near locals, are fixed.
-  Full runners: check 334, negative 129, nomem 18, runall 267/275 (same eight
+- Removable helper liveness was decided by `calls` at render time, but the
+  recursive preservation routine is emitted AFTER the helpers' own chunks.
+  A pointer-valued stack symbol that the body never touches (an unused
+  `int *p;`, or a parameter never read) was therefore the only user of
+  `__pointerForward`, and the helper was dropped -- `set @counter
+  ___pointerForward` landed on an undefined register (0), restarting the
+  program. `markStackHelpersUsed()` now marks it from the stack layout:
+  recursive function + `needsSaveSlot(symbol)` + `implementAsPointer`.
+  Only FORWARD is marked: pointer slots are walked forward, and the VLA
+  rollback's backward call is emitted while the body is generated, i.e.
+  already before this point.
+- The `anyNear` pre-mark is narrowed to non-pointer near symbols: a near
+  POINTER slot skips `__nearFit` (above), so marking it produced an uncalled
+  helper in every recursive function with a near pointer.
+- Cases: t324 (unused pointer local), t325 (unused pointer parameter),
+  t326 (scalar recursion emits no pointer helpers, `EMIT-NOT`).
+  Full runners: check 339, negative 130, nomem 18, runall 267/275 (same eight
   known gaps), loadorder 14 + 2 exempt.
 
 ### 7.65 `near` on function return types and nested pointer levels
