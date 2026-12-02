@@ -285,6 +285,13 @@ struct tmpl {
 
 `auto` 成员让结构体成为一个“模式”。每个实例根据实际赋值/使用，决定该成员存名字还是存内存地址；不同实例可以成为不同表示的类型。只有平坦结构体（没有嵌入数组/结构体）适合这种用法。
 
+`auto` 成员也决定**地址空间**：
+
+- `shared struct tmpl t;` 的 `auto` 指针成员自动成为 shared 指针（指向 shared 内存）；
+- 私有实例按赋值在名字指针/普通地址之间选择；
+- 同一个 struct 定义可以同时用于 shared 和 private 存储，不需要写两个版本；
+- shared 实例的指针成员不能指向私有对象；这种赋值会被拒绝。
+
 ### 6.4 函数重载
 
 同一名字可以声明多个函数，按参数个数和类型选择；这是 `#pragma overload(default)` 的默认行为。`#pragma overload(auto)` 额外启用 `auto` 参数/模板结构体的按表示特化；`#pragma overload(none)` 禁止重载和 `auto` 参数。

@@ -2441,9 +2441,16 @@ check that no internal compiler error is reported.
   cases keep their previous stack budget. `(int)p` is role-relative and
   `valueToPointer` starts at the first block of the target type's role.
   t340 pins the two bases and a private int->pointer round-trip.
-- Still open: `auto` address-space variants, shared block metadata conflicts
-  (both processors still write local link ids into slot 0/1), shared
-  pointer arithmetic across blocks, and width-2 values at block boundaries.
+- An `auto` pointer member now also settles its address space: a shared
+  instance forces the member to be a shared pointer, while a private instance
+  keeps the name/memory choice. The struct-template variant key gains
+  `shared`, the pattern's pointee is duplicated before the qualifier is
+  added, and member expressions are re-typed after specialization so codegen
+  writes a stable id rather than a local link id. t341 covers one struct used
+  in both roles; the negative pins a shared instance pointed at private data.
+- Still open: shared block metadata conflicts (both processors still write
+  local link ids into slot 0/1), shared pointer arithmetic across blocks, and
+  width-2 values at block boundaries.
 
 ### 7.58 `byname` is the user-facing name packet
 
