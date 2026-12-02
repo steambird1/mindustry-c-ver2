@@ -1795,7 +1795,7 @@ export class MemPointerRet extends PointerRet {
 	 */
 	set(other) {
 		const glob = this.glob;
-		const value = other.get();
+		let value = other.get();
 		if (!(value instanceof PointerRet)) {
 			const converted = value.convertTo(this.type ?? glob.semantic.getTypeInfo('void*'));
 			if (converted instanceof PointerRet && converted !== value) {
@@ -1804,12 +1804,43 @@ export class MemPointerRet extends PointerRet {
 			throw new InfrastructureNotImplementedExpection(
 				`cannot assign a value of type '${value.type?.toString?.() ?? 'unknown'}' to a pointer`);
 		}
+		/*
+		Writing to a pointer SLOT has to go through the same address-space
+		conversion as writing to a pointer variable. Without this, an ordinary
+		address assigned to a `shared T *shared` slot was serialized as-is: a
+		private block became stable id 0, so the reader silently got `null`.
+		`convertPointerAddressSpace` also rejects a private landing block.
+		*/
+		const targetSpace = pointerAddressSpaceOf(this.type);
+		const valueSpace = pointerAddressSpaceOf(value.type);
+		if (targetSpace && valueSpace && targetSpace !== valueSpace
+			&& (targetSpace === 'shared' || valueSpace === 'shared')) {
+			const converted = value.convertTo(this.type);
+			if (converted instanceof PointerRet && converted !== value) {
+				value = converted;
+			} else {
+				throw new InfrastructureNotImplementedExpection(
+					`cannot assign a '${value.type?.toString?.() ?? 'unknown'}' pointer `
+					+ `to '${this.type?.toString?.() ?? 'unknown'}'`);
+			}
+		}
 		let valueBlock = null;
 		const writeInstructions = [this.instructions, value.instructions];
 		if (isSharedPointerType(this.type)) {
 			if (!value.buildingAlias && !value.blockIsBuilding) {
 				throw new InfrastructureNotImplementedExpection(
 					'a shared pointer needs a building-backed value to serialize');
+			}
+			/*
+			A shared slot is read by another processor, so its landing block has
+			to be shared as well. A private block has no stable id; writing 0
+			instead made the reader resolve `null` without any diagnostic.
+			`RefPointerRet.set` already checks this for pointer VARIABLES; a
+			slot stored in memory never goes through it.
+			*/
+			if (value.buildingAlias && !isSharedMemoryBlock(glob, value.buildingAlias)) {
+				throw new InfrastructureNotImplementedExpection(
+					`a shared pointer cannot refer to the private memory block '${value.buildingAlias}'`);
 			}
 			if (value.buildingAlias) {
 				const id = stableIdOfBlock(glob, value.buildingAlias);
