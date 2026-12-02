@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 // at run time is `MemoryBlockInfo`, and it is a type name, so nothing here
 // reads a binding from `mindcGeneratorBase.js` while this module's body runs.
 import { MemoryBlockInfo } from "./mindcGeneratorBase.js";
-import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType } from "./mindcInfrastructure.js";
+import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType, isSharedPointerType } from "./mindcInfrastructure.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
 /*
@@ -592,6 +592,23 @@ export class TypeInfo {
 
 	isNear() {
 		return this.qualifiers.includes('near');
+	}
+
+	/**
+	 * Whether this type involves shared memory: either the object itself lives
+	 * in a shared block, or its pointee / array element does.
+	 *
+	 * The optimizer uses this to keep shared accesses observable, the same way
+	 * it already treats `volatile` and `remote` targets.
+	 *
+	 * @returns {boolean}
+	 */
+	isShared() {
+		if ((this.qualifiers ?? []).includes('shared')) return true;
+		if (this.kind === 'pointer' || this.kind === 'array') {
+			return (this.pointerTo?.qualifiers ?? []).includes('shared');
+		}
+		return false;
 	}
 
 	/**
@@ -2427,6 +2444,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (gotType.isNear()) {
 				paramSymbol.isNearPointer = true;
 			}
+			paramSymbol.isSharedStorage = isSharedStorageType(gotType);
+			paramSymbol.isSharedPointer = isSharedPointerType(gotType);
 			/*
 			`void f(struct pt *byname q)` -- the parameter itself carries the
 			member NAMES, so it must not be treated as a block/offset pair.
@@ -2820,6 +2839,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			a register (a name cannot describe shared memory).
 			*/
 			varSymbol.isSharedStorage = isSharedStorageType(finalType);
+			varSymbol.isSharedPointer = isSharedPointerType(finalType);
 			if (finalType.isNear()) {
 				varSymbol.isNearPointer = true;
 			}

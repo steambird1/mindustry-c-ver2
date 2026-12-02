@@ -639,7 +639,8 @@ export class Optimizer extends ASTVisitor {
 			// Only something that fits a single register can be named
 			if (['pointer', 'array', 'struct', 'union'].includes(type.kind)) continue;
 			// These have to live in memory, so there is no register to name
-			if (symbol.isVolatile || symbol.isExtern || symbol.isStatic || symbol.isPersistent) continue;
+			if (this.isSharedSymbol(symbol)
+				|| symbol.isVolatile || symbol.isExtern || symbol.isStatic || symbol.isPersistent) continue;
 			if (this.isRecursiveSymbol?.(symbol)) continue;
 			symbol.addressedAsBuiltinOutput = true;
 		}
@@ -1547,6 +1548,21 @@ export class Optimizer extends ASTVisitor {
 	}
 
 	/**
+	 * A shared object, or a pointer to shared memory, is observable by another
+	 * processor. Treat its accesses like `volatile` / `remote`: the compiler
+	 * may not delete or cache them away.
+	 *
+	 * @param {any} symbol
+	 * @returns {boolean}
+	 */
+	isSharedSymbol(symbol) {
+		if (!symbol) return false;
+		if (symbol.isSharedStorage === true || symbol.isSharedPointer === true) return true;
+		const type = symbol.myType?.() ?? null;
+		return type?.isShared?.() === true;
+	}
+
+	/**
 	 * Say once that a pointer cannot hold a name.
 	 *
 	 * The analysis runs once per optimization round, so the same complaint
@@ -2003,7 +2019,8 @@ export class Optimizer extends ASTVisitor {
 	analyzeCastExpression(node, info = null) {
 		this.analyzeNode(node.expression, info);
 
-		if (node.dataType && (node.dataType.isVolatile() || node.dataType.isPointerImpl())) {
+		if (node.dataType && (node.dataType.isVolatile() || node.dataType.isPointerImpl()
+			|| node.dataType.isShared?.() === true)) {
 			this.markNodeAsWithSideEffects(node);
 		}
 	}
@@ -2429,7 +2446,7 @@ export class Optimizer extends ASTVisitor {
 			const variableUses = this.variableUses.get(scopePath);
 			
 			const canOptimizeThis = !(symbol.isVolatile || symbol.isStatic || symbol.isPersistent || symbol.isExtern
-				|| symbol.isRemoteTarget);
+				|| symbol.isRemoteTarget || symbol.isSharedStorage || symbol.isSharedPointer);
             symbol.variableReferrer.rejecting = !canOptimizeThis;
 
             // 初始化使用统计
@@ -5023,7 +5040,8 @@ export class Optimizer extends ASTVisitor {
 					}
 					break;
 				case 'CastExpression':
-					if (node.dataType && (node.dataType.isVolatile() || node.dataType.isPointerImpl())) {
+					if (node.dataType && (node.dataType.isVolatile() || node.dataType.isPointerImpl()
+						|| node.dataType.isShared?.() === true)) {
 						if (node.expression.type === 'Identifier' && !node.expression.name.startsWith('@')) {
 							modifiedVars.add({
 								varName: node.expression.name,
@@ -5377,7 +5395,8 @@ export class Optimizer extends ASTVisitor {
 			(`static`), or somebody took its address.
 			*/
 			if (varSymbol && (varSymbol.isVolatile || varSymbol.isExtern
-				|| varSymbol.isStatic || varSymbol.isPersistent || varSymbol.isAddressed)) {
+				|| varSymbol.isStatic || varSymbol.isPersistent || varSymbol.isAddressed
+				|| this.isSharedSymbol(varSymbol))) {
 				return false;
 			}
 			const scopePath = (varInfo.scope ?? this.currentScope.lookupScopeOf(varName)).getPath();
@@ -6086,6 +6105,7 @@ export class Optimizer extends ASTVisitor {
 		cannot see -- so its elements are never known constants.
 		*/
 		if (symbol.isVolatile || symbol.isExtern || symbol.isRemoteTarget) return false;
+		if (this.isSharedSymbol(symbol)) return false;
 		if (symbol.isAddressed) return false;
 		/*
 		Passed to a function: the callee may write into it at any time, so its
@@ -6185,7 +6205,8 @@ export class Optimizer extends ASTVisitor {
 		*/
 		if (symbol.isRemote) return false;
 		return  (!symbol.isVolatile) && (!symbol.isExtern) && (!symbol.isStatic) && (!symbol.isPersistent)
-			&& (!symbol.isAddressed) && (!symbol.isRemoteTarget) && varOk;
+			&& (!symbol.isAddressed) && (!symbol.isRemoteTarget)
+			&& (!this.isSharedSymbol(symbol)) && varOk;
 	}
 
 	/**
@@ -6360,7 +6381,8 @@ export class Optimizer extends ASTVisitor {
 				 * @type {SymbolEntry?}
 				 */
 				const symbol = node.symbol;
-				if (symbol && (!(symbol.isAddressed || symbol.isExtern || symbol.isVolatile))
+				if (symbol && !this.isSharedSymbol(symbol)
+						&& (!(symbol.isAddressed || symbol.isExtern || symbol.isVolatile))
 						&& ((!( symbol.isGlobal || (restrictions && (restrictions === 'strict' || restrictions.has(symbol))) ))
 						 || (symbol.isConst && symbol.type !== 'parameter'))) {
 					const constValue = constants.get(node.name);
@@ -7383,7 +7405,8 @@ export class Optimizer extends ASTVisitor {
 				if (scope != null) {
 					const symbol = this.currentScope.lookup(node.name);
 					if (!symbol.isConst && 
-						(symbol.isGlobal || symbol.isAddressed || symbol.isExtern || symbol.isVolatile ||
+						(symbol.isGlobal || symbol.isAddressed || symbol.isExtern || symbol.isVolatile
+						|| this.isSharedSymbol(symbol) ||
 						(this.restrictiveVariables && ((this.restrictiveVariables === 'strict') 
 						|| (this.restrictiveVariables !== 'strict' && this.restrictiveVariables.has(symbol)))))) {
 						return undefined;
@@ -7634,9 +7657,10 @@ export class Optimizer extends ASTVisitor {
 			case 'CastExpression':
 				return this.hasFoldSideEffects(node.expression);
 			case 'Identifier':
-				return node.symbol?.isVolatile === true;
+				return node.symbol?.isVolatile === true || this.isSharedSymbol(node.symbol);
 			case 'MemberExpression':
-				if (node.dataType?.isVolatile?.() || node.symbol?.isVolatile) return true;
+				if (node.dataType?.isVolatile?.() || node.symbol?.isVolatile
+					|| node.dataType?.isShared?.() === true || this.isSharedSymbol(node.symbol)) return true;
 				return (node.children ?? []).some(child => this.hasFoldSideEffects(child));
 			default:
 				break;
@@ -7669,7 +7693,7 @@ export class Optimizer extends ASTVisitor {
 				if (node.operator === '*' || node.operator === '&') return false;
 				return this.isSafeConstantReplacement(node.argument);
 			case 'Identifier':
-				return node.symbol?.isVolatile !== true;
+				return node.symbol?.isVolatile !== true && !this.isSharedSymbol(node.symbol);
 			case 'BinaryExpression': {
 				if (node.operator === '&&' || node.operator === '||') {
 					const leftTruth = this.truthinessOfConstant(
@@ -7700,7 +7724,8 @@ export class Optimizer extends ASTVisitor {
 			case 'CastExpression':
 				return this.isSafeConstantReplacement(node.expression);
 			case 'MemberExpression':
-				if (node.dataType?.isVolatile?.() || node.symbol?.isVolatile) return false;
+				if (node.dataType?.isVolatile?.() || node.symbol?.isVolatile
+					|| node.dataType?.isShared?.() === true || this.isSharedSymbol(node.symbol)) return false;
 				return (node.children ?? []).every(child => this.isSafeConstantReplacement(child));
 			default:
 				if (node.children) {
@@ -7737,7 +7762,8 @@ export class Optimizer extends ASTVisitor {
 					node.dataType.qualifiers.includes('volatile') 
 					|| node.dataType.qualifiers.includes('static')
 					|| node.dataType.qualifiers.includes('persistent')
-					|| node.dataType.qualifiers.includes('extern'))) {	// 'extern' means that the variable might be modified from the outside
+					|| node.dataType.qualifiers.includes('extern')
+					|| node.dataType.isShared?.() === true)) {	// 'extern' means that the variable might be modified from the outside
 					return true;
 				}
 				if (node.initializer) {
@@ -7749,7 +7775,8 @@ export class Optimizer extends ASTVisitor {
 					node.left.dataType.qualifiers.includes('volatile') 
 					|| node.left.dataType.qualifiers.includes('static')
 					|| node.left.dataType.qualifiers.includes('persistent')
-					|| node.left.dataType.qualifiers.includes('extern'))) {
+					|| node.left.dataType.qualifiers.includes('extern')
+					|| node.left.dataType.isShared?.() === true)) {
 					return true;
 				}
 			case 'BinaryExpression':
@@ -7788,8 +7815,9 @@ export class Optimizer extends ASTVisitor {
 				break;
 				*/
 			case 'CastExpression':
-				// Any 'volatile' cast should cause side effects
-				if (node.dataType && node.dataType.isVolatile()) return true;
+				// Any 'volatile' or shared cast should cause side effects
+				if (node.dataType && (node.dataType.isVolatile()
+					|| node.dataType.isShared?.() === true)) return true;
 				// Deliberately pass down.		
 			case 'ReturnStatement':
 				// return可能有副作用（返回值表达式）
