@@ -2452,8 +2452,11 @@ check that no internal compiler error is reported.
   local link ids; both processors produce the same metadata for the same
   configuration. Private slots keep local ids. t342 pins the two-neighbour
   metadata.
-- Still open: shared pointer arithmetic across blocks and width-2 values at
-  block boundaries.
+- Still open: shared pointer arithmetic across blocks, and a straddling
+  aggregate. Direct access to an object split across two blocks works, but a
+  pointer to it goes through the extra `.__pointer` slot, which the global
+  reset currently zeroes after the address initializer. The negative case
+  `shared_pointer_straddling_object.c` records this as a KNOWN-GAP.
 
 ### 7.58 `byname` is the user-facing name packet
 
