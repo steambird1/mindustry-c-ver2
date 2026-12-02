@@ -1362,16 +1362,31 @@ export class MemoryManager {
 		result.concat(InstructionBuilder.set('null_block', 'null'));
 		result.concat(InstructionBuilder.set('null_pos', 'null'));
 		for (let i = 0; i < blocks.length; i++) {
+			const isShared = blocks[i].role === 'shared';
 			const previous = previousOfRole[i];
 			const next = nextOfRole[i];
+			const order = sharedIndex.get(blocks[i]);
+			/*
+			Private slots 0/1 hold this processor's local link ids, and only
+			link private neighbours. Shared slots hold the program-level STABLE
+			ids: both processors share the same physical cell, so local link
+			ids would overwrite each other when their @links order differs.
+			Shared pointers are single-block, so nothing walks this chain yet;
+			a future shared walk can map the stable id back to a building.
+			*/
+			const previousValue = isShared
+				? String(order === undefined || order === 0 ? 0 : shared[order - 1].stableId)
+				: (previous < 0 ? '-1' : `${blocks[previous].name}_id`);
+			const nextValue = isShared
+				? String(order === undefined || order === shared.length - 1
+					? 0 : shared[order + 1].stableId)
+				: (next < 0 ? '-1' : `${blocks[next].name}_id`);
 			result.concat(new Instruction({
-				content: 'write ' + (previous < 0 ? '-1' : `${blocks[previous].name}_id`)
-					+ ' ' + blocks[i].name + ' 0',
+				content: 'write ' + previousValue + ' ' + blocks[i].name + ' 0',
 				referrer: []
 			}));
 			result.concat(new Instruction({
-				content: 'write ' + (next < 0 ? '-1' : `${blocks[next].name}_id`)
-					+ ' ' + blocks[i].name + ' 1',
+				content: 'write ' + nextValue + ' ' + blocks[i].name + ' 1',
 				referrer: []
 			}));
 			result.concat(new Instruction({
@@ -1386,7 +1401,6 @@ export class MemoryManager {
 			Stable-id neighbours for shared pointers. A private block has no
 			stable id, so both neighbours are 0 there.
 			*/
-			const order = sharedIndex.get(blocks[i]);
 			result.concat(InstructionBuilder.set(`__mc_prevstable_${i}`,
 				String(order === undefined || order === 0 ? 0 : shared[order - 1].stableId)));
 			result.concat(InstructionBuilder.set(`__mc_nextstable_${i}`,

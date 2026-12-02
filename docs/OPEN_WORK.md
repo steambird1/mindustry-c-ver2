@@ -2448,9 +2448,12 @@ check that no internal compiler error is reported.
   added, and member expressions are re-typed after specialization so codegen
   writes a stable id rather than a local link id. t341 covers one struct used
   in both roles; the negative pins a shared instance pointed at private data.
-- Still open: shared block metadata conflicts (both processors still write
-  local link ids into slot 0/1), shared pointer arithmetic across blocks, and
-  width-2 values at block boundaries.
+- Shared blocks now write program-level stable ids into slots 0/1 instead of
+  local link ids; both processors produce the same metadata for the same
+  configuration. Private slots keep local ids. t342 pins the two-neighbour
+  metadata.
+- Still open: shared pointer arithmetic across blocks and width-2 values at
+  block boundaries.
 
 ### 7.58 `byname` is the user-facing name packet
 
