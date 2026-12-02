@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 // at run time is `MemoryBlockInfo`, and it is a type name, so nothing here
 // reads a binding from `mindcGeneratorBase.js` while this module's body runs.
 import { MemoryBlockInfo } from "./mindcGeneratorBase.js";
-import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf } from "./mindcInfrastructure.js";
+import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType } from "./mindcInfrastructure.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
 /*
@@ -2767,6 +2767,12 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (finalType.isVLA === true) {
 				varSymbol.isVLA = true;
 			}
+			/*
+			A shared object has to live in its block. Record that before the
+			optimizer runs: the name-pointer analysis must not try to keep it in
+			a register (a name cannot describe shared memory).
+			*/
+			varSymbol.isSharedStorage = isSharedStorageType(finalType);
 			if (finalType.isNear()) {
 				varSymbol.isNearPointer = true;
 			}

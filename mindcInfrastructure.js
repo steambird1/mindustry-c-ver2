@@ -2047,9 +2047,19 @@ export class MemoryRefRet extends VariableRet {
 		if (this.fixedLocation) {
 			// A compile-time constant address has to be materialized first.
 			const target = this.glob.tmp(this.type, 'pointer');
+			/*
+			A shared scalar's address is a shared pointer. Carry the fixed block
+			as a building, exactly like a fixed array or aggregate does;
+			without this `&sharedInt` looked like a run-time address and could
+			not be stored in a shared pointer.
+			*/
+			const sharedAddress = isSharedStorageType(this.type);
+			const alias = sharedAddress
+				? fixedStorageBuildingAlias(this.glob, this.symbol) : null;
 			return new RefPointerRet(this.glob,
 				[this.instructions, this.fixedLocation.getAssignmentInstruction(target)],
-				target, this.type ? this.type.pointerTo : null, true);
+				target, this.type ? this.type.pointerTo : null, true,
+				alias, !!alias);
 		}
 		const kind = this.symbol?.myType?.()?.kind ?? null;
 		const alias = (kind === 'struct' || kind === 'union')

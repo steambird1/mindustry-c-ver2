@@ -902,6 +902,14 @@ export class Optimizer extends ASTVisitor {
 			if (expr.type === 'Identifier') {
 				const symbol = lookupName(scope, expr.name);
 				if (!symbol) return { kind: 'invalid', target: null, targetSymbol: null };
+				if (symbol.isSharedStorage === true) {
+					/*
+					A shared object lives in a fixed memory block. Its address is
+					a building + offset pair, never a register name, so it must
+					not participate in the name-pointer representation.
+					*/
+					return { kind: 'invalid', target: null, targetSymbol: symbol };
+				}
 				if (isPointerSymbol(symbol)) {
 					// Pointing at a pointer: only allowed if that one is a name pointer
 					return { kind: 'pointer', target: keyOf(symbol), targetSymbol: symbol };
@@ -951,6 +959,10 @@ export class Optimizer extends ASTVisitor {
 				}
 				const owner = scope?.lookup(object.name) ?? null;
 				if (!owner) return { kind: 'invalid', target: null, targetSymbol: null };
+				if (owner.isSharedStorage === true) {
+					// A member of a shared object is reached through its block.
+					return { kind: 'invalid', target: null, targetSymbol: owner };
+				}
 				const type = typeOfSymbol(owner);
 				if (!type || !['struct', 'union'].includes(type.kind)) {
 					return { kind: 'invalid', target: null, targetSymbol: null };
