@@ -424,6 +424,82 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
+	 * A shared object lives in shared memory, so every pointer reachable
+	 * through its type must also point at shared memory. Walk the type graph
+	 * and reject the combinations that cannot be portable:
+	 *
+	 *   - an ordinary pointer member/element;
+	 *   - `byname` / `byvaluename` / `near` / `remote` pointers;
+	 *   - function pointers and device handles.
+	 *
+	 * Self-referential structs are handled with `seen`.
+	 *
+	 * @param {TypeInfo} type
+	 * @param {any} location
+	 * @param {Set<any>} [seen]
+	 * @returns {void}
+	 */
+	validateSharedStorageType(type, location, seen = new Set()) {
+		if (!type || type.isTypeInfo !== true || seen.has(type)) return;
+		seen.add(type);
+
+		const isFunction = type.kind === 'function'
+			|| type.isFunctionPointer === true
+			|| !!type.functionTo
+			|| (type.kind === 'pointer'
+				&& (type.pointerTo?.kind === 'function'
+					|| type.pointerTo?.isFunctionPointer === true));
+		if (isFunction) {
+			this.addError('a function pointer cannot be stored in shared memory: '
+				+ 'its line number is local to one program', location);
+			return;
+		}
+
+		if (type.kind === 'device' || type.name === 'device') {
+			this.addError('a device handle cannot be stored in shared memory: '
+				+ 'it names a building on this processor', location);
+			return;
+		}
+
+		if (type.kind === 'pointer') {
+			const space = pointerAddressSpaceOf(type);
+			if (space === 'name' || space === 'remote' || space === 'near') {
+				this.addError(`a ${space} pointer cannot be stored in shared memory: `
+					+ `its representation is not a shareable memory address`, location);
+				return;
+			}
+			const autoQualifiers = [
+				...(type.qualifiers ?? []),
+				...(type.pointerTo?.qualifiers ?? [])
+			];
+			if (autoQualifiers.includes('auto')) {
+				this.addError('an \'auto\' pointer member of a shared object has no '
+					+ 'decided address space yet: write an explicit shared pointee '
+					+ '(\'shared T *p\') for now', location);
+				return;
+			}
+			if (!isSharedPointerType(type)) {
+				this.addError('a pointer stored in shared memory must point at shared '
+					+ 'memory: write \'shared T *\'', location);
+				return;
+			}
+			this.validateSharedStorageType(type.pointerTo, location, seen);
+			return;
+		}
+
+		if (type.kind === 'array') {
+			this.validateSharedStorageType(type.pointerTo, location, seen);
+			return;
+		}
+
+		if (type.kind === 'struct' || type.kind === 'union') {
+			for (const member of type.members ?? []) {
+				this.validateSharedStorageType(member.type, location, seen);
+			}
+		}
+	}
+
+	/**
 	 * Work out the storage class of one symbol: whether it lives in memory, and
 	 * whether its value is a pointer.
 	 *
@@ -441,6 +517,20 @@ export class CodeGenerator extends ASTVisitor {
 		places it in a shared block. `shared int *p` is different: only the
 		pointee is shared, and `p` itself stays private.
 		*/
+		/*
+		A shared pointee and a name/near/remote pointer representation are two
+		incompatible address spaces. The conversion rules already refuse a
+		cast between them; the declaration itself has to be refused too.
+		*/
+		if (kind === 'pointer' && isSharedPointerType(type)) {
+			const space = pointerAddressSpaceOf(type);
+			if (space === 'name' || space === 'near' || space === 'remote') {
+				this.addError(`'${symbol.name}' combines a shared pointee with a `
+					+ `${space} pointer: 'shared' and '${space}' are different address `
+					+ `spaces and do not convert`,
+					symbol.location);
+			}
+		}
 		const sharedStorage = isSharedStorageType(type);
 		if (sharedStorage && symbol.kind !== 'function') {
 			if (symbol.kind === 'parameter') {
@@ -463,6 +553,12 @@ export class CodeGenerator extends ASTVisitor {
 					+ `${symbol.name}' so the stored address is portable`,
 					symbol.location);
 			}
+			/*
+			The top-level check only sees the object itself. Pointers nested in
+			a struct/union member or an array element are just as impossible to
+			share when they hold a local address.
+			*/
+			this.validateSharedStorageType(type, symbol.location);
 		}
 
 		/* ---------- 1. Does it have to live in memory? ---------- */

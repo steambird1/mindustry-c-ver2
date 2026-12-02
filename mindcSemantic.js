@@ -1434,8 +1434,37 @@ export class SemanticAnalyzer extends ASTVisitor {
 				return;
 			}
 			
+			const typedefBaseQualifiers = typedefNode.type?.getAttribute?.('qualifiers') ?? [];
 			typedefNode.declarators.forEach(declarator => {
 				const aliasName = declarator.name;
+				/*
+				`shared` is a storage placement, not a type property. A typedef
+				whose OBJECT would be shared has no object to place; reject it
+				so `typedef shared int sint` cannot silently mean "always in a
+				shared block". A pointer whose POINTEE is shared
+				(`typedef shared int *p`) is a real type and stays allowed.
+				*/
+				const pointerQualifiers = [
+					...(typedefNode.type?.pointerQualifiers ?? []),
+					...(declarator.pointerQualifiers ?? [])
+				].flat();
+				const pointerDepth = (typedefNode.type?.pointerDepth ?? 0)
+					+ (declarator.pointerDepth ?? 0);
+				if (pointerQualifiers.includes('shared')) {
+					this.addError(`'${aliasName}' is a shared pointer alias: 'shared' after `
+						+ `'*' places the pointer object in a shared block, which a typedef `
+						+ `cannot decide; write it on the pointer declaration instead`,
+						declarator.location);
+					return;
+				}
+				if (pointerDepth === 0
+					&& typedefBaseQualifiers.includes('shared')) {
+					this.addError(`'${aliasName}' is a shared type alias: 'shared' places `
+						+ `an object in a shared block, so write it on the object declaration `
+						+ `instead of on the typedef`,
+						declarator.location);
+					return;
+				}
 				/*
 				A direct alias of an incomplete struct must BE that type object,
 				not a copy: the later definition fills the object.
@@ -1680,6 +1709,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 				}
                 if (memberType.incomplete === true) {
                     this.addError(`Member '${member.name}' has incomplete type '${memberType.toString()}'`,
+                        member.location);
+                    return;
+                }
+                /*
+                `shared` describes where an OBJECT lives. A member has no
+                storage of its own -- the containing object owns it -- so a
+                shared-qualified member is meaningless (and would silently
+                disagree with the object's role). A pointer member whose
+                POINTEE is shared (`shared int *p`) is different and stays
+                allowed: that describes the target, not the member's storage.
+                */
+                const sharedMemberObject = memberType.kind === 'pointer'
+                    ? (memberType.qualifiers ?? []).includes('shared')
+                    : isSharedStorageType(memberType);
+                if (sharedMemberObject) {
+                    this.addError(`'${member.name}' is a shared member: 'shared' places `
+                        + `an object in a shared block, so apply it to the containing `
+                        + `object instead of one of its members`,
                         member.location);
                     return;
                 }
