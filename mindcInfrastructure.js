@@ -869,7 +869,18 @@ function pointerTypeOf(glob, inner) {
  * @returns {Instruction}
  */
 export function valueToPointer(glob, value, target) {
-	return glob.memory.outputPointerForwardCall(value, target, glob.funcReg, true);
+	const blocks = glob.memory?.memoryBlocks ?? [];
+	const shared = pointerAddressSpaceOf(target) === 'shared';
+	/*
+	Integer addresses are relative to their own address space, so the walk
+	has to start at the first block of the TARGET's role. Starting at block 0
+	used to make a shared address resolve through the private chain.
+	*/
+	let start = 0;
+	const index = blocks.findIndex(block =>
+		(block.role === 'shared') === shared);
+	if (index >= 0) start = index;
+	return glob.memory.outputPointerForwardCall(value, target, glob.funcReg, true, true, false, start);
 }
 
 /* ------------------------------------------------------------------ *

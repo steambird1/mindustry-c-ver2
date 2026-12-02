@@ -1318,49 +1318,80 @@ export class MemoryManager {
 	}
 	
 	outputLinkInitializer() {
-		let result = new Instruction();
-		let baseAddress = 0;
+		const result = new Instruction();
+		const blocks = this.memoryBlocks;
+		const roleOf = block => (block?.role === 'shared' ? 'shared' : 'private');
 		/*
-		Program-level neighbours are ordered by stable id, not by the physical
-		block order: a private block may sit between two shared ones, and a
-		shared pointer must never step into it.
+		Private and shared blocks form two independent chains. A private
+		pointer must never step into a shared block (and vice versa), and each
+		role has its own base-address sequence so `(int)p` does not depend on
+		the other role's layout.
 		*/
-		const shared = this.memoryBlocks
+		const previousOfRole = [];
+		const nextOfRole = [];
+		const baseOfRole = [];
+		let privateBase = 0;
+		let sharedBase = 0;
+		for (let i = 0; i < blocks.length; i++) {
+			const role = roleOf(blocks[i]);
+			let previous = -1;
+			for (let j = i - 1; j >= 0; j--) {
+				if (roleOf(blocks[j]) === role) { previous = j; break; }
+			}
+			let next = -1;
+			for (let j = i + 1; j < blocks.length; j++) {
+				if (roleOf(blocks[j]) === role) { next = j; break; }
+			}
+			previousOfRole[i] = previous;
+			nextOfRole[i] = next;
+			baseOfRole[i] = role === 'shared' ? sharedBase : privateBase;
+			const usable = Math.max(0, Number(blocks[i].size) - this.reservedSize);
+			if (role === 'shared') sharedBase += usable;
+			else privateBase += usable;
+		}
+		/*
+		Stable-id neighbours are ordered by stable id, not declaration order:
+		a private block may sit between two shared ones, and a shared pointer
+		must never step into it. They stay in registers, so the four reserved
+		cells keep their existing meaning.
+		*/
+		const shared = blocks
 			.filter(block => block.role === 'shared')
 			.sort((a, b) => (a.stableId ?? 0) - (b.stableId ?? 0));
 		const sharedIndex = new Map(shared.map((block, index) => [block, index]));
 		result.concat(InstructionBuilder.set('null_block', 'null'));
 		result.concat(InstructionBuilder.set('null_pos', 'null'));
-		for (let i = 0; i < this.memoryBlocks.length; i++) {
+		for (let i = 0; i < blocks.length; i++) {
+			const previous = previousOfRole[i];
+			const next = nextOfRole[i];
 			result.concat(new Instruction({
-				content: 'write ' + (i === 0 ? '-1' : `${this.memoryBlocks[i-1].name}_id`) + ' ' + this.memoryBlocks[i].name + ' 0',
+				content: 'write ' + (previous < 0 ? '-1' : `${blocks[previous].name}_id`)
+					+ ' ' + blocks[i].name + ' 0',
 				referrer: []
 			}));
 			result.concat(new Instruction({
-				content: 'write ' + (i === this.memoryBlocks.length - 1 ? '-1' : `${this.memoryBlocks[i+1].name}_id`) + ' ' + this.memoryBlocks[i].name + ' 1',
+				content: 'write ' + (next < 0 ? '-1' : `${blocks[next].name}_id`)
+					+ ' ' + blocks[i].name + ' 1',
 				referrer: []
 			}));
 			result.concat(new Instruction({
-				content: 'write ' + this.memoryBlocks[i].size + ' ' + this.memoryBlocks[i].name + ' 2',
+				content: 'write ' + blocks[i].size + ' ' + blocks[i].name + ' 2',
 				referrer: []
 			}));
 			result.concat(new Instruction({
-				content: 'write ' + baseAddress + ' ' + this.memoryBlocks[i].name + ' 3',
+				content: 'write ' + baseOfRole[i] + ' ' + blocks[i].name + ' 3',
 				referrer: []
 			}));
 			/*
-			Stable-id neighbours for shared pointers. Keeping these in
-			registers avoids changing the four reserved cells of every block;
-			local pointer walking keeps using slots 0/1. A private block has no
+			Stable-id neighbours for shared pointers. A private block has no
 			stable id, so both neighbours are 0 there.
 			*/
-			const order = sharedIndex.get(this.memoryBlocks[i]);
+			const order = sharedIndex.get(blocks[i]);
 			result.concat(InstructionBuilder.set(`__mc_prevstable_${i}`,
 				String(order === undefined || order === 0 ? 0 : shared[order - 1].stableId)));
 			result.concat(InstructionBuilder.set(`__mc_nextstable_${i}`,
 				String(order === undefined || order === shared.length - 1
 					? 0 : shared[order + 1].stableId)));
-			baseAddress += this.memoryBlocks[i].size - this.reservedSize;
 		}
 		return result;
 	}
@@ -1452,12 +1483,14 @@ export class MemoryManager {
 	 *        string            -- call that function, then leave the walker
 	 * @returns {void}
 	 */
-	outputPointerForwardCall(step, variable, funcReg, doReset = false, doSet = true, isNear = false) {
+	outputPointerForwardCall(step, variable, funcReg, doReset = false, doSet = true, isNear = false,
+		startBlockIndex = 0) {
 		if (doReset) isNear = false;
 		let process = new Instruction();
 		if (doReset) {
+			const start = this.memoryBlocks[startBlockIndex] ?? this.memoryBlocks[0];
 			process.concat(InstructionBuilder.set(variable + '_pos', this.reservedSize));
-			process.concat(InstructionBuilder.set(variable + '_block', `${this.memoryBlocks[0].name}_id`));
+			process.concat(InstructionBuilder.set(variable + '_block', `${start.name}_id`));
 		} else if (Number(step) === 0) {
 			/*
 			Stepping by nothing is nothing. This has to come before the `isNear`

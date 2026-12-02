@@ -74,8 +74,11 @@ export const DEFAULT_MEMORY_BLOCKS = [
 	The shared-pointer tests need one block that may be the target of a
 	`shared` pointer. The compiler itself defaults to private; the test harness
 	opts in explicitly so a normal program keeps its stack in a private block.
+	Two private blocks keep the stack away from the shared block now that the
+	chains are role-specific: a private frame cannot spill into shared memory.
 	*/
 	{ name: 'bank1', size: 64, role: 'private' },
+	{ name: 'bank1b', size: 64, role: 'private' },
 	{ name: 'bank2', size: 64, role: 'shared' }
 ];
 

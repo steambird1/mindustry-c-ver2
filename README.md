@@ -126,7 +126,8 @@ For grammar introduction (about the features unique to Mindustry-C) and examples
   union or array must point at shared memory too. `memsp` with a literal
   address folds into a shared pointer when its landing block is shared.
   Shared accesses are observable (not deleted by the optimizer), but atomicity
-  and ordering are the program's responsibility, as with `remote`.
+  and ordering are the program's responsibility, as with `remote`. Private and
+  shared blocks have independent chains and role-relative `(int)p` bases.
 - `= noinit` on a declarator skips all startup initialization:
   `int buf[64] = noinit;`, `shared int buf[64] = noinit;`.
 - Memory blocks, function stack, recursion (memory-heavy), `asm`, and raw

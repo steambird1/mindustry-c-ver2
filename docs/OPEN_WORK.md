@@ -2434,9 +2434,16 @@ check that no internal compiler error is reported.
   leaves the block is undefined. A pointer initialized/assigned from `memsp`
   is marked single-block, so `p[i]` only adds to the offset. t310/t311/t319
   were migrated and t339 pins the no-walk code shape.
-- Still open: two independent private/shared chains, `auto` address-space
-  variants, per-role `(int)p` bases, shared block metadata conflicts, and
-  width-2 values at block boundaries.
+- Private and shared blocks now have independent runtime chains (slots 0/1
+  link only same-role neighbours) and independent base addresses (slot 3 is
+  role-relative). A private stack frame cannot spill into shared memory any
+  more; the test harness adds a second private block so recursion-heavy
+  cases keep their previous stack budget. `(int)p` is role-relative and
+  `valueToPointer` starts at the first block of the target type's role.
+  t340 pins the two bases and a private int->pointer round-trip.
+- Still open: `auto` address-space variants, shared block metadata conflicts
+  (both processors still write local link ids into slot 0/1), shared
+  pointer arithmetic across blocks, and width-2 values at block boundaries.
 
 ### 7.58 `byname` is the user-facing name packet
 
