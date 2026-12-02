@@ -1723,6 +1723,7 @@ export class RefPointerRet extends PointerRet {
 			return renamed;
 		}
 		let blockValue = null, blockIsBuilding = false, alias = null;
+		const preInstructions = [];
 		if (sharedTarget) {
 			alias = value.buildingAlias ?? null;
 			if (!alias && typeof value.name === 'string'
@@ -1741,6 +1742,18 @@ export class RefPointerRet extends PointerRet {
 			}
 			blockIsBuilding = !!alias || value.blockIsBuilding;
 			blockValue = alias ?? (value.blockIsBuilding ? `${value.name}_block` : null);
+			if (!blockValue && isSharedPointerType(value.type)) {
+				/*
+				An integer cast to `shared T*` produced a NUMERIC local block
+				id (the typed walk starts at the shared chain). Resolve it to
+				this processor's building; serialization later writes the
+				stable id as usual.
+				*/
+				const building = glob.tmp(glob.semantic.getTypeInfo('void*'), 'pointer');
+				preInstructions.push(InstructionBuilder.getlink(building, `${value.name}_block`));
+				blockValue = building;
+				blockIsBuilding = true;
+			}
 			if (!blockValue) {
 				throw new InfrastructureNotImplementedExpection(
 					'a shared pointer needs a statically known building');
@@ -1749,7 +1762,7 @@ export class RefPointerRet extends PointerRet {
 			blockValue = value.storageBlockName();
 		}
 		const result = new RefPointerRet(glob, [
-			this.instructions, value.instructions,
+			this.instructions, value.instructions, ...preInstructions,
 			InstructionBuilder.set(`${this.instructionReturn}_block`, blockValue),
 			InstructionBuilder.set(`${this.instructionReturn}_pos`, `${value.name}_pos`)
 		], this.instructionReturn, this.type, this.temporary,
@@ -1853,7 +1866,20 @@ export class MemPointerRet extends PointerRet {
 		let valueBlock = null;
 		const writeInstructions = [this.instructions, value.instructions];
 		if (isSharedPointerType(this.type)) {
-			if (!value.buildingAlias && !value.blockIsBuilding) {
+			let buildingOperand = value.buildingAlias
+				?? (value.blockIsBuilding ? `${value.name}_block` : null);
+			if (!buildingOperand && isSharedPointerType(value.type)) {
+				/*
+				An integer cast to `shared T*` carries a numeric local block id.
+				Resolve it to this processor's building before serializing the
+				stable id.
+				*/
+				const building = glob.tmp(glob.semantic.getTypeInfo('void*'), 'pointer');
+				writeInstructions.push(
+					InstructionBuilder.getlink(building, `${value.name}_block`));
+				buildingOperand = building;
+			}
+			if (!buildingOperand) {
 				throw new InfrastructureNotImplementedExpection(
 					'a shared pointer needs a building-backed value to serialize');
 			}
@@ -1876,7 +1902,7 @@ export class MemPointerRet extends PointerRet {
 				const idTarget = glob.tmp(glob.semantic.getTypeInfo('int'));
 				const idName = idTarget.name ?? idTarget;
 				writeInstructions.push(buildingToStableId(glob,
-					value.buildingAlias ?? `${value.name}_block`, idName));
+					buildingOperand, idName));
 				valueBlock = idName;
 			}
 		} else {
