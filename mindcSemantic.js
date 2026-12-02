@@ -2593,6 +2593,31 @@ export class SemanticAnalyzer extends ASTVisitor {
         visit(this.globalScope);
     }
 
+	/**
+	 * Whether a type contains a const subobject. `noinit` suppresses all
+	 * startup initialization, so it cannot be used where C requires the value
+	 * to be initialized (a const object or a const member of an aggregate).
+	 *
+	 * A pointer's const POINTEE does not make the pointer object const, so the
+	 * recursion stops at a pointer level.
+	 *
+	 * @param {TypeInfo?} type
+	 * @param {Set<any>} [seen]
+	 * @returns {boolean}
+	 */
+	typeContainsConst(type, seen = new Set()) {
+		if (!type || type.isTypeInfo !== true || seen.has(type)) return false;
+		seen.add(type);
+		if ((type.qualifiers ?? []).includes('const')) return true;
+		if (type.kind === 'array') return this.typeContainsConst(type.pointerTo, seen);
+		if (type.kind === 'pointer') return false;
+		if (type.kind === 'struct' || type.kind === 'union') {
+			return (type.members ?? []).some(member =>
+				this.typeContainsConst(member.type, seen));
+		}
+		return false;
+	}
+
 	// Modified on 1 Dec, to be verified
 	// This function has manual changes!!!
 	/**
@@ -2872,6 +2897,37 @@ export class SemanticAnalyzer extends ASTVisitor {
             varSymbol.isConst = finalType.isConst();
             varSymbol.isVolatile = finalType.isVolatile();
 			varSymbol.isExtern = finalType.isExtern();
+
+			/*
+			`= noinit` says "do not emit any startup initialization". It is a
+			special initializer, not a type qualifier; validate the cases where
+			skipping the initialization would contradict the declaration.
+			*/
+			if (declarator.noInit === true) {
+				varSymbol.isNoInit = true;
+				const noInitLocation = declarator.noInitLocation ?? declarator.location;
+				if (finalType.isConst() || this.typeContainsConst(finalType)) {
+					this.addError(`'${declarator.name}' is const, so it cannot use `
+						+ `'= noinit': a const object has to be initialized`,
+						noInitLocation);
+				}
+				if (varSymbol.isExtern) {
+					this.addError(`'${declarator.name}' is extern and cannot also use `
+						+ `'= noinit': extern objects are already initialized by their owner`,
+						noInitLocation);
+				}
+				if (baseTypeName === 'auto device' || finalType.kind === 'function'
+					|| finalType.isFunctionPointer === true || finalType.functionTo) {
+					this.addError(`'${declarator.name}' cannot use '= noinit'`,
+						noInitLocation);
+				}
+				if (requestedImpl === 'encoded'
+					|| (requestedImpl && requestedImpl.startsWith('lookup'))) {
+					this.addError(`'${declarator.name}' uses a constant array representation `
+						+ `and has no startup initialization to skip`,
+						noInitLocation);
+				}
+			}
 			
 			// 检查是否为全局变量
             varSymbol.isGlobal = this.currentScope === this.globalScope;

@@ -2446,7 +2446,8 @@ export class Optimizer extends ASTVisitor {
 			const variableUses = this.variableUses.get(scopePath);
 			
 			const canOptimizeThis = !(symbol.isVolatile || symbol.isStatic || symbol.isPersistent || symbol.isExtern
-				|| symbol.isRemoteTarget || symbol.isSharedStorage || symbol.isSharedPointer);
+				|| symbol.isRemoteTarget || symbol.isSharedStorage || symbol.isSharedPointer
+				|| symbol.isNoInit);
             symbol.variableReferrer.rejecting = !canOptimizeThis;
 
             // 初始化使用统计
@@ -6105,7 +6106,7 @@ export class Optimizer extends ASTVisitor {
 		cannot see -- so its elements are never known constants.
 		*/
 		if (symbol.isVolatile || symbol.isExtern || symbol.isRemoteTarget) return false;
-		if (this.isSharedSymbol(symbol)) return false;
+		if (this.isSharedSymbol(symbol) || symbol.isNoInit === true) return false;
 		if (symbol.isAddressed) return false;
 		/*
 		Passed to a function: the callee may write into it at any time, so its
@@ -6206,7 +6207,7 @@ export class Optimizer extends ASTVisitor {
 		if (symbol.isRemote) return false;
 		return  (!symbol.isVolatile) && (!symbol.isExtern) && (!symbol.isStatic) && (!symbol.isPersistent)
 			&& (!symbol.isAddressed) && (!symbol.isRemoteTarget)
-			&& (!this.isSharedSymbol(symbol)) && varOk;
+			&& (!this.isSharedSymbol(symbol)) && symbol.isNoInit !== true && varOk;
 	}
 
 	/**
@@ -7693,7 +7694,9 @@ export class Optimizer extends ASTVisitor {
 				if (node.operator === '*' || node.operator === '&') return false;
 				return this.isSafeConstantReplacement(node.argument);
 			case 'Identifier':
-				return node.symbol?.isVolatile !== true && !this.isSharedSymbol(node.symbol);
+				return node.symbol?.isVolatile !== true
+					&& node.symbol?.isNoInit !== true
+					&& !this.isSharedSymbol(node.symbol);
 			case 'BinaryExpression': {
 				if (node.operator === '&&' || node.operator === '||') {
 					const leftTruth = this.truthinessOfConstant(
@@ -7725,6 +7728,7 @@ export class Optimizer extends ASTVisitor {
 				return this.isSafeConstantReplacement(node.expression);
 			case 'MemberExpression':
 				if (node.dataType?.isVolatile?.() || node.symbol?.isVolatile
+					|| node.symbol?.isNoInit === true
 					|| node.dataType?.isShared?.() === true || this.isSharedSymbol(node.symbol)) return false;
 				return (node.children ?? []).every(child => this.isSafeConstantReplacement(child));
 			default:

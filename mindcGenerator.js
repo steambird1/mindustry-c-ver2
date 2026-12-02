@@ -2083,7 +2083,7 @@ export class CodeGenerator extends ASTVisitor {
 			reset at the start of every run. `persistent` keeps its guard, so it
 			initializes only once for the processor lifetime.
 			*/
-			if (symbol.isStatic) {
+			if (symbol.isStatic && symbol.isNoInit !== true) {
 				const endTag = `${symbol.getAssemblySymbol()}:_static_tag`;
 				staticProcessor.concat(InstructionBuilder.set(endTag, 'false'));
 			}
@@ -4167,7 +4167,12 @@ export class CodeGenerator extends ASTVisitor {
 		lifetime. The tag is reset at run start for `static` only; see the
 		generated prologue.
 		*/
-		const hasLifetimeTag = symbol.isStatic || symbol.isPersistent;
+		/*
+		`= noinit` suppresses every startup write, including the lifetime tag:
+		there is no initialization for the tag to guard.
+		*/
+		const noInit = symbol.isNoInit === true;
+		const hasLifetimeTag = !noInit && (symbol.isStatic || symbol.isPersistent);
 		const endTag = `${symbol.getAssemblySymbol()}:_static_tag`;
 		/*
 		Ordinary globals are per-run in this dialect. Their initializer (if
@@ -4176,7 +4181,7 @@ export class CodeGenerator extends ASTVisitor {
 		`extern`/`remote` are owned elsewhere, and `persistent` is the opt-in
 		exception.
 		*/
-		const runGlobalReset = !hasLifetimeTag && symbol.isGlobal
+		const runGlobalReset = !noInit && !hasLifetimeTag && symbol.isGlobal
 			&& !symbol.isExtern && !symbol.isRemote && !node.initializer;
 		let endJumper = null;
 		if (hasLifetimeTag) {

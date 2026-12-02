@@ -889,9 +889,7 @@ export class Parser {
 		if (!isFunctionParam) {
 			if (this.matchToken(TokenType.ASSIGN)) {
 				this.consumeToken();
-				declarator.initializer = this.parseExpression();
-				if (declarator.initializer)
-					declarator.initializer.parent = declarator;
+				declarator.initializer = this.parseDeclaratorInitializer(declarator);
 			}
 		}
         
@@ -1414,6 +1412,10 @@ export class Parser {
         if (varDeclarator.initializer) {
             varDeclarator.initializer.parent = varDeclarator;
         }
+        if (declarator.noInit === true) {
+            varDeclarator.noInit = true;
+            if (declarator.noInitLocation) varDeclarator.noInitLocation = declarator.noInitLocation;
+        }
         if (first && type && type.pointerDepth > 0) {
             varDeclarator.pointerDepth += type.pointerDepth;
             type.pointerDepth = 0;
@@ -1432,11 +1434,33 @@ export class Parser {
 
         if (this.matchToken(TokenType.ASSIGN)) {
             this.consumeToken();
-            declarator.initializer = this.parseExpression();
-			declarator.initializer.parent = declarator;
+            declarator.initializer = this.parseDeclaratorInitializer(declarator);
         }
 
         return declarator;
+    }
+
+    /**
+     * The value after `=` in a declarator.
+     *
+     * `= noinit` is a special initializer directive, not an expression: it
+     * records that no startup initialization should be emitted. Keeping it out
+     * of `parseExpression` also means `noinit` cannot leak into ordinary
+     * expressions such as `noinit + 1`.
+     *
+     * @param {any} declarator
+     * @returns {any|null}
+     */
+    parseDeclaratorInitializer(declarator) {
+        if (this.matchToken(TokenType.NOINIT)) {
+            const token = this.consumeToken();
+            declarator.noInit = true;
+            declarator.noInitLocation = token.location;
+            return null;
+        }
+        const initializer = this.parseExpression();
+        if (initializer) initializer.parent = declarator;
+        return initializer;
     }
 
     parseCompoundStatement() {

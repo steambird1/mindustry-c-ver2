@@ -42,6 +42,7 @@ export const TokenType = {
     SIZEOF: 'SIZEOF',
 	WIDTHOF: 'WIDTHOF',
 	PERSISTENT: 'PERSISTENT',
+	NOINIT: 'NOINIT',
     STATIC: 'STATIC',
 	STATIC_ASSERT: 'STATIC_ASSERT',
     STRUCT: 'STRUCT',
@@ -205,7 +206,7 @@ export class Token {
             TokenType.SHORT, TokenType.SIGNED, TokenType.SIZEOF, TokenType.WIDTHOF, TokenType.STATIC, TokenType.STRUCT,
             TokenType.SWITCH, TokenType.TYPEDEF, TokenType.UNION, TokenType.UNSIGNED, TokenType.VOID,
             TokenType.VOLATILE, TokenType.WHILE, TokenType.NULL, TokenType.PERSISTENT,
-            TokenType.SHARED
+            TokenType.NOINIT, TokenType.SHARED
         ];
         return keywords.includes(this.type);
     }
@@ -246,6 +247,7 @@ export const KEYWORDS = {
     'sizeof': TokenType.SIZEOF,
 	'widthof': TokenType.WIDTHOF,
 	'persistent': TokenType.PERSISTENT,
+	'noinit': TokenType.NOINIT,
     'static': TokenType.STATIC,
     '_Static_assert': TokenType.STATIC_ASSERT,
     'static_assert': TokenType.STATIC_ASSERT,
