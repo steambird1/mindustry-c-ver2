@@ -122,8 +122,13 @@ For grammar introduction (about the features unique to Mindustry-C) and examples
 - `shared` memory: configure a block as `shared`, place objects with
   `shared T data[...]`, and store portable pointers with `shared T *p` or
   `shared T *shared slot`. Ordinary pointers convert to shared implicitly;
-  the reverse needs an explicit cast. `memsp` with a literal address folds
-  into a shared pointer when its landing block is shared.
+  the reverse needs an explicit cast. Pointers nested in a shared struct,
+  union or array must point at shared memory too. `memsp` with a literal
+  address folds into a shared pointer when its landing block is shared.
+  Shared accesses are observable (not deleted by the optimizer), but atomicity
+  and ordering are the program's responsibility, as with `remote`.
+- `= noinit` on a declarator skips all startup initialization:
+  `int buf[64] = noinit;`, `shared int buf[64] = noinit;`.
 - Memory blocks, function stack, recursion (memory-heavy), `asm`, and raw
   Mindustry instructions.
 - Optimizer: constant folding, loop simulation, constant switch folding,

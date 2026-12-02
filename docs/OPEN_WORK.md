@@ -2397,6 +2397,41 @@ check that no internal compiler error is reported.
   shared→ordinary without a cast, shared↔name, and a shared slot with an
   ordinary target.
 
+### 7.57.2 Shared-storage validation, visibility and `= noinit`
+
+- `MemoryRefRet.address()` now carries the fixed building for a shared
+  scalar/pointer slot too. `&sharedScalar` was previously refused as a
+  run-time address because the fixed-location branch dropped the alias; t333
+  covers the direct pointer and the shared slot.
+- Pointer storage inside a shared object is validated recursively:
+  struct/union members and array elements must point at shared memory.
+  Ordinary pointers, `byname`/`byvaluename`/`near`/`remote` pointers,
+  function pointers and `device` handles are rejected. t334/t335 cover the
+  valid aggregate and pointer typedef; negatives cover each invalid shape.
+- `shared` on a struct member or on an object typedef is rejected: a member
+  has no storage of its own and a typedef has no object to place. The message
+  points at the containing object.
+- Shared accesses are now observable to the optimizer, like `remote`: a
+  non-volatile shared write survives even when this program never reads it,
+  and a dereference through a private `shared T *p` is not folded or hoisted.
+  t336 pins the direct and pointer writes. Atomicity/ordering remains the
+  developer's responsibility; a shared pointer slot is two cells and can tear
+  without a handshake.
+- `= noinit` is a special declarator initializer, not an expression:
+  `int buf[64] = noinit;` skips zeroing, initializer lists and lifetime tags.
+  Register arrays are included (the element writes are skipped). `const`,
+  `extern`, function pointers and constant array layouts reject it. The
+  optimizer treats a `noinit` object's value as unknown. t337/t338 and three
+  negatives cover it.
+- Invalid memory configurations are now normal diagnostics with
+  `E_MEMORY_CONFIGURATION` instead of an exception escaping `new Compiler`;
+  the worker and the test harness read them from the result object. Three
+  negatives cover a private block with a stable id, duplicate stable ids and
+  duplicate block names.
+- Still open: two independent private/shared chains, `memsp` no-cross,
+  `auto` address-space variants, per-role `(int)p` bases, shared block
+  metadata conflicts, and width-2 values at block boundaries.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the

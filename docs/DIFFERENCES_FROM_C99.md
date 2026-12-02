@@ -136,6 +136,23 @@ print(lenof(mem));    // 4
 
 `inline` 是 C99 关键字；它可以让函数内联。`#pragma noinline` 可以阻止自动内联，`inline` 关键字的优先级更高。
 
+`= noinit` 不是限定符，而是声明符上的特殊初始化写法：
+
+```c
+int buf[64] = noinit;
+shared int shared_buf[64] = noinit;
+persistent int state[8] = noinit;
+```
+
+- 它告诉编译器**不要生成任何启动初始化**：不清零、不执行初值、不写 `static` / `persistent` 的 lifetime tag；
+- 值和内存/寄存器里原有的内容一致；读之前不写是未指定的；
+- 寄存器和内存对象都可以用；寄存器数组只是跳过逐元素写入；
+- 不能和初值列表、`const`、`extern` 同时使用；
+- `encoded` / lookup 这类常量数组没有启动初始化可跳过；
+- 优化器不能假设 `noinit` 对象的初值为 0。
+
+`noinit` 不提供生命周期保证：寄存器在程序重启时可能保留值，但处理器重建后会重置；要跨重建保留，使用内存 + `persistent`。
+
 ---
 
 ## 5. `extern`、`static`、`persistent` 和内存
@@ -189,6 +206,11 @@ shared int *shared volatile slot;  // 指针对象也放在 shared 块
 - `shared T *p` 只描述**目标**；`p` 的存储仍是私有的，除非再写 `*shared`。
 - `shared T x` / `shared T *shared p` 只允许文件作用域对象；局部 `shared` 对象没有固定块，会被拒绝。
 - `int *shared p` 把普通指针放进共享块，但指向私有数据时值不可移植，编译器会要求写成 `shared T *shared p`。
+- **存放在共享存储里的指针必须指向共享内存**，这条规则递归到 struct/union 成员和数组元素。`shared struct S { int *p; }` 会被拒绝；成员应写成 `shared int *p`。
+- 共享存储里的指针不能是 `byname` / `byvaluename` / `near` / `remote` 表示，也不能是函数指针或 `device` 句柄；这些都不是另一端可解析的内存地址。
+- `shared` 不能修饰结构体成员或 typedef：成员没有自己的存储，typedef 没有对象可放置。`typedef shared int *p` 合法（`shared` 在 pointee 上），`typedef shared int sint` 会被拒绝。
+- 共享对象和共享指针槽的读/写在优化器里视为可观察（类似 `remote`）：写不会被删除，读不会被提升。但**原子性、顺序和互斥仍由开发者负责**：共享指针槽是 2 个 cell，读写可能撕裂，需要握手/flag 或单 cell 编码。
+- 两个处理器都声明同一个 `shared` 对象时，默认都会执行它的初始化。非 owner 侧应写 `shared extern`（不带初值），或者双方都用 `= noinit`，避免后启动的一方重置先启动的状态。
 
 地址空间转换规则：
 
