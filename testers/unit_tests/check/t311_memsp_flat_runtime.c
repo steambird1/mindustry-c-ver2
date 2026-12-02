@@ -1,17 +1,17 @@
-/* EXPECT: 60 9 */
+/* EXPECT: 58 9 */
 /*
-A run-time address has to walk the configured block chain. 60 still lands at
-bank2 slot 4, exactly where the editor's constant-folded form goes.
+A run-time address is still a single-block offset. 58 is inside bank1 and
+matches the constant-folded form exactly; it does not walk into bank2.
 */
 auto device message1;
 auto device bank1;
 int at;
 void main() {
-    at = 60;
+    at = 58;
     int *p = (int*)memsp(bank1, at);
     p[0] = 9;
     print((int)p);
-    print(*(int*)memsp(bank1, 60));
+    print(*(int*)memsp(bank1, 58));
     printflush(message1);
     stop();
 }

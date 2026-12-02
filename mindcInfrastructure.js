@@ -1693,10 +1693,23 @@ export class RefPointerRet extends PointerRet {
 			}
 		}
 		const sharedTarget = isSharedPointerType(this.type);
+		/*
+		`memsp` is single-block. A plain `T*` variable initialized from it must
+		keep that property, or later stepping would walk the block chain. C has
+		no syntax for "single-block" on the variable's type, so preserve the
+		source value's near flag and remember it on the target symbol.
+		*/
+		const keepNear = value.isNear === true;
+		if (keepNear) {
+			const symbol = this.getAttribute('relevantSymbol');
+			if (symbol) symbol.isNearPointer = true;
+		}
 		if (value.canRename && !sharedTarget) {
-			return new RefPointerRet(glob, [
+			const renamed = new RefPointerRet(glob, [
 				this.instructions, value.rename(this.instructionReturn).instructions
 			], this.instructionReturn, this.type, this.temporary);
+			if (keepNear) renamed.setAttribute('isNearPointer', true);
+			return renamed;
 		}
 		let blockValue = null, blockIsBuilding = false, alias = null;
 		if (sharedTarget) {
@@ -1724,12 +1737,14 @@ export class RefPointerRet extends PointerRet {
 		} else {
 			blockValue = value.storageBlockName();
 		}
-		return new RefPointerRet(glob, [
+		const result = new RefPointerRet(glob, [
 			this.instructions, value.instructions,
 			InstructionBuilder.set(`${this.instructionReturn}_block`, blockValue),
 			InstructionBuilder.set(`${this.instructionReturn}_pos`, `${value.name}_pos`)
 		], this.instructionReturn, this.type, this.temporary,
 			alias, blockIsBuilding);
+		if (keepNear) result.setAttribute('isNearPointer', true);
+		return result;
 	}
 }
 
@@ -1865,10 +1880,15 @@ export class MemPointerRet extends PointerRet {
 			*/
 			valueBlock = value.storageBlockName();
 		}
-		return new RefPointerRet(glob,
+		const result = new RefPointerRet(glob,
 			[...writeInstructions,
 				referenceWrite(glob, this, value.name, 2, valueBlock)],
 			this.name, this.type, false);
+		if (value.isNear === true) {
+			result.setAttribute('isNearPointer', true);
+			if (this.symbol) this.symbol.isNearPointer = true;
+		}
+		return result;
 	}
 
 	fetch(target) {
@@ -6668,7 +6688,8 @@ function buildRet(glob, inst, type, width, throughPointer, temporary, relevant) 
 		chain.
 		*/
 		ret.setAttribute('isNearPointer', type?.isNear?.() === true
-			|| inst.getAttribute?.('isNearPointer') === true);
+			|| inst.getAttribute?.('isNearPointer') === true
+			|| relevant?.isNearPointer === true);
 		/*
 		A shared pointer normally keeps its building in `_block`, even when it
 		passes through the legacy Instruction path.

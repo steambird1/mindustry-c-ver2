@@ -1320,10 +1320,11 @@ export class SemanticAnalyzer extends ASTVisitor {
 			{ name: 'rand', returnType: 'float', parameters: ['float']},
 			{ name: 'memcpy', returnType: 'void', parameters: ['void*', 'void*', 'unsigned']},
 			/*
-			`memsp(bank, addr)` enters the COMPILER's flat memory space at a
-			configured memory block: addr 0 is the first usable slot of that
-			block, and later addresses continue into the following configured
-			blocks. It is an ordinary (far) pointer.
+			`memsp(bank, addr)` enters a configured memory block: addr 0 is
+			the first usable slot of that block. It is a SINGLE-BLOCK address;
+			it does not continue into the following configured blocks. The
+			declared type stays `void*` so `(int)` and `(shared T*)` casts keep
+			working, but the value is treated as near for stepping.
 
 			`memsp_near(cell, pos)` is a pointer into ONE linked building at its
 			raw slot `pos`. It is a near pointer: stepping it only adds to the
@@ -2594,6 +2595,23 @@ export class SemanticAnalyzer extends ASTVisitor {
     }
 
 	/**
+	 * Whether the expression is (a cast of) `memsp(...)`. A `memsp` value is a
+	 * single-block address even though its declared type is `void*`: the
+	 * initializer/assignment has to make the target pointer single-block too.
+	 *
+	 * @param {ASTNode?} node
+	 * @returns {boolean}
+	 */
+	isSingleBlockMemsp(node) {
+		if (!node) return false;
+		if (node.type === 'CastExpression') return this.isSingleBlockMemsp(node.expression);
+		if (node.type === 'BuiltinCall' || node.type === 'FunctionCall') {
+			return node.functionName === 'memsp';
+		}
+		return false;
+	}
+
+	/**
 	 * Whether a type contains a const subobject. `noinit` suppresses all
 	 * startup initialization, so it cannot be used where C requires the value
 	 * to be initialized (a const object or a const member of an aggregate).
@@ -3154,6 +3172,15 @@ export class SemanticAnalyzer extends ASTVisitor {
                         finalType.qualifiers = [...(finalType.qualifiers ?? []), 'near'];
                     }
                     declarator.dataType = varSymbol.extractType();
+                }
+                /*
+                `memsp` is single-block even though its declared type is `void*`
+                (a flat-int cast must stay possible). Record the property on the
+                variable so later `p[i]` does not walk the chain.
+                */
+                if (declarator.initializer && finalType?.kind === 'pointer'
+                    && this.isSingleBlockMemsp(declarator.initializer)) {
+                    varSymbol.isNearPointer = true;
                 }
                 /*
                 `int s[] = r;`: settled here, because the length has to come from
@@ -7475,6 +7502,19 @@ export class SemanticAnalyzer extends ASTVisitor {
 
         if (!leftType || !rightType) {
             return;
+        }
+
+        /*
+        A `memsp` value is single-block. Remember that on the target variable
+        so `p[i]` only moves the offset; the declared type stays a plain
+        `T*` so `(int)p` is still a block-relative address.
+        */
+        if (node.operator === '=' && node.left.type === 'Identifier'
+            && this.isSingleBlockMemsp(node.right)) {
+            const symbol = this.currentScope.lookup(node.left.name) ?? null;
+            if (symbol && symbol.myType?.()?.kind === 'pointer') {
+                symbol.isNearPointer = true;
+            }
         }
 
         /*

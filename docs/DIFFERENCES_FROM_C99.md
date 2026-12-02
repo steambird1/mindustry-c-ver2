@@ -225,6 +225,8 @@ auto device bank2;
 shared int *p = (shared int*)memsp(bank2, 8);
 ```
 
+- `memsp` 是**单块地址**：地址 0 是起始块的第一个可用 slot，地址不会进入下一块。字面量越界会在编译期报错；运行期越界属于未定义行为；
+- 从 `memsp` 初始化的指针按单块指针处理（`p[1]` 只加偏移，不走块链），即使声明类型是普通 `T*`；
 - 起始块和字面地址在编译期已知时，landing 块必须是 `shared`，否则报错；
 - 运行期地址无法证明 landing 块，暂不支持转 `shared`；
 - `memsp_near` 是 near 指针，和 `shared` 语义冲突，拒绝转换。

@@ -21,7 +21,7 @@ import { Instruction, InstructionBuilder, InstructionReferrer, MemoryBlock, Memo
 import { findRecursiveFunctions } from "./mindcBase.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
-import { ensureMemspHelper, ensureMemspForward, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
+import { ensureMemspHelper, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
 	RemoteStructPointerRet,
 	NameArrayRet, ArrayHandleRet, ensureArrayHandle, arrayLengthOfType, componentCountOf, isFlatComponentType, CATEGORY_ALIASES, Globals, VariableRet, ImmediateRet, BasicRet, IntRet, BitfieldRet, BoolRet, FloatRet, ContentRet, packHandle, resliceHandle, HANDLE_MASK, HANDLE_FIELD_BITS, HANDLE_LENGTH_MASK, HANDLE_LENGTH_SHIFT, HANDLE_OFFSET_MASK,
 	isNamePointerType, registerElementLayoutOf, structStorageLeafPathsOf, packedStructLookupCompatible,
@@ -5082,6 +5082,15 @@ export class CodeGenerator extends ASTVisitor {
 		const result = new Instruction();
 		const returner = this.getTempVariable();
 		const returningSymbol = this.getTempSymbol(this.semantic.getTypeInfo('void*'));
+		/*
+		`memsp` no longer walks the block chain. Mark the value near-like so
+		pointer arithmetic only moves the offset; the TYPE stays `void*` so
+		`(shared T*)memsp(...)` and ordinary conversions keep working.
+		*/
+		returningSymbol.isNearPointer = true;
+		result.setAttribute('isNearPointer', true);
+		result.setAttribute('relevantSymbol', returningSymbol);
+		result.setAttribute('relevantSymbolRead', returningSymbol);
 		const configured = this.configuredMemoryBlockOf(ast.arguments[0]);
 		if (!configured && this.staticAutoDeviceOf(ast.arguments[0])) {
 			this.addError(`memsp() starts from a configured memory block, but `
@@ -5123,8 +5132,10 @@ export class CodeGenerator extends ASTVisitor {
 			if (configured) {
 				const landing = this.flatMemspLanding(configured.index, literal, blocks);
 				if (!landing) {
-					this.addError(`memsp(): address ${literal} is past the end of the `
-						+ `configured memory (${blocks.map(block => block.name).join(', ')})`,
+					const usable = Number(configured.block.size) - this.memory.reservedSize;
+					this.addError(`memsp(): address ${literal} is past the end of block `
+						+ `'${configured.block.name}' (${Math.max(0, usable)} usable cells); `
+						+ `use the next block explicitly`,
 						ast.arguments[1]?.location ?? ast.location);
 					return new Instruction();
 				}
@@ -5136,11 +5147,13 @@ export class CodeGenerator extends ASTVisitor {
 				result.setAttribute('isPointer', true);
 				return result;
 			}
-			// A dynamic starting block still needs the runtime walk.
+			/*
+			A dynamic starting block is still one block: the address is its
+			usable-area offset, not a walk across the chain.
+			*/
 			result.concat(InstructionBuilder.set(`${returner}_block`, blockOperand));
 			result.concat(InstructionBuilder.set(`${returner}_pos`,
-				String(this.memory.reservedSize)));
-			result.concat(this.emitMemspForward(returner, String(literal)));
+				String(this.memory.reservedSize + literal)));
 		} else {
 			/*
 			`__pointerForward` treats a negative step as "do nothing", which
@@ -5155,7 +5168,13 @@ export class CodeGenerator extends ASTVisitor {
 			result.concat(InstructionBuilder.set(`${returner}_block`, blockOperand));
 			result.concat(InstructionBuilder.set(`${returner}_pos`,
 				String(this.memory.reservedSize)));
-			result.concat(this.emitMemspForward(returner, addrRef.instructionReturn));
+			/*
+			No range check at run time: like C pointer arithmetic, an address
+			that leaves the starting block is undefined. The value simply
+			advances the offset.
+			*/
+			result.concat(InstructionBuilder.op('add', `${returner}_pos`,
+				`${returner}_pos`, addrRef.instructionReturn));
 		}
 		result.concat(this.writeSymbol(returningSymbol, returner));
 		result.instructionReturn = returningSymbol.getAssemblySymbol();
@@ -5183,30 +5202,8 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
-	 * Walk the pointer's own block chain by `step`, with a message that names
-	 * `memsp` rather than the stack.
-	 *
-	 * @param {string} pointer `X_block` / `X_pos` registers
-	 * @param {string} step
-	 * @returns {Instruction}
-	 */
-	emitMemspForward(pointer, step) {
-		const result = new Instruction();
-		const helper = ensureMemspForward(this.glob);
-		if (!helper) throw new InternalGenerationFailure('memsp(): no forward helper');
-		result.concat(this.functionManagement.getFunctionCall(helper, new Map([
-			['__mpblock', `${pointer}_block`],
-			['__mppos', `${pointer}_pos`],
-			['__step', step]
-		]), this.memory));
-		result.concat(InstructionBuilder.set(`${pointer}_block`, '__mpblock'));
-		result.concat(InstructionBuilder.set(`${pointer}_pos`, '__mppos'));
-		return result;
-	}
-
-	/**
-	 * Map a flat address (relative to `startIndex`'s usable area) onto a
-	 * configured block and a raw slot inside it.
+	 * Map a single-block `memsp` address onto its starting block and a raw
+	 * slot inside it.
 	 *
 	 * @param {number} startIndex
 	 * @param {number} address
@@ -5215,14 +5212,17 @@ export class CodeGenerator extends ASTVisitor {
 	 */
 	flatMemspLanding(startIndex, address, blocks) {
 		const reserved = this.memory?.reservedSize ?? 4;
-		let remain = address;
-		for (let i = startIndex; i < blocks.length; i++) {
-			const usable = Number(blocks[i].size) - reserved;
-			if (!Number.isFinite(usable) || usable <= 0) continue;
-			if (remain < usable) return { index: i, pos: remain + reserved };
-			remain -= usable;
-		}
-		return null;
+		const block = blocks?.[startIndex] ?? null;
+		if (!block) return null;
+		const usable = Number(block.size) - reserved;
+		if (!Number.isFinite(usable) || usable <= 0) return null;
+		/*
+		`memsp` is a single-block raw address: it does not walk into the next
+		block. Addresses are relative to the starting block's usable area, so
+		the landing block is always the starting block.
+		*/
+		if (!Number.isFinite(address) || address < 0 || address >= usable) return null;
+		return { index: startIndex, pos: address + reserved };
 	}
 
 	/**

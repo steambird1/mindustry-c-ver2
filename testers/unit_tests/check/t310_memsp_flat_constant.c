@@ -1,14 +1,15 @@
-/* EXPECT: 60 111 222 */
+/* EXPECT: 58 111 222 */
 /*
-`memsp(bank1, 0)` is the flat address of bank1's first usable slot. Address
-60 is past bank1's 60 usable slots, so it lands at bank2's slot 4, and
-`(int)p` reads the same flat address back from the block's base slot.
+`memsp(bank1, 0)` is bank1's first usable slot. `memsp` is a single-block
+address: it does not cross into the next block. Address 58 is the last
+two-cell value bank1 can hold, and `(int)p` reads the same block-relative
+address back from the block's base slot.
 */
 auto device message1;
 auto device bank1;
 void main() {
     int *a = (int*)memsp(bank1, 0);
-    int *b = (int*)memsp(bank1, 60);
+    int *b = (int*)memsp(bank1, 58);
     a[0] = 1;
     b[0] = 111;
     b[1] = 222;

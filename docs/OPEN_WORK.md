@@ -2428,9 +2428,15 @@ check that no internal compiler error is reported.
   the worker and the test harness read them from the result object. Three
   negatives cover a private block with a stable id, duplicate stable ids and
   duplicate block names.
-- Still open: two independent private/shared chains, `memsp` no-cross,
-  `auto` address-space variants, per-role `(int)p` bases, shared block
-  metadata conflicts, and width-2 values at block boundaries.
+- `memsp` is now a single-block address: the literal/runtime offset is
+  relative to the starting block and no longer walks into the next one.
+  A literal past the block is a compile-time error; a run-time address that
+  leaves the block is undefined. A pointer initialized/assigned from `memsp`
+  is marked single-block, so `p[i]` only adds to the offset. t310/t311/t319
+  were migrated and t339 pins the no-walk code shape.
+- Still open: two independent private/shared chains, `auto` address-space
+  variants, per-role `(int)p` bases, shared block metadata conflicts, and
+  width-2 values at block boundaries.
 
 ### 7.58 `byname` is the user-facing name packet
 
