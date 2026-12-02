@@ -28,7 +28,7 @@ import { SymbolEntry, Scope, TypeInfo, MemberInfo, SemanticAnalyzer } from "./mi
 
 import { Optimizer } from "./mindcOptimizer.js";
 
-import { Instruction, SingleInstruction, InstructionBuilder, MemoryBlock, MemoryBlockInfo } from "./mindcGeneratorBase.js";
+import { Instruction, SingleInstruction, InstructionBuilder, MemoryBlock, MemoryBlockInfo, validateMemoryConfiguration } from "./mindcGeneratorBase.js";
 import { ContentIdTable } from "./mindcContent.js";
 
 import { CodeGenerator } from "./mindcGenerator.js";
@@ -352,13 +352,34 @@ export class Compiler {
         this.parser = new Parser(this.lexer, parserConfig);
         this.semanticAnalyzer = new SemanticAnalyzer(this);
         this.optimizer = new Optimizer(this);
-        this.codeGenerator = new CodeGenerator(this);
+		/*
+		Validate the memory configuration BEFORE constructing the generator:
+		the MemoryManager constructor used to throw out of the Compiler
+		constructor, which the compile pipeline could not turn into a normal
+		diagnostic. Keep the errors and return them from compile().
+		*/
+		this.memoryConfigurationErrors = validateMemoryConfiguration(this.memoryInfo ?? []);
+		this.codeGenerator = this.memoryConfigurationErrors.length === 0
+			? new CodeGenerator(this) : null;
 		this.extensions = extensions;
 
     }
     
     async compile() {
         try {
+			/*
+			An invalid memory configuration is a compile error, not an
+			uncaught exception from `new Compiler`. The worker and the CLI both
+			read this through the normal result object.
+			*/
+			if (this.memoryConfigurationErrors?.length) {
+				return {
+					success: false,
+					code: "",
+					errors: this.memoryConfigurationErrors,
+					warnings: []
+				};
+			}
             // 编译管道
             const tokens = await this.lexer.tokenize();
 

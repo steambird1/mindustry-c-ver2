@@ -1113,6 +1113,71 @@ export class BuildingLinker {
 	}
 }
 
+/**
+ * Validate a memory-block configuration without throwing.
+ *
+ * The Compiler calls this before constructing the generator, so an invalid
+ * configuration is reported as a normal compile error (with a code) instead
+ * of escaping the constructor as an uncaught exception. The function still
+ * normalises `role` and `occupation`, because the rest of the compiler relies
+ * on those fields being present.
+ *
+ * @param {MemoryBlock[]} memoryBlocks
+ * @returns {{message: string, code: string}[]}
+ */
+export function validateMemoryConfiguration(memoryBlocks) {
+	const errors = [];
+	const names = new Set();
+	const stableIds = new Set();
+	for (const block of memoryBlocks ?? []) {
+		block.role = block.role === 'shared' ? 'shared' : 'private';
+		if (block.stableId !== null && block.stableId !== undefined
+			&& (!Number.isInteger(block.stableId) || block.stableId <= 0)) {
+			errors.push({
+				message: `Memory block '${block.name}' has an invalid stable id `
+					+ `'${block.stableId}': expected a positive integer`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+		}
+		if (!Number.isInteger(block.size) || block.size <= 0) {
+			errors.push({
+				message: `Memory block '${block.name}' has an invalid size `
+					+ `'${block.size}': expected a positive integer`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+			block.occupation = [];
+		} else if (!block.occupation || block.occupation.length !== block.size) {
+			block.occupation = new Array(block.size);
+		}
+		if (names.has(block.name)) {
+			errors.push({
+				message: `Duplicate memory block name '${block.name}': every `
+					+ `configured block needs its own name`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+		}
+		names.add(block.name);
+		if (block.role !== 'shared' && block.stableId) {
+			errors.push({
+				message: `Memory block '${block.name}' is private but has a `
+					+ `stable id; only shared blocks can be addressed by shared pointers`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+		}
+		if (block.role === 'shared' && block.stableId) {
+			if (stableIds.has(block.stableId)) {
+				errors.push({
+					message: `Duplicate stable id ${block.stableId} on memory `
+						+ `block '${block.name}': shared blocks must have distinct ids`,
+					code: 'E_MEMORY_CONFIGURATION'
+				});
+			}
+			stableIds.add(block.stableId);
+		}
+	}
+	return errors;
+}
+
 export class MemoryManager {
 	// Memory block structure: { name: ..., size: ... }
 	/*
@@ -1175,42 +1240,18 @@ export class MemoryManager {
 	/**
 	 * Reject a configuration the compiler cannot represent, instead of
 	 * silently mapping a shared pointer to the wrong block.
+	 *
+	 * Kept as a throwing method for callers that construct a MemoryManager
+	 * directly; the Compiler validates first so the error becomes a normal
+	 * diagnostic instead of a constructor exception.
 	 */
 	validateConfiguration() {
-		const names = new Set();
-		const stableIds = new Set();
-		this.memoryBlocks.forEach((block, index) => {
-			block.role = block.role === 'shared' ? 'shared' : 'private';
-			if (block.stableId !== null && block.stableId !== undefined) {
-				if (!Number.isInteger(block.stableId) || block.stableId <= 0) {
-					throw new Error(`Memory block '${block.name}' has an invalid stable id `
-						+ `'${block.stableId}': expected a positive integer`);
-				}
-			}
-			if (!Number.isInteger(block.size) || block.size <= 0) {
-				throw new Error(`Memory block '${block.name}' has an invalid size `
-					+ `'${block.size}': expected a positive integer`);
-			}
-			if (!block.occupation || block.occupation.length !== block.size) {
-				block.occupation = new Array(block.size);
-			}
-			if (names.has(block.name)) {
-				throw new Error(`Duplicate memory block name '${block.name}': every `
-					+ `configured block needs its own name`);
-			}
-			names.add(block.name);
-			if (block.role !== 'shared' && block.stableId) {
-				throw new Error(`Memory block '${block.name}' is private but has a `
-					+ `stable id; only shared blocks can be addressed by shared pointers`);
-			}
-			if (block.role === 'shared' && block.stableId) {
-				if (stableIds.has(block.stableId)) {
-					throw new Error(`Duplicate stable id ${block.stableId} on memory `
-						+ `block '${block.name}': shared blocks must have distinct ids`);
-				}
-				stableIds.add(block.stableId);
-			}
-		});
+		const errors = validateMemoryConfiguration(this.memoryBlocks);
+		if (errors.length) {
+			const error = new Error(errors[0].message);
+			error.code = errors[0].code;
+			throw error;
+		}
 	}
 	
 	// Services
