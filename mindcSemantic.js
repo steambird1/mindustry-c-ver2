@@ -6350,15 +6350,25 @@ export class SemanticAnalyzer extends ASTVisitor {
 		// Already a memory implementation? Nothing to do.
 		if (type.isStrictPointerImpl()) return type;
 		this.memoryVariants = this.memoryVariants ?? new Map();
-		const existing = this.memoryVariants.get(type.name);
+		/*
+		A struct type has several qualified forms: `struct P` and
+		`shared struct P` share the layout but not the address space. Key the
+		memory copy by the qualifiers as well -- keying by the bare name handed
+		a shared instance the private variant, silently dropping `shared` and
+		placing the object in a private block.
+		*/
+		const variantKey = () => `${type.name}|${[...(type.qualifiers ?? [])].sort().join(',')}`;
+		const existing = this.memoryVariants.get(variantKey());
 		if (existing) return existing;
 		const copy = type.duplicate();
 		copy.forceMemoryImpl = true;
-		this.memoryVariants.set(type.name, copy);
+		this.memoryVariants.set(variantKey(), copy);
 		/*
 		Every pointer to this struct must now see the memory copy: a pointer can
 		only ever point at an instance that has an address, and those are exactly
-		the ones using the copy.
+		the ones using the copy. Only pointers carrying the same qualifiers are
+		retargeted: a private pointer must not be moved onto the shared copy
+		(or the other way round).
 		*/
 		this.retargetPointersTo(type.name, copy);
 		return copy;
@@ -6373,11 +6383,17 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 * @returns {void}
 	 */
 	retargetPointersTo(structName, variant) {
+		const sameQualifiers = candidate => {
+			const left = [...(candidate?.qualifiers ?? [])].sort();
+			const right = [...(variant?.qualifiers ?? [])].sort();
+			return left.length === right.length && left.every((q, i) => q === right[i]);
+		};
 		const fixType = type => {
 			if (!type || !type.isTypeInfo) return;
 			if (type.kind === 'pointer' && type.pointerTo
 				&& type.pointerTo.name === structName
-				&& ['struct', 'union'].includes(type.pointerTo.kind)) {
+				&& ['struct', 'union'].includes(type.pointerTo.kind)
+				&& sameQualifiers(type.pointerTo)) {
 				type.pointerTo = variant;
 			}
 		};
