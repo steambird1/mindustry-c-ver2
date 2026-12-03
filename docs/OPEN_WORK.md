@@ -2459,12 +2459,25 @@ check that no internal compiler error is reported.
   object that straddles two blocks has no single fixed address, so it is
   refused with `E_SHARED_POINTER_DYNAMIC_TARGET`; the former KNOWN-GAP
   `shared_pointer_straddling_object.c` is now a normal negative.
-- Still open: shared pointer arithmetic across blocks, and an ordinary pointer
-  to a straddling aggregate. The extra `.__pointer` slot survives the reset
-  now, but the pointer still resolves through that slot rather than the
-  aggregate's data cells, so dereferencing it does not reach the object.
-  t343 pins the zeroing shape for a private straddling aggregate and a shared
-  single-block one.
+- Address-taken aggregates now use their DATA cells as the object address. For
+  an allocated object (global/static/compound literal) that is the live
+  `X_block` / `X_pos` pair, which the startup code already writes; a local
+  object still uses `X.__pointer` because the frame lays its storage out
+  there. `StructRefRet.address()` also records the object so a shared-pointer
+  conversion can still reject an object that straddles blocks instead of
+  treating its block register as a run-time address. t346 pins a private
+  straddling aggregate and a shared single-block one, poisoning both
+  `.__pointer` slots before reading the data back. t343 still pins the
+  zeroing shape.
+- Still open: shared pointer arithmetic across blocks (§7.1). An ordinary
+  pointer to a straddling aggregate now walks the private block chain
+  correctly; a shared pointer to one is still refused because it has no single
+  fixed building.
+- A shared struct object no longer loses its `shared` qualifier when the same
+  struct type was used privately first. Memory variants are keyed by the
+  struct name AND its qualifiers, and pointer retargeting only matches the
+  same qualified pointee. t345 covers `struct P p; shared struct P s;` with
+  both objects' addresses taken.
 
 ### 7.58 `byname` is the user-facing name packet
 
