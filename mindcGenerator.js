@@ -2463,8 +2463,9 @@ export class CodeGenerator extends ASTVisitor {
 	 * has run, so the member walk of `copyStruct` -- which calls
 	 * `__pointerForward` -- reads a register that is still 0 and jumps back to
 	 * the start of the program (step limit). The cells are compile-time known:
-	 * `X.__pointer` (`extraMemoryLocation`) is the data base every member read
-	 * goes through, so each member is written directly -- exactly like the
+	 * `X_block` / `X_pos` are the data base every member read goes through (a
+	 * local keeps that pair in `X.__pointer`; this path only handles allocated
+	 * globals), so each member is written directly -- exactly like the
 	 * array initializer list stores its elements.
 	 * 
 	 * Only flat scalar members of a registry-VALUED list (`isStructRet`)
@@ -2479,7 +2480,7 @@ export class CodeGenerator extends ASTVisitor {
 	staticStructStores(symbol, source, memberLimit = Infinity) {
 		const result = new Instruction();
 		const type = symbol.myType();
-		const base = symbol.extraMemoryLocation;
+		const base = symbol.memoryLocation ?? symbol.extraMemoryLocation;
 		const flat = (type.members ?? []).every(member => {
 			const kind = member.type?.kind ?? null;
 			return !(kind === 'struct' || kind === 'union'
@@ -4123,22 +4124,23 @@ export class CodeGenerator extends ASTVisitor {
 				finalize.concat(this.memory.outputStorageOf(symbol.extraMemoryLocation, `${this.memory.memoryBlocks[symbol.memoryLocation.block].name}_id`));
 				finalize.concat(this.memory.outputStorageOf(symbol.extraMemoryLocation.duplicate().forwarding(1), symbol.memoryLocation.position));
 				/*
-				A GLOBAL access-through-pointer container (array / struct / union)
-				keeps its LIVE address in `X_block` / `X_pos`: the pair `&arr[1]`
-				steps, that `arr[i] = v` writes through, and that the
-				initializer-list copy writes through. Local containers get the
-				pair from the function-stack machinery at function entry; a global
-				has no such step, and the lines above only wrote the `X.__pointer`
-				SLOT -- the live pair stayed an uninitialised register, so
-				`&arr[2]` read the first linked block at a garbage offset (trap)
-				and a global-with-initializer struct walked that same garbage
-				forever (step limit). Writing the pair from the container's own
-				memory location is exactly what the not-access-through-pointer
-				branch below does, and matches what the initializer path repeats.
+				A statically allocated access-through-pointer container
+				(array / struct / union) keeps its LIVE address in
+				`X_block` / `X_pos`: the pair `&arr[1]` steps, that
+				`arr[i] = v` writes through, and that the initializer-list
+				copy writes through. Local containers get the pair from the
+				function-stack machinery at function entry; an allocated one
+				has no such step, and the lines above only wrote the
+				`X.__pointer` SLOT -- the live pair stayed an uninitialised
+				register, so `&arr[2]` read the first linked block at a
+				garbage offset (trap) and a global-with-initializer struct
+				walked that same garbage forever (step limit). Writing the
+				pair from the container's own memory location is exactly what
+				the not-access-through-pointer branch below does, and matches
+				what the initializer path repeats.
 				*/
-				const isGlobal = symbol.scope === this.semantic?.globalScope;
 				const containerKind = symbol.myType()?.kind ?? null;
-				if (isGlobal && (containerKind === 'array' || containerKind === 'struct' || containerKind === 'union')) {
+				if (containerKind === 'array' || containerKind === 'struct' || containerKind === 'union') {
 					finalize.concat(symbol.memoryLocation.getAssignmentInstruction(
 						symbol.getAssemblySymbol(), nativeArrayBlock));
 				}
@@ -4279,10 +4281,10 @@ export class CodeGenerator extends ASTVisitor {
 						register is only initialised by that machinery. The call
 						reads 0 and jumps back to the start of the program (step
 						limit). The struct's data cells are known at compile time
-						(`X.__pointer` -- `extraMemoryLocation` -- is the base every
-						member read goes through), so each member of a registry-
-						valued list (`isStructRet`) is written straight to its cell,
-						the same way the array initializer list writes its elements.
+						(the live `X_block` / `X_pos` pair), so each member of a
+						registry-valued list (`isStructRet`) is written straight to
+						its cell, the same way the array initializer list writes
+						its elements.
 						*/
 						const isGlobalStruct = structValued
 							&& symbol.scope === this.semantic?.globalScope
@@ -4302,15 +4304,17 @@ export class CodeGenerator extends ASTVisitor {
 							finalize.concat(this.staticStructStores(symbol, evaluation.instructionReturn ?? 'null', memberLimit));
 						} else {
 							/*
-							An access-through-pointer struct / union is read through
-							its `.__pointer` registers, and its data lives where
-							those point; the live pair `X_block` / `X_pos` is never
-							written for one (locals only get `.__pointer` from the
-							frame machinery). The walk must start from the pointer,
-							not from a pair that is uninitialised at this point.
+							An access-through-pointer struct / union reads its data
+							through the live address pair. An allocated object keeps
+							that pair in `X_block` / `X_pos`; a local one keeps it in
+							`X.__pointer`. The walk must start from that pair, not
+							from an address that is uninitialised at this point.
 							*/
 							const structTarget = structValued && symbol.accessThroughPointer
-								? `${symbol.getAssemblySymbol()}.__pointer` : symbol.getAssemblySymbol();
+								? (symbol.memoryLocation
+									? symbol.getAssemblySymbol()
+									: `${symbol.getAssemblySymbol()}.__pointer`)
+								: symbol.getAssemblySymbol();
 							finalize.concat(this.copyStruct(structTarget, evaluation.instructionReturn ?? 'null', symbol.myType(), node.initializer.dataType));
 						}
 					} else {
@@ -5754,10 +5758,11 @@ export class CodeGenerator extends ASTVisitor {
 		does, before anything reads the object.
 		*/
 		if (symbol.isGlobal && symbol.memoryLocation) {
-			const pointerSlot = symbol.accessThroughPointer && kind !== 'array';
-			const addressTarget = pointerSlot
-				? `${symbol.getAssemblySymbol()}.__pointer`
-				: symbol.getAssemblySymbol();
+			/*
+			The live data address goes in `X_block` / `X_pos`; only an
+			unallocated local keeps its address in `X.__pointer`.
+			*/
+			const addressTarget = symbol.getAssemblySymbol();
 			initialization.concat(symbol.memoryLocation.getAssignmentInstruction(
 				addressTarget, kind === 'array' && !!this.arrayNativeBlockOf(symbol)));
 		}

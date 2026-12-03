@@ -660,6 +660,15 @@ export function convertPointerAddressSpace(glob, value, dst, srcSpace, dstSpace)
 			if (symbol) alias = fixedArrayStorageAlias(glob, symbol)
 				?? fixedStorageBuildingAlias(glob, symbol);
 		}
+		/*
+		A live-pair aggregate address knows its object directly; recover the
+		building from that allocation rather than trusting the block register
+		to be a numeric address.
+		*/
+		if (!alias) {
+			const aggregateTarget = value.getAttribute?.('aggregateAddress') ?? null;
+			if (aggregateTarget) alias = fixedStorageBuildingAlias(glob, aggregateTarget);
+		}
 		if (alias && !isSharedMemoryBlock(glob, alias)) {
 			throw new InfrastructureNotImplementedExpection(
 				`a shared pointer cannot refer to the private memory block '${alias}'`);
@@ -1744,6 +1753,18 @@ export class RefPointerRet extends PointerRet {
 						?? fixedStorageBuildingAlias(glob, symbol);
 				}
 			}
+			/*
+			A live-pair aggregate address (`X_block` / `X_pos`, not a
+			`.__pointer` slot) carries the object itself. Its building is the
+			object's allocation, and an object that straddles blocks has none:
+			mark it as an object address so the numeric fallback below does not
+			turn its block register into a run-time `getlink`.
+			*/
+			const aggregateTarget = value.getAttribute?.('aggregateAddress') ?? null;
+			if (!alias && aggregateTarget) {
+				addressedObject = true;
+				alias = fixedStorageBuildingAlias(glob, aggregateTarget);
+			}
 			if (alias && !isSharedMemoryBlock(glob, alias)) {
 				throw new InfrastructureNotImplementedExpection(
 					`a shared pointer cannot refer to the private memory block '${alias}'`);
@@ -2219,8 +2240,26 @@ export class StructRefRet extends VariableRet {
 
 	address() {
 		// The address of a struct is a pointer TO that struct, not the struct itself
-		return new RefPointerRet(this.glob, this.instructions, this.name,
-			pointerTypeOf(this.glob, this.type), false);
+		/*
+		A fixed allocation has a statically known building when the whole object
+		fits in one block. Carry it on the pointer value: the shared-pointer ABI
+		needs the building, and a member step can then stay inside that block.
+		*/
+		const kind = this.type?.kind ?? null;
+		const alias = (kind === 'struct' || kind === 'union')
+			? fixedStorageBuildingAlias(this.glob, this.symbol) : null;
+		const result = new RefPointerRet(this.glob, this.instructions, this.name,
+			pointerTypeOf(this.glob, this.type), false, alias, !!alias);
+		/*
+		Record that this is an OBJECT address. A shared pointer needs one fixed
+		building; an object that straddles blocks has none, and the conversion
+		must refuse it instead of treating `X_block` as a run-time numeric
+		address.
+		*/
+		if (this.symbol && (kind === 'struct' || kind === 'union')) {
+			result.setAttribute('aggregateAddress', this.symbol);
+		}
+		return result;
 	}
 }
 
@@ -6573,8 +6612,17 @@ export function symbolRef(glob, symbol) {
 	// Structs and unions
 	if (type && type.isTypeInfo && ['struct', 'union'].includes(type.kind)) {
 		if (type.isPointerImpl()) {
-			return new StructRefRet(glob, [], symbol.accessThroughPointer ? `${assembly}.__pointer` : assembly,
-				type, false, symbol);
+			/*
+			The object's DATA address is the live `X_block` / `X_pos` pair for
+			an allocated object (global, static, compound literal). A local
+			object in the frame gets that pair through `X.__pointer` instead, so
+			only an unallocated one uses the slot. Treating the slot itself as
+			the data base made `&s` and `s.m` step the two-word slot rather than
+			the cells the object actually occupies.
+			*/
+			const base = symbol.accessThroughPointer && !symbol.memoryLocation
+				? `${assembly}.__pointer` : assembly;
+			return new StructRefRet(glob, [], base, type, false, symbol);
 		}
 		// Registry struct: the members are `X.member` registers
 		const reg = new RegistryStructRet(glob, [], assembly, type, false, symbol);
