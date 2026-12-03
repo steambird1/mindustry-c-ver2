@@ -5,7 +5,6 @@ but a shared pointer to it cannot be represented, so the address is refused.
 */
 /* MESSAGE: shared pointer needs a target in a fixed memory block */
 /* NOT-MESSAGE: Internal compiler error */
-// KNOWN-GAP: a straddling aggregate is accepted through its extra __pointer slot, which is zeroed after the address initializer
 // MEMORY: bank1=64:private, bank2=16:shared:1, bank3=16:shared:2
 auto device message1;
 

@@ -2452,11 +2452,19 @@ check that no internal compiler error is reported.
   local link ids; both processors produce the same metadata for the same
   configuration. Private slots keep local ids. t342 pins the two-neighbour
   metadata.
-- Still open: shared pointer arithmetic across blocks, and a straddling
-  aggregate. Direct access to an object split across two blocks works, but a
-  pointer to it goes through the extra `.__pointer` slot, which the global
-  reset currently zeroes after the address initializer. The negative case
-  `shared_pointer_straddling_object.c` records this as a KNOWN-GAP.
+- Startup zeroing now clears an aggregate's DATA cells, walking across a
+  block boundary when needed, instead of writing through the extra
+  `.__pointer` slot that `memoryRef()` names for an address-taken aggregate.
+  The address initializer therefore survives the reset. A shared pointer to an
+  object that straddles two blocks has no single fixed address, so it is
+  refused with `E_SHARED_POINTER_DYNAMIC_TARGET`; the former KNOWN-GAP
+  `shared_pointer_straddling_object.c` is now a normal negative.
+- Still open: shared pointer arithmetic across blocks, and an ordinary pointer
+  to a straddling aggregate. The extra `.__pointer` slot survives the reset
+  now, but the pointer still resolves through that slot rather than the
+  aggregate's data cells, so dereferencing it does not reach the object.
+  t343 pins the zeroing shape for a private straddling aggregate and a shared
+  single-block one.
 
 ### 7.58 `byname` is the user-facing name packet
 

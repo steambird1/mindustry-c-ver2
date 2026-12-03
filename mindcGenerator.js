@@ -3519,7 +3519,14 @@ export class CodeGenerator extends ASTVisitor {
 		const length = this.arrayLengthOf(symbol);
 		if (!Number.isFinite(length) || length <= 0) return new Instruction();
 		if (style.type === 'traditional') {
-			const base = symbol.memoryRef?.();
+			/*
+			The DATA starts at `memoryLocation`; `memoryRef()` answers the
+			`.__pointer` slot for an address-taken aggregate. Zeroing through
+			that slot overwrote the live address with 0 right after the
+			declarator wrote it.
+			*/
+			const base = symbol.memoryLocation ?? symbol.extraMemoryLocation
+				?? symbol.memoryRef?.();
 			if (!base) return new Instruction();
 			const cells = Math.max(1, Number(type?.size) || length);
 			return this.zeroMemoryCells(base, 0, cells);
@@ -3551,7 +3558,13 @@ export class CodeGenerator extends ASTVisitor {
 	zeroLifetimeAggregate(symbol) {
 		const type = symbol.myType();
 		if (!type) return new Instruction();
-		const base = symbol.memoryRef?.();
+		/*
+		As in `zeroLifetimeArray`: the cells to clear begin at the DATA, not at
+		the extra `.__pointer` slot that `memoryRef()` reports for an
+		address-taken aggregate.
+		*/
+		const base = symbol.memoryLocation ?? symbol.extraMemoryLocation
+			?? symbol.memoryRef?.();
 		if (base && (symbol.needMemoryAllocation || symbol.accessThroughPointer
 			|| type.isPointerImpl?.())) {
 			return this.zeroMemoryAggregate(base, type, 0);

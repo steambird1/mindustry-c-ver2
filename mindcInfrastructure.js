@@ -866,11 +866,15 @@ function pointerTypeOf(glob, inner) {
  * @param {Globals} glob
  * @param {string} value
  * @param {string} target
+ * @param {TypeInfo?} [targetType=null] The pointer type being built. The
+ *        address space comes from here, not from the register name: an
+ *        integer address is relative to its own space, so a `shared T*`
+ *        has to start the walk at the first shared block.
  * @returns {Instruction}
  */
-export function valueToPointer(glob, value, target) {
+export function valueToPointer(glob, value, target, targetType = null) {
 	const blocks = glob.memory?.memoryBlocks ?? [];
-	const shared = pointerAddressSpaceOf(target) === 'shared';
+	const shared = pointerAddressSpaceOf(targetType) === 'shared';
 	/*
 	Integer addresses are relative to their own address space, so the walk
 	has to start at the first block of the TARGET's role. Starting at block 0
@@ -1184,7 +1188,7 @@ export class VariableRet extends Instruction {
 		/** @type {any} */
 		let conversion = null;
 		if (widthOfType(dst) === 2 && widthOfType(src) === 1) {
-			conversion = valueToPointer(glob, value.name, target);
+			conversion = valueToPointer(glob, value.name, target, dst);
 		} else if (widthOfType(dst) === 1 && widthOfType(src) === 2) {
 			conversion = pointerToValue(glob, value.name, target);
 		} else if (isIntegerLike(glob, dst) && isFloatLike(glob, src)) {
@@ -1726,6 +1730,7 @@ export class RefPointerRet extends PointerRet {
 		const preInstructions = [];
 		if (sharedTarget) {
 			alias = value.buildingAlias ?? null;
+			let addressedObject = false;
 			if (!alias && typeof value.name === 'string'
 				&& (value.name.endsWith('.__pointer') || value.name.endsWith('_block'))) {
 				const suffix = value.name.endsWith('.__pointer') ? '.__pointer' : '_block';
@@ -1733,8 +1738,11 @@ export class RefPointerRet extends PointerRet {
 					.split(':').pop().replace(/^\./, '');
 				const symbol = glob.semantic?.globalScope?.lookup?.(base)
 					?? glob.generator?.currentScope?.lookup?.(base) ?? null;
-				if (symbol) alias = fixedArrayStorageAlias(glob, symbol)
-					?? fixedStorageBuildingAlias(glob, symbol);
+				if (symbol) {
+					addressedObject = true;
+					alias = fixedArrayStorageAlias(glob, symbol)
+						?? fixedStorageBuildingAlias(glob, symbol);
+				}
 			}
 			if (alias && !isSharedMemoryBlock(glob, alias)) {
 				throw new InfrastructureNotImplementedExpection(
@@ -1742,12 +1750,19 @@ export class RefPointerRet extends PointerRet {
 			}
 			blockIsBuilding = !!alias || value.blockIsBuilding;
 			blockValue = alias ?? (value.blockIsBuilding ? `${value.name}_block` : null);
-			if (!blockValue && isSharedPointerType(value.type)) {
+			if (!blockValue && !addressedObject && isSharedPointerType(value.type)) {
 				/*
 				An integer cast to `shared T*` produced a NUMERIC local block
 				id (the typed walk starts at the shared chain). Resolve it to
 				this processor's building; serialization later writes the
 				stable id as usual.
+
+				An OBJECT ADDRESS (`X.__pointer`, `X_block`) is not a numeric
+				address: it already names a fixed place. An object that has no
+				single fixed block (an aggregate straddling two blocks) cannot
+				be a shared pointer target, because stepping it across the
+				boundary needs the shared chain. Refuse it instead of turning
+				its `.__pointer` slot into a run-time `getlink`.
 				*/
 				const building = glob.tmp(glob.semantic.getTypeInfo('void*'), 'pointer');
 				preInstructions.push(InstructionBuilder.getlink(building, `${value.name}_block`));
