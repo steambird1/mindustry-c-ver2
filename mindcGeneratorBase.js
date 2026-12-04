@@ -205,6 +205,18 @@ export class FunctionRegisterer {
 			memoryObject.outputPointerBackwardFunction(this, '__stackframe_backward', '__stackframe_', true, stackUnderflow);
 			memoryObject.outputNearFitFunction(this, '__nearFit', '__ptr', true, stackCheck);
 		}
+		/*
+		Shared pointers travel through a different chain: the slots hold
+		program-level stable ids rather than local link ids. Register the
+		walkers up front (they are removable, so an unused one costs nothing)
+		before any body can call them.
+		*/
+		if (memoryObject.memoryBlocks.some(block => block.role === 'shared')) {
+			memoryObject.outputSharedPointerForwardFunction(this,
+				'__sharedPointerForward', '__ptr', true);
+			memoryObject.outputSharedPointerBackwardFunction(this,
+				'__sharedPointerBackward', '__ptr', true);
+		}
 		const blockCount = memoryObject.memoryBlocks.filter(block => block.role === 'shared').length;
 		const helperMode = sharedIdMode === 'on'
 			|| (sharedIdMode !== 'off' && blockCount >= 4);
@@ -1568,6 +1580,16 @@ export class MemoryManager {
 
 	outputSymbolForwardCall(step, symbol, funcReg, doReset = false, doSet = true, doCopy = true) {
 		const translation = symbol.accessThroughPointer ? `${symbol.getAssemblySymbol()}.__pointer` : `${symbol.getAssemblySymbol()}`;
+		/*
+		A shared slot lives in the shared address space, so its second word
+		must be reached through the shared chain. A shared object's own
+		`_block` is a numeric link id (the slot address), hence
+		`blockIsBuilding = false`.
+		*/
+		if (!doReset && symbol.isSharedStorage === true && symbol.isNearPointer !== true) {
+			return this.outputSharedPointerStepCall(step, translation, funcReg,
+				doSet, doCopy, false, false, false);
+		}
 		if (doReset || !symbol.isNearPointer) {
 			return this.outputPointerForwardCall(step, translation, funcReg, doReset, doSet);
 		}
@@ -1617,6 +1639,153 @@ export class MemoryManager {
 			InstructionBuilder.jump('{0}', 'always', null, null, [RET]),					// 8
 			...cross, ...guard, ...land, ...underflow
 		]), null, [], true, false, removable);
+	}
+
+	/**
+	 * The stable-id-to-building table, as a `select` chain.
+	 *
+	 * Shared blocks store their neighbour as a program-level STABLE id, not a
+	 * local link id, so the walk cannot `getlink` it. The table maps the id
+	 * back to this processor's building; keeping it inline makes the walker
+	 * self-contained (it does not depend on the optional shared-id helpers).
+	 *
+	 * @param {string} idOperand
+	 * @param {string} target Set to `null` when the id is unknown.
+	 * @returns {Instruction}
+	 */
+	sharedStableIdToBuilding(idOperand, target) {
+		const shared = this.memoryBlocks
+			.filter(block => block.role === 'shared')
+			.sort((a, b) => (a.stableId ?? 0) - (b.stableId ?? 0));
+		const result = new Instruction([InstructionBuilder.set(target, 'null')]);
+		for (const block of shared) {
+			result.concat(InstructionBuilder.select(target, 'equal', idOperand,
+				String(block.stableId ?? 0), block.name, target));
+		}
+		return result;
+	}
+
+	/**
+	 * Advance a SHARED pointer by `__step` cells, walking the shared chain.
+	 *
+	 * Shared blocks keep stable ids in slots 0/1, so `__pointerForward` (which
+	 * `getlink`s slot 1) would walk into this processor's private chain. This
+	 * walker reads the stable id, maps it back to a building with a `select`
+	 * chain, and lands at `reservedSize` of that building.
+	 *
+	 * The entry value of `${target}block` must be a BUILDING. A numeric
+	 * address (an integer cast, a fixed array's `_block`) is normalised with
+	 * `getlink` by the caller.
+	 *
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {string} name
+	 * @param {string} target
+	 * @param {boolean} removable
+	 * @returns {void}
+	 */
+	outputSharedPointerForwardFunction(funcReg, name = '__sharedPointerForward', target = '__ptr', removable = true) {
+		const overflow = overflowHandlerOf({ message: 'shared pointer out of range' });
+		const table = this.sharedStableIdToBuilding('__shared_nextid', `${target}block`);
+		/*
+		A label can be the target of more than one jump, and a named referrer
+		only rewrites the single instruction it was built with. Collect every
+		jump to a label and emit one referrer that patches all of them.
+		*/
+		const labels = new Map();
+		const jump = (labelName, condition, a = null, b = null) => {
+			const instruction = InstructionBuilder.jump(`{${labelName}}`, condition, a, b);
+			if (!labels.has(labelName)) labels.set(labelName, []);
+			labels.get(labelName).push(instruction);
+			return instruction;
+		};
+		const mark = labelName => new InstructionReferrer({
+			raw_replace: (variable, value) => {
+				for (const instruction of labels.get(labelName) ?? []) {
+					instruction.raw_replace(variable, value);
+				}
+			}
+		}, labelName);
+		const loopBack = jump('shared_fwd_loop', 'always');
+		const body = new Instruction([
+			InstructionBuilder.jump('{0}', 'greaterThanEq', '__mxstep', 0, [2]),
+			InstructionBuilder.end(),
+			mark('shared_fwd_loop'),
+			jump('shared_fwd_return', 'lessThanEq', '__step', 0),
+			InstructionBuilder.read('__block', `${target}block`, 2),
+			InstructionBuilder.op('sub', '__mxstep', '__block', `${target}pos`),
+			jump('shared_fwd_fit', 'lessThan', '__step', '__mxstep'),
+			/* The step does not fit in this block: consume the tail and hop. */
+			InstructionBuilder.op('sub', '__step', '__step', '__mxstep'),
+			InstructionBuilder.read('__shared_nextid', `${target}block`, 1),
+			jump('shared_fwd_overflow', 'lessThanEq', '__shared_nextid', 0)
+		]);
+		body.concat(table);
+		body.concat(InstructionBuilder.set(`${target}pos`, this.reservedSize));
+		body.concat(loopBack);
+		body.concat(mark('shared_fwd_fit'));
+		body.concat(InstructionBuilder.op('add', `${target}pos`, `${target}pos`, '__step'));
+		body.concat(InstructionBuilder.set('__step', 0));
+		body.concat(jump('shared_fwd_return', 'always'));
+		body.concat(mark('shared_fwd_overflow'));
+		body.concat(overflow);
+		body.concat(mark('shared_fwd_return'));
+		funcReg.addFunction(name, body, null, [], true, false, removable);
+	}
+
+	/**
+	 * Retreat a SHARED pointer by `__step` cells, walking the shared chain
+	 * backwards. See `outputSharedPointerForwardFunction` for the encoding.
+	 *
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {string} name
+	 * @param {string} target
+	 * @param {boolean} removable
+	 * @returns {void}
+	 */
+	outputSharedPointerBackwardFunction(funcReg, name = '__sharedPointerBackward', target = '__ptr', removable = true) {
+		const overflow = overflowHandlerOf({ message: 'shared pointer out of range' });
+		const labels = new Map();
+		const jump = (labelName, condition, a = null, b = null) => {
+			const instruction = InstructionBuilder.jump(`{${labelName}}`, condition, a, b);
+			if (!labels.has(labelName)) labels.set(labelName, []);
+			labels.get(labelName).push(instruction);
+			return instruction;
+		};
+		const mark = labelName => new InstructionReferrer({
+			raw_replace: (variable, value) => {
+				for (const instruction of labels.get(labelName) ?? []) {
+					instruction.raw_replace(variable, value);
+				}
+			}
+		}, labelName);
+		const loopBack = jump('shared_bwd_loop', 'always');
+		const cross = new Instruction([
+			/* The step does not fit before this position: consume what is used. */
+			InstructionBuilder.op('sub', '__step', '__step', '__mxstep'),
+			InstructionBuilder.read('__shared_previd', `${target}block`, 0),
+			jump('shared_bwd_overflow', 'lessThanEq', '__shared_previd', 0)
+		]);
+		cross.concat(this.sharedStableIdToBuilding('__shared_previd', `${target}block`));
+		cross.concat(InstructionBuilder.read(`${target}pos`, `${target}block`, 2));
+		cross.concat(loopBack);
+		const body = new Instruction([
+			InstructionBuilder.jump('{0}', 'greaterThanEq', '__mxstep', 0, [2]),
+			InstructionBuilder.end(),
+			mark('shared_bwd_loop'),
+			jump('shared_bwd_return', 'lessThanEq', '__step', 0),
+			InstructionBuilder.op('sub', '__mxstep', `${target}pos`, this.reservedSize),
+			jump('shared_bwd_cross', 'greaterThan', '__step', '__mxstep'),
+			/* The step fits in this block. */
+			InstructionBuilder.op('sub', `${target}pos`, `${target}pos`, '__step'),
+			InstructionBuilder.set('__step', 0),
+			jump('shared_bwd_return', 'always'),
+			mark('shared_bwd_cross')
+		]);
+		body.concat(cross);
+		body.concat(mark('shared_bwd_overflow'));
+		body.concat(overflow);
+		body.concat(mark('shared_bwd_return'));
+		funcReg.addFunction(name, body, null, [], true, false, removable);
 	}
 
 
@@ -1703,6 +1872,85 @@ export class MemoryManager {
 			caller.concat(InstructionBuilder.set(variable + '_block', "__ptrblock"));
 		}
 		return caller;
+	}
+
+	/**
+	 * Step a SHARED pointer, walking the shared chain when the whole step does
+	 * not fit in the current block.
+	 *
+	 * The register pair may be building-backed (`_block` is the building) or
+	 * numeric (`_block` is a local link id, as a fixed array keeps it). The
+	 * walker itself always sees a building: a numeric id is normalised with
+	 * `getlink` on entry. Its result is a building either way.
+	 *
+	 * `near` pointers are single-block by construction (`memsp`), so they are
+	 * a plain offset addition and never touch the chain.
+	 *
+	 * @param {string|number} step
+	 * @param {string} variable
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {boolean} doSet Write the result back into `variable`
+	 * @param {boolean} doCopy Leave the result in `__ptrblock` / `__ptrpos`
+	 * @param {boolean} blockIsBuilding `variable_block` is a building, not an id
+	 * @param {boolean} backward
+	 * @param {boolean} isNear
+	 * @returns {Instruction}
+	 */
+	outputSharedPointerStepCall(step, variable, funcReg, doSet = true, doCopy = true,
+		blockIsBuilding = true, backward = false, isNear = false) {
+		if (isNear) {
+			if (Number(step) === 0) {
+				if (doSet) return new Instruction();
+				return new Instruction([
+					InstructionBuilder.set('__ptrblock', `${variable}_block`),
+					InstructionBuilder.set('__ptrpos', `${variable}_pos`)
+				]);
+			}
+			const op = backward ? 'sub' : 'add';
+			if (doSet) {
+				const result = new Instruction([
+					InstructionBuilder.op(op, `${variable}_pos`, `${variable}_pos`, step)
+				]);
+				if (doCopy) {
+					result.concat(InstructionBuilder.set('__ptrblock', `${variable}_block`));
+					result.concat(InstructionBuilder.set('__ptrpos', `${variable}_pos`));
+				}
+				return result;
+			}
+			return new Instruction([
+				InstructionBuilder.set('__ptrblock', `${variable}_block`),
+				InstructionBuilder.op(op, '__ptrpos', `${variable}_pos`, step)
+			]);
+		}
+		const process = new Instruction();
+		if (blockIsBuilding) {
+			process.concat(InstructionBuilder.set('__ptrblock', `${variable}_block`));
+		} else {
+			process.concat(InstructionBuilder.getlink('__ptrblock', `${variable}_block`));
+		}
+		process.concat(InstructionBuilder.set('__ptrpos', `${variable}_pos`));
+		process.concat(InstructionBuilder.set('__step', step));
+		const helper = backward ? '__sharedPointerBackward' : '__sharedPointerForward';
+		process.concat(funcReg.getFunctionCall(helper, new Map([
+			['__ptrpos', '__ptrpos'], ['__ptrblock', '__ptrblock'], ['__step', '__step']
+		]), this));
+		if (doSet) {
+			process.concat(InstructionBuilder.set(`${variable}_pos`, '__ptrpos'));
+			process.concat(InstructionBuilder.set(`${variable}_block`, '__ptrblock'));
+		}
+		return process;
+	}
+
+	outputSharedPointerForwardCall(step, variable, funcReg, doSet = true, doCopy = true,
+		blockIsBuilding = true, isNear = false) {
+		return this.outputSharedPointerStepCall(step, variable, funcReg, doSet, doCopy,
+			blockIsBuilding, false, isNear);
+	}
+
+	outputSharedPointerBackwardCall(step, variable, funcReg, doSet = true, doCopy = true,
+		blockIsBuilding = true, isNear = false) {
+		return this.outputSharedPointerStepCall(step, variable, funcReg, doSet, doCopy,
+			blockIsBuilding, true, isNear);
 	}
 
 	outputPointerValueFunction(funcReg) {

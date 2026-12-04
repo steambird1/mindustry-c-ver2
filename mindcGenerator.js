@@ -1057,13 +1057,21 @@ export class CodeGenerator extends ASTVisitor {
 					*/
 					const slot = `${symbol.getAssemblySymbol()}.__pointer`;
 					const keepB = `${temporary}_keepb`, keepP = `${temporary}_keepp`;
+					const sharedSlot = symbol.isSharedStorage === true
+						&& symbol.isNearPointer !== true;
 					result = new Instruction([
 						InstructionBuilder.set(keepB, `${slot}_block`),
 						InstructionBuilder.set(keepP, `${slot}_pos`),
 						InstructionBuilder.reads(`${temporary}_block`, `${slot}_block`, `${slot}_pos`),
 						this.memory.outputSymbolForwardCall(1, symbol, this.functionManagement,
 							false, false),
-						InstructionBuilder.reads(`${temporary}_pos`, '__ptrblock', '__ptrpos'),
+						/*
+						The private walker leaves a numeric id in `__ptrblock`;
+						the shared walker leaves the building it crossed into.
+						*/
+						sharedSlot
+							? InstructionBuilder.read(`${temporary}_pos`, '__ptrblock', '__ptrpos')
+							: InstructionBuilder.reads(`${temporary}_pos`, '__ptrblock', '__ptrpos'),
 						InstructionBuilder.set(`${slot}_block`, keepB),
 						InstructionBuilder.set(`${slot}_pos`, keepP)
 					]);
@@ -2349,7 +2357,8 @@ export class CodeGenerator extends ASTVisitor {
 	 * @param {any} sourceType
 	 * @returns {Instruction}
 	 */
-	copyStructToPointer(pointerName, source, type, sourceType = null) {
+	copyStructToPointer(pointerName, source, type, sourceType = null,
+		shared = false, blockIsBuilding = true) {
 		const glob = this.glob;
 		const sourceValue = source?.get ? source.get() : source;
 		const sourceName = sourceValue?.name ?? sourceValue?.instructionReturn ?? null;
@@ -2368,7 +2377,8 @@ export class CodeGenerator extends ASTVisitor {
 				Number(type?.size) || 0, this.functionManagement);
 		}
 		const result = new Instruction();
-		this.copyStructMembersToPointer(result, pointerName, sourceValue, type);
+		this.copyStructMembersToPointer(result, pointerName, sourceValue, type,
+			shared, blockIsBuilding);
 		return result;
 	}
 
@@ -2385,7 +2395,8 @@ export class CodeGenerator extends ASTVisitor {
 	 * @param {any} type
 	 * @returns {void}
 	 */
-	copyStructMembersToPointer(result, pointerName, source, type) {
+	copyStructMembersToPointer(result, pointerName, source, type,
+		shared = false, blockIsBuilding = true) {
 		const glob = this.glob;
 		for (const member of type?.members ?? []) {
 			if (member.isBitfield === true) continue;
@@ -2395,7 +2406,8 @@ export class CodeGenerator extends ASTVisitor {
 			result.concat(InstructionBuilder.set(`${memberPointer}_pos`, `${pointerName}_pos`));
 			const offset = Number(member.offset) || 0;
 			if (offset !== 0) {
-				result.concat(pointerStep(glob, memberPointer, offset, false));
+				result.concat(pointerStep(glob, memberPointer, offset, false, false,
+					shared, blockIsBuilding));
 			}
 			const sourceMember = typeof source?.member === 'function'
 				? source.member(member.name, memberType)
@@ -2404,13 +2416,20 @@ export class CodeGenerator extends ASTVisitor {
 					memberType, false);
 			if (memberType?.kind === 'struct' || memberType?.kind === 'union') {
 				this.copyStructMembersToPointer(result, memberPointer,
-					sourceMember, memberType);
+					sourceMember, memberType, shared, blockIsBuilding);
 				continue;
 			}
 			if (memberType?.kind === 'array') continue;
+			/*
+			A building-backed member pointer keeps the building in its block
+			register, so address it directly; a numeric pointer needs the
+			usual `getlink`. Passing the register as the alias also lets the
+			shared two-word path know the first cell is a building.
+			*/
+			const memberBlock = blockIsBuilding ? `${memberPointer}_block` : null;
 			result.concat(writeThrough(glob, memberPointer,
 				sourceMember.name ?? sourceMember.instructionReturn,
-				widthOfType(memberType), false));
+				widthOfType(memberType), false, memberBlock, null, shared, blockIsBuilding));
 		}
 	}
 	
@@ -6893,10 +6912,35 @@ export class CodeGenerator extends ASTVisitor {
 					result.concat(this.writeSymbol(duplicate, result.instructionReturn));
 				}
 				if (asPointer) {
-					result.concat(node.operator === '++'
-						? this.memory.outputPointerForwardCall(1, result.instructionReturn, this.functionManagement, false, true, result.getAttribute('isNearPointer'))
-						: this.memory.outputPointerBackwardCall(1, result.instructionReturn,
-							this.functionManagement, true, result.getAttribute('isNearPointer')));
+					const near = result.getAttribute('isNearPointer') === true;
+					/*
+					A shared pointer must walk the stable-id chain. Reading the
+					ordinary chain would treat a stable id as a local link id
+					and step into the wrong block.
+					*/
+					const sharedPointer = isSharedPointerType(result.type)
+						|| isSharedStorageType(result.type)
+						|| isSharedPointerType(target?.type)
+						|| isSharedStorageType(target?.type);
+					const building = result.blockIsBuilding === true
+						|| target?.blockIsBuilding === true;
+					if (node.operator === '++') {
+						result.concat(sharedPointer
+							? this.memory.outputSharedPointerForwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								true, true, building, near)
+							: this.memory.outputPointerForwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								false, true, near));
+					} else {
+						result.concat(sharedPointer
+							? this.memory.outputSharedPointerBackwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								true, true, building, near)
+							: this.memory.outputPointerBackwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								true, near));
+					}
 					if (node.argument.type !== 'Identifier') {
 						result.concat(this.processLValGetter(node.argument)
 							.replace('pointer_block_entry', `${result.instructionReturn}_block`)
@@ -8164,6 +8208,7 @@ export class CodeGenerator extends ASTVisitor {
 		if (this.deliversByReference(node.dataType && node.dataType.kind)) {
 			const byRef = new RefPointerRet(glob, instructions, address.name, node.dataType,
 				true, address.buildingAlias ?? null, address.blockIsBuilding === true);
+			byRef.sharedAddress = address.sharedAddress === true;
 			byRef.setAttribute('isNearPointer', isNearPointerHere);
 			byRef.setAttribute('isFromRegStruct', false);
 			return byRef;
@@ -8172,6 +8217,7 @@ export class CodeGenerator extends ASTVisitor {
 			address.name, node.dataType, true);
 		reference.buildingAlias = address.buildingAlias ?? null;
 		reference.blockIsBuilding = address.blockIsBuilding === true;
+		reference.slotIsShared = address.sharedAddress === true;
 		reference.setAttribute('isNearPointer', isNearPointerHere);	// inherit the feature
 		reference.setAttribute('isFromRegStruct', false);
 		const bitfieldInfo = node.memberInfo ?? null;
@@ -8270,6 +8316,7 @@ export class CodeGenerator extends ASTVisitor {
 					left.dataType, pointer.temporary);
 				deref.buildingAlias = pointer.buildingAlias ?? null;
 				deref.blockIsBuilding = pointer.blockIsBuilding === true;
+				deref.slotIsShared = pointer.sharedAddress === true;
 				return deref;
 				}
 				// ++x / --x / +x ... -- the lvalue of the operand is the lvalue of the whole

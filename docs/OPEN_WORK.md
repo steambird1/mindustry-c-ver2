@@ -20,9 +20,9 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 304 passed, 0 failed (235 shape assertions, 1346 pragma-invariance runs) |
-| `node ../tools/negative.mjs` | 112 passed, 0 failed |
-| `node ../tools/nomem.mjs` | 16 passed, 0 failed |
+| `node ../tools/check.mjs` | 365 passed, 0 failed (298 shape assertions, 1642 pragma-invariance runs) |
+| `node ../tools/negative.mjs` | 164 passed, 0 failed |
+| `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 14 passed, 0 failed, 2 exempt |
 | `node ../tools/runall.mjs` | 267/275 — the 8 misses are reported as known gaps, not failures |
 
@@ -2456,9 +2456,11 @@ check that no internal compiler error is reported.
   block boundary when needed, instead of writing through the extra
   `.__pointer` slot that `memoryRef()` names for an address-taken aggregate.
   The address initializer therefore survives the reset. A shared pointer to an
-  object that straddles two blocks has no single fixed address, so it is
-  refused with `E_SHARED_POINTER_DYNAMIC_TARGET`; the former KNOWN-GAP
-  `shared_pointer_straddling_object.c` is now a normal negative.
+  object that straddles two blocks now starts at the first block's building
+  (resolved with `getlink` from the live pair) and follows the shared chain;
+  the former KNOWN-GAP `shared_pointer_straddling_object.c` became the
+  positive t349, and `negative/shared_pointer_private_straddling_object.c`
+  covers the private target that must still be refused.
 - Address-taken aggregates now use their DATA cells as the object address. For
   an allocated object (global/static/compound literal) that is the live
   `X_block` / `X_pos` pair, which the startup code already writes; a local
@@ -2469,10 +2471,10 @@ check that no internal compiler error is reported.
   straddling aggregate and a shared single-block one, poisoning both
   `.__pointer` slots before reading the data back. t343 still pins the
   zeroing shape.
-- Still open: shared pointer arithmetic across blocks (§7.1). An ordinary
-  pointer to a straddling aggregate now walks the private block chain
-  correctly; a shared pointer to one is still refused because it has no single
-  fixed building.
+- Shared pointer arithmetic across blocks is implemented (§7.67). An ordinary
+  pointer to a straddling aggregate walks the private block chain; a shared
+  pointer to one walks the shared stable-id chain, and a private target is
+  still refused.
 - A shared struct object no longer loses its `shared` qualifier when the same
   struct type was used privately first. Memory variants are keyed by the
   struct name AND its qualifiers, and pointer retargeting only matches the
@@ -2863,3 +2865,48 @@ is now "readable + known length", and writeability is a separate question.
   `slice_of_lookup` (the encoded/lookup distinction).
   `negative/slice_of_encoded.c` is gone: its fact is now a positive.
 - Full runners after this change: check 342, negative 136, nomem 18.
+
+### 7.67 Shared pointer arithmetic across blocks
+
+- Shared blocks keep program-level stable ids in chain slots 0/1, while
+  ordinary pointers keep local link ids there. A shared pointer that is read
+  back from a slot (or points into a fixed array that straddles blocks) has no
+  static building alias, so `__pointerForward` would `getlink` a stable id and
+  walk into this processor's private chain. Two dedicated walkers now handle
+  that case: `__sharedPointerForward` and `__sharedPointerBackward`.
+- Each walker reads capacity from slot 2, the next/previous stable id from
+  slots 1/0, maps the id back to a building with an inline `select` chain, and
+  lands at `reservedSize`. Running off either end writes
+  `"shared pointer out of range"` to `__error` and stops.
+- A numeric `_block` (a fixed shared array, or an integer cast) is normalised
+  with `getlink` at the walker entry; a building is copied directly. The
+  result is building-backed. `PointerRet.offset`, pointer +/- integer and
+  `++`/`--` route shared targets through the walkers.
+- Static single-block objects keep their fast path: a shared object with a
+  `buildingAlias` (or a `memsp` value, or a `near` pointer) only adjusts its
+  offset and never touches the chain. Shared step results are deliberately not
+  marked `isNearPointer`, so a later step cannot mistake the shared chain for
+  a single-block promise.
+- Two-word values at a block boundary: `readThrough` / `writeThrough`,
+  `referenceRead` / `referenceWrite`, `MemoryRefRet` and `MemPointerRet` now
+  know whether the SLOT lives in shared storage. A shared slot peeks its
+  second cell through the shared walker; a statically known single-block slot
+  keeps the direct two-read/two-write form. The same address-space knowledge
+  is propagated through `resolveMemberExpression`, direct dereference and
+  `copyStructMembersToPointer`.
+- A shared aggregate that straddles blocks is now a valid pointer target: its
+  live pair's numeric block id is resolved to the first building with
+  `getlink`, and member access follows the shared chain. A private straddling
+  target is still refused (`E_SHARED_POINTER_DYNAMIC_TARGET`), so another
+  processor cannot reach private storage.
+- Cases: t347 (forward/backward stepping and serialization after crossing),
+  t348 (two-word member across bank2 15 / bank3 4), t349 (straddling shared
+  aggregate; former negative), t350 (`p++` / `p--` across the boundary),
+  t351 (shared pointer parameter, stepping and slot serialization) and t352
+  (member-wise struct copy across the boundary). Negative:
+  `shared_pointer_private_straddling_object.c`.
+- Still deferred: shared variants of `__memcpy`, array handles over shared
+  storage, and a peer run with genuinely different `@links` orders (t347 pins
+  the stable-id-to-building select shape instead).
+- Full runners after this change: check 365, negative 164, nomem 18,
+  loadorder 14 + 2 exempt, runall 267/275 (same eight known gaps).

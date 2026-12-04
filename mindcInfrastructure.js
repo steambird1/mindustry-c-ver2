@@ -386,7 +386,21 @@ export class Globals {
  * @param {boolean} backward
  * @returns {Instruction}
  */
-export function pointerStep(glob, pointer, step, isNear = false, backward = false) {
+export function pointerStep(glob, pointer, step, isNear = false, backward = false,
+	shared = false, blockIsBuilding = true) {
+	if (shared) {
+		/*
+		The shared chain stores stable ids, so it needs its own walker. A
+		shared pointer is normally building-backed, but a fixed shared array
+		keeps a numeric local id in `_block`; the walker normalises it with
+		`getlink` before reading the chain.
+		*/
+		return backward
+			? glob.memory.outputSharedPointerBackwardCall(step, pointer, glob.funcReg,
+				true, true, blockIsBuilding, isNear)
+			: glob.memory.outputSharedPointerForwardCall(step, pointer, glob.funcReg,
+				true, true, blockIsBuilding, isNear);
+	}
 	if (!backward) {
 		return glob.memory.outputPointerForwardCall(step, pointer, glob.funcReg, false, true, isNear);
 	}
@@ -717,7 +731,44 @@ export function convertPointerAddressSpace(glob, value, dst, srcSpace, dstSpace)
 		`cannot convert a '${srcSpace}' pointer to '${dstSpace}'`);
 }
 
-export function readThrough(glob, pointer, target, width = 1, isNear = false, buildingAlias = null) {
+/**
+ * Whether an operand names a configured memory block outright (a static
+ * building), as opposed to a register that holds a building at run time.
+ * @param {Globals} glob
+ * @param {string?} operand
+ * @returns {boolean}
+ */
+function isStaticBlockName(glob, operand) {
+	return !!operand && (glob.memory?.memoryBlocks ?? [])
+		.some(block => block.name === operand);
+}
+
+/**
+ * The address of the cell after `pointer`, for a two-word value.
+ *
+ * A static building (`bank2`) holds both cells: the object fits by
+ * construction. A run-time building or a numeric id may sit on a block
+ * boundary, so it has to use the address space's own walker: `shared` follows
+ * the stable-id chain, anything else the private link chain.
+ *
+ * @param {Globals} glob
+ * @param {string} pointer
+ * @param {boolean} isNear
+ * @param {string?} buildingAlias
+ * @param {boolean} shared
+ * @param {boolean} blockIsBuilding
+ * @returns {Instruction}
+ */
+function stepForSecondCell(glob, pointer, shared, blockIsBuilding) {
+	if (shared) {
+		return glob.memory.outputSharedPointerStepCall(1, pointer, glob.funcReg,
+			false, false, blockIsBuilding, false, false);
+	}
+	return peekNext(glob, pointer, false);
+}
+
+export function readThrough(glob, pointer, target, width = 1, isNear = false, buildingAlias = null,
+	shared = false, blockIsBuilding = false) {
 	if (width <= 1) {
 		/*
 		When the pointer's block is statically known to be one building (a
@@ -732,23 +783,47 @@ export function readThrough(glob, pointer, target, width = 1, isNear = false, bu
 		return glob.memory.outputPointerFetchOf(pointer, target);
 	}
 	/*
-	A building-backed slot is already a real building; running its block half
-	through `__pointerForward` would `getlink` a building object. The two
-	cells of a pointer slot are allocated together, so they are in one block.
+	A static building holds both cells. A shared object that fits in one block
+	can also be read directly; a shared slot with a run-time building must use
+	the shared walker, because its two cells may straddle a block boundary.
 	*/
-	if (buildingAlias) {
+	const directAlias = buildingAlias
+		&& (!shared || isNear || isStaticBlockName(glob, buildingAlias));
+	if (directAlias || isNear) {
+		const first = [];
+		let block = buildingAlias ?? (blockIsBuilding ? `${pointer}_block` : null);
+		if (!block) {
+			first.push(InstructionBuilder.getlink('__ptrblock', `${pointer}_block`));
+			block = '__ptrblock';
+		}
 		const next = glob.tmp(glob.semantic.getTypeInfo('int'));
+		first.push(InstructionBuilder.read(`${target}_block`, block, `${pointer}_pos`));
+		first.push(InstructionBuilder.op('add', next, `${pointer}_pos`, 1));
+		first.push(InstructionBuilder.read(`${target}_pos`, block, next));
+		return new Instruction(first);
+	}
+	if (!shared) {
+		/* The private chain: `reads` / `writes` normalise the numeric id. */
 		return new Instruction([
-			InstructionBuilder.read(`${target}_block`, buildingAlias, `${pointer}_pos`),
-			InstructionBuilder.op('add', next, `${pointer}_pos`, 1),
-			InstructionBuilder.read(`${target}_pos`, buildingAlias, next)
+			InstructionBuilder.reads(`${target}_block`, `${pointer}_block`, `${pointer}_pos`),
+			peekNext(glob, pointer, isNear),
+			InstructionBuilder.reads(`${target}_pos`, '__ptrblock', '__ptrpos')
 		]);
 	}
-	return new Instruction([
-		glob.memory.outputPointerFetchOf(pointer, `${target}_block`),
-		peekNext(glob, pointer, isNear),
-		InstructionBuilder.reads(`${target}_pos`, '__ptrblock', '__ptrpos')
-	]);
+	/*
+	The shared walker works with a real building. A numeric block id is
+	normalised first, and both cells are addressed through that building.
+	*/
+	const first = [];
+	let firstBlock = `${pointer}_block`;
+	if (!blockIsBuilding) {
+		first.push(InstructionBuilder.getlink('__ptrblock', `${pointer}_block`));
+		firstBlock = '__ptrblock';
+	}
+	first.push(InstructionBuilder.read(`${target}_block`, firstBlock, `${pointer}_pos`));
+	first.push(stepForSecondCell(glob, pointer, shared, blockIsBuilding));
+	first.push(InstructionBuilder.read(`${target}_pos`, '__ptrblock', '__ptrpos'));
+	return new Instruction(first);
 }
 
 /**
@@ -761,26 +836,45 @@ export function readThrough(glob, pointer, target, width = 1, isNear = false, bu
  * @returns {Instruction}
  */
 export function writeThrough(glob, pointer, value, width = 1, isNear = false,
-	buildingAlias = null, valueBlock = null) {
+	buildingAlias = null, valueBlock = null, shared = false, blockIsBuilding = false) {
 	if (width <= 1) {
 		if (buildingAlias) {
 			return InstructionBuilder.write(value, buildingAlias, `${pointer}_pos`);
 		}
 		return glob.memory.outputPointerStorageOf(pointer, value);
 	}
-	if (buildingAlias) {
+	const directAlias = buildingAlias
+		&& (!shared || isNear || isStaticBlockName(glob, buildingAlias));
+	if (directAlias || isNear) {
+		const first = [];
+		let block = buildingAlias ?? (blockIsBuilding ? `${pointer}_block` : null);
+		if (!block) {
+			first.push(InstructionBuilder.getlink('__ptrblock', `${pointer}_block`));
+			block = '__ptrblock';
+		}
 		const next = glob.tmp(glob.semantic.getTypeInfo('int'));
+		first.push(InstructionBuilder.write(valueBlock ?? `${value}_block`, block, `${pointer}_pos`));
+		first.push(InstructionBuilder.op('add', next, `${pointer}_pos`, 1));
+		first.push(InstructionBuilder.write(`${value}_pos`, block, next));
+		return new Instruction(first);
+	}
+	if (!shared) {
 		return new Instruction([
-			InstructionBuilder.write(valueBlock ?? `${value}_block`, buildingAlias, `${pointer}_pos`),
-			InstructionBuilder.op('add', next, `${pointer}_pos`, 1),
-			InstructionBuilder.write(`${value}_pos`, buildingAlias, next)
+			InstructionBuilder.writes(valueBlock ?? `${value}_block`, `${pointer}_block`, `${pointer}_pos`),
+			peekNext(glob, pointer, isNear),
+			InstructionBuilder.writes(`${value}_pos`, '__ptrblock', '__ptrpos')
 		]);
 	}
-	return new Instruction([
-		glob.memory.outputPointerStorageOf(pointer, valueBlock ?? `${value}_block`),
-		peekNext(glob, pointer, isNear),
-		InstructionBuilder.writes(`${value}_pos`, '__ptrblock', '__ptrpos')
-	]);
+	const first = [];
+	let firstBlock = `${pointer}_block`;
+	if (!blockIsBuilding) {
+		first.push(InstructionBuilder.getlink('__ptrblock', `${pointer}_block`));
+		firstBlock = '__ptrblock';
+	}
+	first.push(InstructionBuilder.write(valueBlock ?? `${value}_block`, firstBlock, `${pointer}_pos`));
+	first.push(stepForSecondCell(glob, pointer, shared, blockIsBuilding));
+	first.push(InstructionBuilder.write(`${value}_pos`, '__ptrblock', '__ptrpos'));
+	return new Instruction(first);
 }
 
 /**
@@ -811,7 +905,8 @@ function referenceRead(glob, ref, target, width) {
 	Stepping the slot must therefore always use the block chain.
 	*/
 	const slotNear = (ref instanceof MemPointerRet) ? false : ref.isNear;
-	return readThrough(glob, ref.name, target, width, slotNear, building);
+	return readThrough(glob, ref.name, target, width, slotNear, building,
+		ref.slotIsShared === true, ref.blockIsBuilding === true);
 }
 
 /**
@@ -837,7 +932,8 @@ function referenceWrite(glob, ref, value, width, valueBlock = null) {
 		: (ref.buildingAlias ?? ref.blockAlias ?? null);
 	// See `referenceRead`: the slot is an address, not the near pointee.
 	const slotNear = (ref instanceof MemPointerRet) ? false : ref.isNear;
-	return writeThrough(glob, ref.name, value, width, slotNear, building, valueBlock);
+	return writeThrough(glob, ref.name, value, width, slotNear, building, valueBlock,
+		ref.slotIsShared === true, ref.blockIsBuilding === true);
 }
 
 /**
@@ -930,7 +1026,20 @@ export function arithmetic(glob, op, left, right, type = null) {
 		}
 		const step = right.materialize();	// own temporary symbol: safe against calls
 		const target = glob.tmp(resultType, 'pointer');
-		if (base.blockIsBuilding) {
+		const baseType = base.type ?? resultType;
+		const sharedAddress = pointerAddressSpaceOf(baseType) === 'shared'
+			|| isSharedStorageType(baseType);
+		if (sharedAddress && (base.isNear === true || base.buildingAlias != null)) {
+			const block = base.buildingAlias ?? `${base.name}_block`;
+			return new RefPointerRet(glob, [
+				base.instructions,
+				InstructionBuilder.set(`${target}_block`, block),
+				InstructionBuilder.set(`${target}_pos`, `${base.name}_pos`),
+				InstructionBuilder.op(op, `${target}_pos`, `${target}_pos`, step.name)
+			], target, resultType, true, base.buildingAlias,
+				base.buildingAlias != null || base.blockIsBuilding);
+		}
+		if (!sharedAddress && base.blockIsBuilding) {
 			return new RefPointerRet(glob, [
 				base.instructions,
 				InstructionBuilder.set(`${target}_block`, `${base.name}_block`),
@@ -942,8 +1051,11 @@ export function arithmetic(glob, op, left, right, type = null) {
 			base.instructions,
 			InstructionBuilder.set(`${target}_block`, `${base.name}_block`),
 			InstructionBuilder.set(`${target}_pos`, `${base.name}_pos`),
-			pointerStep(glob, target, step.name, base.isNear, op === 'sub')
-		], target, resultType, true);
+			pointerStep(glob, target, step.name, base.isNear, op === 'sub',
+				sharedAddress, base.blockIsBuilding)
+		], target, resultType, true,
+			sharedAddress ? null : base.buildingAlias,
+			sharedAddress ? true : base.blockIsBuilding);
 	}
 
 	// pointer - pointer -> difference of the two addresses, as an integer
@@ -1488,6 +1600,13 @@ export class PointerRet extends VariableRet {
 		super(glob, instructions, name, type, temporary);
 		this.buildingAlias = buildingAlias;
 		this.blockIsBuilding = blockIsBuilding;
+		/*
+		Whether this address points into shared memory. It matters when a
+		value is copied TO/FROM this address: its own pointer representation
+		says shared, but an aggregate member address is described by the
+		aggregate's storage type instead.
+		*/
+		this.sharedAddress = isSharedPointerType(type) || isSharedStorageType(type);
 	}
 
 	get width() {
@@ -1539,8 +1658,10 @@ export class PointerRet extends VariableRet {
 		const blockForRead = this.blockIsBuilding
 			? (this.buildingAlias ?? `${this.name}_block`)
 			: (this.blockAlias ?? null);
+		const targetShared = isSharedPointerType(this.type) || isSharedStorageType(this.type);
 		const instructions = [this.instructions,
-			readThrough(glob, this.name, name, width, this.isNear, blockForRead)];
+			readThrough(glob, this.name, name, width, this.isNear, blockForRead,
+				targetShared, this.blockIsBuilding)];
 		if (width >= 2) {
 			return new RefPointerRet(glob, instructions, name, inner, this.temporary);
 		}
@@ -1570,10 +1691,11 @@ export class PointerRet extends VariableRet {
 		const blockForWrite = this.blockIsBuilding
 			? (this.buildingAlias ?? `${this.name}_block`)
 			: (this.blockAlias ?? null);
+		const targetShared = isSharedPointerType(this.type) || isSharedStorageType(this.type);
 		return valueClassOf(glob, inner).create(glob,
 			[this.instructions, value.instructions,
 				writeThrough(glob, this.name, value.name, value.width, this.isNear,
-					blockForWrite, valueBlock)],
+					blockForWrite, valueBlock, targetShared, this.blockIsBuilding)],
 			this.name, inner, false);
 	}
 
@@ -1606,7 +1728,26 @@ export class PointerRet extends VariableRet {
 		re-written when the same base is stepped again (or by a nested call),
 		while the stepped copy is still being read through.
 		*/
-		if (this.blockIsBuilding) {
+		const sharedAddress = pointerAddressSpaceOf(this.type) === 'shared'
+			|| isSharedStorageType(this.type);
+		/*
+		A shared object that fits in one block is a static fast path: the
+		building is known and the object cannot cross a boundary. A shared
+		pointer read back from a slot, or one whose fixed array straddles
+		blocks, has no alias and has to use the shared chain walker.
+		*/
+		if (sharedAddress && (this.isNear === true || this.buildingAlias != null)) {
+			const block = this.buildingAlias ?? `${this.name}_block`;
+			return new RefPointerRet(glob, [
+				this.instructions,
+				InstructionBuilder.set(`${target}_block`, block),
+				InstructionBuilder.set(`${target}_pos`, `${this.name}_pos`),
+				InstructionBuilder.op(backward ? 'sub' : 'add', `${target}_pos`,
+					`${target}_pos`, step)
+			], target, this.type, true, this.buildingAlias,
+				this.buildingAlias != null || this.blockIsBuilding);
+		}
+		if (!sharedAddress && this.blockIsBuilding) {
 			/*
 			The whole object is known to live inside one block, so stepping
 			within it is just an offset addition -- no block-chain walk and no
@@ -1625,14 +1766,17 @@ export class PointerRet extends VariableRet {
 			this.instructions,
 			InstructionBuilder.set(`${target}_block`, `${this.name}_block`),
 			InstructionBuilder.set(`${target}_pos`, `${this.name}_pos`),
-			pointerStep(glob, target, step, this.isNear, backward)
-		], target, this.type, true, this.buildingAlias);
+			pointerStep(glob, target, step, this.isNear, backward,
+				sharedAddress, this.blockIsBuilding)
+		], target, this.type, true,
+			sharedAddress ? null : this.buildingAlias,
+			sharedAddress ? true : this.blockIsBuilding);
 		/*
 		`near` is a property of WHERE this pointer points, so every stepped
 		copy inherits it. Losing it here made a second offset on a near array
 		or struct member walk the block chain again.
 		*/
-		result.setAttribute('isNearPointer', this.isNear === true);
+		if (!sharedAddress) result.setAttribute('isNearPointer', this.isNear === true);
 		return result;
 	}
 
@@ -1678,7 +1822,15 @@ export class RefPointerRet extends PointerRet {
 				throw new InfrastructureNotImplementedExpection(
 					'struct copy without generator');
 			}
-			const copy = gen.copyStructToPointer(this.name, value, this.type, value.type);
+			const shared = isSharedStorageType(this.type) || this.sharedAddress === true;
+			/*
+			A static `buildingAlias` does NOT mean the block register holds a
+			building: an escaping array keeps a numeric link id and only uses
+			the alias for direct scalar access. `blockIsBuilding` is the flag
+			that says the register itself is a building.
+			*/
+			const copy = gen.copyStructToPointer(this.name, value, this.type, value.type,
+				shared, this.blockIsBuilding === true);
 			return new StructRefRet(glob,
 				[this.instructions, value.instructions, copy],
 				this.name, this.type, true);
@@ -1739,7 +1891,6 @@ export class RefPointerRet extends PointerRet {
 		const preInstructions = [];
 		if (sharedTarget) {
 			alias = value.buildingAlias ?? null;
-			let addressedObject = false;
 			if (!alias && typeof value.name === 'string'
 				&& (value.name.endsWith('.__pointer') || value.name.endsWith('_block'))) {
 				const suffix = value.name.endsWith('.__pointer') ? '.__pointer' : '_block';
@@ -1748,21 +1899,19 @@ export class RefPointerRet extends PointerRet {
 				const symbol = glob.semantic?.globalScope?.lookup?.(base)
 					?? glob.generator?.currentScope?.lookup?.(base) ?? null;
 				if (symbol) {
-					addressedObject = true;
 					alias = fixedArrayStorageAlias(glob, symbol)
 						?? fixedStorageBuildingAlias(glob, symbol);
 				}
 			}
 			/*
 			A live-pair aggregate address (`X_block` / `X_pos`, not a
-			`.__pointer` slot) carries the object itself. Its building is the
-			object's allocation, and an object that straddles blocks has none:
-			mark it as an object address so the numeric fallback below does not
-			turn its block register into a run-time `getlink`.
+			`.__pointer` slot) carries the object itself. Keep its fixed
+			building when the whole object fits; a straddling object has none
+			and falls through to the run-time `getlink` below, which the shared
+			walker needs to cross the boundary.
 			*/
 			const aggregateTarget = value.getAttribute?.('aggregateAddress') ?? null;
 			if (!alias && aggregateTarget) {
-				addressedObject = true;
 				alias = fixedStorageBuildingAlias(glob, aggregateTarget);
 			}
 			if (alias && !isSharedMemoryBlock(glob, alias)) {
@@ -1771,19 +1920,15 @@ export class RefPointerRet extends PointerRet {
 			}
 			blockIsBuilding = !!alias || value.blockIsBuilding;
 			blockValue = alias ?? (value.blockIsBuilding ? `${value.name}_block` : null);
-			if (!blockValue && !addressedObject && isSharedPointerType(value.type)) {
+			if (!blockValue && isSharedPointerType(value.type)) {
 				/*
-				An integer cast to `shared T*` produced a NUMERIC local block
-				id (the typed walk starts at the shared chain). Resolve it to
-				this processor's building; serialization later writes the
-				stable id as usual.
-
-				An OBJECT ADDRESS (`X.__pointer`, `X_block`) is not a numeric
-				address: it already names a fixed place. An object that has no
-				single fixed block (an aggregate straddling two blocks) cannot
-				be a shared pointer target, because stepping it across the
-				boundary needs the shared chain. Refuse it instead of turning
-				its `.__pointer` slot into a run-time `getlink`.
+				The value carries a NUMERIC local block id: an integer cast to
+				`shared T*` (the typed walk starts at the shared chain), or the
+				live pair of a shared aggregate that straddles two blocks (so it
+				has no single static building). Resolve the id to this
+				processor's building; the shared walker below then crosses
+				block boundaries correctly, and serialization writes the stable
+				id as usual.
 				*/
 				const building = glob.tmp(glob.semantic.getTypeInfo('void*'), 'pointer');
 				preInstructions.push(InstructionBuilder.getlink(building, `${value.name}_block`));
@@ -1824,6 +1969,12 @@ export class MemPointerRet extends PointerRet {
 		super(glob, instructions, pointerName, type, temporary);
 		this.fixedLocation = fixedLocation;
 		this.symbol = symbol;
+		/*
+		Where the SLOT lives, which is independent of where the pointer
+		points: a `shared T *shared slot` has a shared slot, while a local
+		`shared T *p` keeps its two words in a private frame.
+		*/
+		this.slotIsShared = symbol?.isSharedStorage === true;
 		this.setAttribute('isPointer', true);
 		this.setAttribute('isPointerAccess', true);
 		this.setAttribute('pointerAccess', true);
@@ -1986,8 +2137,10 @@ export class MemPointerRet extends PointerRet {
 		const kind = this.symbol?.myType?.()?.kind ?? null;
 		const alias = (kind === 'struct' || kind === 'union')
 			? fixedStorageBuildingAlias(this.glob, this.symbol) : null;
-		return new RefPointerRet(this.glob, this.instructions, this.name,
+		const result = new RefPointerRet(this.glob, this.instructions, this.name,
 			pointerTypeOf(this.glob, this.type), false, alias, !!alias);
+		result.sharedAddress = this.slotIsShared === true;
+		return result;
 	}
 }
 
@@ -2022,6 +2175,8 @@ export class MemoryRefRet extends VariableRet {
 		this.symbol = symbol;
 		this.buildingAlias = null;
 		this.blockIsBuilding = false;
+		/* The address space of the VALUE's own cell(s), not the pointee. */
+		this.slotIsShared = symbol?.isSharedStorage === true;
 		this.setAttribute('isPointerAccess', true);
 		this.setAttribute('pointerAccess', true);
 		this.setAttribute('disallowReplacement', true);
@@ -2086,7 +2241,9 @@ export class MemoryRefRet extends VariableRet {
 				throw new InfrastructureNotImplementedExpection(
 					'struct copy without generator');
 			}
-			const copy = gen.copyStructToPointer(this.name, value, this.type, value.type);
+			const shared = this.slotIsShared === true || isSharedStorageType(this.type);
+			const copy = gen.copyStructToPointer(this.name, value, this.type, value.type,
+				shared, this.blockIsBuilding === true);
 			return new StructRefRet(glob,
 				[this.instructions, value.instructions, copy],
 				this.name, this.type, true);
@@ -2149,18 +2306,22 @@ export class MemoryRefRet extends VariableRet {
 			const sharedAddress = isSharedStorageType(this.type);
 			const alias = sharedAddress
 				? fixedStorageBuildingAlias(this.glob, this.symbol) : null;
-			return new RefPointerRet(this.glob,
+			const result = new RefPointerRet(this.glob,
 				[this.instructions, this.fixedLocation.getAssignmentInstruction(target)],
 				target, this.type ? this.type.pointerTo : null, true,
 				alias, !!alias);
+			result.sharedAddress = sharedAddress || this.slotIsShared === true;
+			return result;
 		}
 		const kind = this.symbol?.myType?.()?.kind ?? null;
 		const alias = (kind === 'struct' || kind === 'union')
 			? fixedStorageBuildingAlias(this.glob, this.symbol)
 			: (this.buildingAlias ?? null);
-		return new RefPointerRet(this.glob, this.instructions, this.name,
+		const result = new RefPointerRet(this.glob, this.instructions, this.name,
 			this.type ? this.type.pointerTo : null, false, alias,
 			this.blockIsBuilding || !!alias);
+		result.sharedAddress = this.slotIsShared === true;
+		return result;
 	}
 
 	/** Fetch the address as an integer. */
@@ -2250,11 +2411,12 @@ export class StructRefRet extends VariableRet {
 			? fixedStorageBuildingAlias(this.glob, this.symbol) : null;
 		const result = new RefPointerRet(this.glob, this.instructions, this.name,
 			pointerTypeOf(this.glob, this.type), false, alias, !!alias);
+		result.sharedAddress = isSharedStorageType(this.type)
+			|| this.symbol?.isSharedStorage === true;
 		/*
-		Record that this is an OBJECT address. A shared pointer needs one fixed
-		building; an object that straddles blocks has none, and the conversion
-		must refuse it instead of treating `X_block` as a run-time numeric
-		address.
+		Record that this is an OBJECT address. Its live pair is the object's
+		own block/offset; a fixed building is used when the object fits, and
+		the caller falls back to the run-time block id when it straddles.
 		*/
 		if (this.symbol && (kind === 'struct' || kind === 'union')) {
 			result.setAttribute('aggregateAddress', this.symbol);
