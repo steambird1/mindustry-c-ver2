@@ -111,6 +111,47 @@ function parseMemoryAnnotation(source) {
 	return blocks.length ? blocks : null;
 }
 
+/**
+ * A test may ask for a different runtime `@links` order:
+ *     // LINK-ORDER: reverse                 (the main program only)
+ *     // LINK-ORDER: main=reverse
+ *     // LINK-ORDER: processorA=reverse      (a peer, by // PEER: name)
+ * Blocks are reversed while the message board stays first and the processor
+ * links stay last, so this only changes the indices the compiled `__linkscan`
+ * finds. Shared pointers must survive it because they store stable ids.
+ *
+ * @param {string} source
+ * @returns {Map<string, 'natural'|'reverse'>?}
+ */
+function parseLinkOrderAnnotation(source) {
+	const match = String(source).match(/\/\/\s*LINK-ORDER:\s*([^\n]*)/i);
+	if (!match) return null;
+	const order = new Map();
+	for (const raw of match[1].split(',')) {
+		const part = raw.trim();
+		if (!part) continue;
+		const equals = part.indexOf('=');
+		const name = (equals < 0 ? 'main' : part.slice(0, equals)).trim().toLowerCase() || 'main';
+		const value = (equals < 0 ? part : part.slice(equals + 1)).trim().toLowerCase();
+		order.set(name, value === 'reverse' ? 'reverse' : 'natural');
+	}
+	return order.size ? order : null;
+}
+
+/**
+ * Reverse the memory-block segment of a link list without moving the message
+ * board (index 0) or any device appended after the blocks.
+ * @param {any[]} links
+ * @param {number} blockCount
+ * @returns {any[]}
+ */
+function reverseBlockLinks(links, blockCount) {
+	if (blockCount < 2) return links;
+	const blocks = links.slice(1, 1 + blockCount).reverse();
+	links.splice(1, blockCount, ...blocks);
+	return links;
+}
+
 export async function compileAndRun(source, memoryBlocks = null, extraAttributes = {}) {
 	memoryBlocks = memoryBlocks ?? parseMemoryAnnotation(String(source)) ?? DEFAULT_MEMORY_BLOCKS;
 	const config = new AttributeClass();
@@ -131,6 +172,9 @@ export async function simulate(pathOrSource, memoryBlocks, extraAttributes = {},
 		? pathOrSource : fs.readFileSync(pathOrSource, 'utf8');
 	const runs = Math.max(1, Math.min(100,
 		Number((source.match(/\/\/\s*RUNS:\s*(\d+)/i) || [])[1]) || 1));
+	const linkOrder = parseLinkOrderAnnotation(source);
+	const mainLinkOrder = linkOrder?.get('main')
+		?? linkOrder?.get('__main__') ?? 'natural';
 	const { result, memoryBlocks: blocks } = await compileAndRun(source, memoryBlocks, extraAttributes);
 	if (!result.success) {
 		return { success: false, errors: (result.errors ?? []).map(e => e.message ?? String(e)),
@@ -290,8 +334,18 @@ export async function simulate(pathOrSource, memoryBlocks, extraAttributes = {},
 		const selfMatch = source.match(/\/\/\s*SELF:\s*([A-Za-z_][A-Za-z0-9_]*)/);
 		sources.push({ name: '__main__', deviceName: selfMatch ? selfMatch[1] : undefined,
 			code: String(result.code ?? '') });
+		/*
+		`// LINK-ORDER:` may name any peer, and `main` / `__main__` is the
+		program under test. Peers keep declaration order unless named.
+		*/
+		const orders = sources.map(src => {
+			const key = String(src.name).toLowerCase();
+			if (key === '__main__') return mainLinkOrder;
+			return linkOrder?.get(key) ?? 'natural';
+		});
 		const world = runProcessors(sources, {
-			memoryBlocks: blocks, devices, maxSteps: 5_000_000, ...worldOptions, ...runOptions
+			memoryBlocks: blocks, devices, maxSteps: 5_000_000,
+			linkOrder: orders, ...worldOptions, ...runOptions
 		});
 		return {
 			success: true,
@@ -306,6 +360,7 @@ export async function simulate(pathOrSource, memoryBlocks, extraAttributes = {},
 			code: String(result.code ?? '')
 		};
 	}
+	if (mainLinkOrder === 'reverse') reverseBlockLinks(links, blocks.length);
 	const proc = runProgram(String(result.code ?? ''), {
 		links, devices, maxSteps: 5_000_000, runs,
 		...worldOptions, ...runOptions

@@ -20,7 +20,7 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 365 passed, 0 failed (298 shape assertions, 1642 pragma-invariance runs) |
+| `node ../tools/check.mjs` | 367 passed, 0 failed (298 shape assertions, 1647 pragma-invariance runs) |
 | `node ../tools/negative.mjs` | 164 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 14 passed, 0 failed, 2 exempt |
@@ -2902,11 +2902,19 @@ is now "readable + known length", and writeability is a separate question.
 - Cases: t347 (forward/backward stepping and serialization after crossing),
   t348 (two-word member across bank2 15 / bank3 4), t349 (straddling shared
   aggregate; former negative), t350 (`p++` / `p--` across the boundary),
-  t351 (shared pointer parameter, stepping and slot serialization) and t352
-  (member-wise struct copy across the boundary). Negative:
-  `shared_pointer_private_straddling_object.c`.
-- Still deferred: shared variants of `__memcpy`, array handles over shared
-  storage, and a peer run with genuinely different `@links` orders (t347 pins
-  the stable-id-to-building select shape instead).
-- Full runners after this change: check 365, negative 164, nomem 18,
+  t351 (shared pointer parameter, stepping and slot serialization), t352
+  (member-wise struct copy across the boundary), t353 (two processors with
+  different `@links` orders) and t354 (one processor with reversed links).
+  Negative: `shared_pointer_private_straddling_object.c`.
+- The simulator can now give each processor its own block order:
+  `// LINK-ORDER: reverse` (main only) or `// LINK-ORDER: processorA=reverse`
+  (a named peer). t353 runs the peer with bank3 before bank2 while the main
+  keeps declaration order, so the peer's `bank3_id` differs from the stable
+  id; the main must still resolve the shared slot to bank3. t354 runs one
+  processor with the same reversed block order, pinning the single-program
+  path. Before this, `runProcessors` gave every program the same links, so a
+  stable-id/local-id mix-up could pass a peer test.
+- Still deferred: shared variants of `__memcpy` and array handles over shared
+  storage.
+- Full runners after this change: check 367, negative 164, nomem 18,
   loadorder 14 + 2 exempt, runall 267/275 (same eight known gaps).

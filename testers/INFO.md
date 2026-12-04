@@ -13,7 +13,7 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **365 passed, 0 failed**（298 shape assertions, 1642 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\check.mjs` | `check/` | **367 passed, 0 failed**（298 shape assertions, 1647 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
 | `node ..\tools\negative.mjs` | `negative/` | **164 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **14 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
@@ -50,6 +50,7 @@
 | `PEER: <名字>[=文件]` | `check/` | 另一个处理器的程序，见下文「`check/peers/`」 |
 | `SELF: <名字>` | `check/` | 对端认识本程序处理器的名字（双向通信用） |
 | `INTERLEAVE` | `check/` | 对端必须与主程序并发跑（互斥、握手类算法）。冒号可写可不写 |
+| `LINK-ORDER: reverse` | `check/` | 反转主程序的 memory-block `@links` 顺序；也可写 `名字=reverse` 给某个 peer 单独指定（`main` 表示主程序）。共享指针必须靠 stable id 跨过不同的顺序 |
 | `NO-INVARIANT` | `check/` | 跳过下面的 pragma 不变性重跑 |
 | `NO-INVARIANT: optimize(array)` | `check/` | 只跳过列出的这几个 pragma |
 | `MESSAGE: <正则>` | `negative/` | 错误信息**必须**匹配一条（每行一条） |
@@ -66,9 +67,10 @@
 | `EXPECT: a b c` | `runall/` | 期望输出，与 `check.mjs` 同样的逐行比对；runall 目录里只有 6 个文件带它 |
 
 `check/` 的 pragma 不变性：每个用例都会被加上各种 `optimize(...)` 变体**重跑一遍**，
-输出必须完全一致。**任何 pragma 都不得改变程序输出。** 目前 271 个用例里只有
-t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `pointer` / `struct_pointer`
-这些变体本身要求 v150+。
+输出必须完全一致。**任何 pragma 都不得改变程序输出。** 目前只有
+t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编译，而
+`pointer` / `struct_pointer` 这些变体本身要求 v150+；t353 和 t269 一样是
+双处理器 INTERLEAVE 握手用例，跳过变体重跑。
 
 重跑时变体是写成**真实文件**（`check/<名字>__INV.c`）再交给 `simulate` 的，不是把
 源码文本喂进去。因为 `simulate` 是按**文件路径**去解析 `// PEER:` 的；只给文本的话
@@ -76,11 +78,11 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 
 ## 目录地图
 
-`testers/unit_tests/` 下共 **836 个 `.c`，全部有 runner**（365 + 14 + 164 + 18 + 275 = 836）：
+`testers/unit_tests/` 下共 **839 个 `.c`，全部有 runner**（367 + 15 + 164 + 18 + 275 = 839）：
 
 | 目录 | 文件数 | 谁来跑 |
 |---|---|---|
-| `check/` | 365 | `check.mjs`（同时驱动 `check/peers/` 的 14 个对端，见下文） |
+| `check/` | 367 | `check.mjs`（同时驱动 `check/peers/` 的 15 个对端，见下文） |
 | `t/` | 98 | `runall.mjs`（早期按主题分的用例，`2dc683e` 起纳入） |
 | `negative/` | 164 | `negative.mjs` |
 | `suite/` | 50 | `runall.mjs` |
@@ -90,7 +92,7 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 | `ptr2/` | 13 | `runall.mjs` |
 | `hdr/` | 12 | `runall.mjs`（另有手工的 `hdr.mjs` / `hdrsim.mjs`） |
 | `arr2/` | 11 | `runall.mjs` |
-| `peers/` | 14 | 不是独立用例：由 `check.mjs` 代它们的属主跑 |
+| `peers/` | 15 | 不是独立用例：由 `check.mjs` 代它们的属主跑 |
 | `big/` | 8 | `runall.mjs` |
 | `nomem/` | 18 | `nomem.mjs` |
 | `u/` | 6 | `runall.mjs` |
