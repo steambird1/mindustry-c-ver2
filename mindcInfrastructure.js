@@ -941,11 +941,20 @@ function referenceWrite(glob, ref, value, width, valueBlock = null) {
  * @param {Globals} glob
  * @param {string} pointer
  * @param {string} target
+ * @param {boolean} blockIsBuilding `pointer_block` holds a building instead
+ *        of a numeric local link id
  * @returns {Instruction}
  */
-export function pointerToValue(glob, pointer, target) {
+export function pointerToValue(glob, pointer, target, blockIsBuilding = false) {
 	return new Instruction([
-		InstructionBuilder.reads(target, `${pointer}_block`, 3),
+		/*
+		A building-backed pointer (a shared pointer, or a fixed array that
+		keeps its building) must be read directly: `getlink` on a building
+		object is meaningless and yields 0.
+		*/
+		blockIsBuilding
+			? InstructionBuilder.read(target, `${pointer}_block`, 3)
+			: InstructionBuilder.reads(target, `${pointer}_block`, 3),
 		InstructionBuilder.op('sub', target, target, glob.reservedSize),
 		InstructionBuilder.op('add', target, target, `${pointer}_pos`)
 	]);
@@ -989,6 +998,22 @@ export function valueToPointer(glob, value, target, targetType = null) {
 	const index = blocks.findIndex(block =>
 		(block.role === 'shared') === shared);
 	if (index >= 0) start = index;
+	const startBlock = blocks[start] ?? blocks[0];
+	if (shared) {
+		/*
+		Shared chain slots hold program-level stable ids, not local link
+		ids, so `__pointerForward` would resolve the next block against the
+		private chain. Start at the first shared block and walk with the
+		shared helper; the numeric `_block` id is normalised on entry and the
+		result is building-backed, as a shared pointer register must be.
+		*/
+		return new Instruction([
+			InstructionBuilder.set(`${target}_block`, `${startBlock.name}_id`),
+			InstructionBuilder.set(`${target}_pos`, glob.memory.reservedSize),
+			glob.memory.outputSharedPointerStepCall(value, target, glob.funcReg,
+				true, true, false, false, false)
+		]);
+	}
 	return glob.memory.outputPointerForwardCall(value, target, glob.funcReg, true, true, false, start);
 }
 
@@ -1311,7 +1336,8 @@ export class VariableRet extends Instruction {
 		if (widthOfType(dst) === 2 && widthOfType(src) === 1) {
 			conversion = valueToPointer(glob, value.name, target, dst);
 		} else if (widthOfType(dst) === 1 && widthOfType(src) === 2) {
-			conversion = pointerToValue(glob, value.name, target);
+			conversion = pointerToValue(glob, value.name, target,
+				value.blockIsBuilding === true);
 		} else if (isIntegerLike(glob, dst) && isFloatLike(glob, src)) {
 			conversion = InstructionBuilder.op('floor', target, value.name);
 		} else if (isIntegerLike(glob, dst) && isContentLike(glob, src)) {
@@ -1337,7 +1363,19 @@ export class VariableRet extends Instruction {
 			// Nothing to do but a plain copy (this covers item_t <-> int, etc.)
 			return value.storeTo(target, true);
 		}
-		return valueClassOf(glob, dst).create(glob, [value.instructions, conversion], target, dst, true);
+		const converted = valueClassOf(glob, dst).create(glob,
+			[value.instructions, conversion], target, dst, true);
+		/*
+		An integer address converted to a SHARED pointer is walked with the
+		shared helper, which leaves a building in the block half. Mark it so a
+		later assignment does not `getlink` that building as if it were a
+		numeric link id.
+		*/
+		if (converted instanceof PointerRet && widthOfType(dst) === 2
+			&& widthOfType(src) === 1 && pointerAddressSpaceOf(dst) === 'shared') {
+			converted.blockIsBuilding = true;
+		}
+		return converted;
 	}
 
 	/**
@@ -2334,7 +2372,8 @@ export class MemoryRefRet extends VariableRet {
 				this.fixedLocation.getAssignmentInstruction(ptr),
 				pointerToValue(glob, ptr, target)], target, glob.semantic.getTypeInfo('int'), true);
 		}
-		return new IntRet(glob, [this.instructions, pointerToValue(glob, this.name, target)],
+		return new IntRet(glob, [this.instructions, pointerToValue(glob, this.name, target,
+			this.blockIsBuilding === true)],
 			target, glob.semantic.getTypeInfo('int'), true);
 	}
 }

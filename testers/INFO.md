@@ -13,7 +13,7 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **367 passed, 0 failed**（298 shape assertions, 1647 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\check.mjs` | `check/` | **368 passed, 0 failed**（299 shape assertions, 1652 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
 | `node ..\tools\negative.mjs` | `negative/` | **164 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **14 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
@@ -78,11 +78,11 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 ## 目录地图
 
-`testers/unit_tests/` 下共 **839 个 `.c`，全部有 runner**（367 + 15 + 164 + 18 + 275 = 839）：
+`testers/unit_tests/` 下共 **840 个 `.c`，全部有 runner**（368 + 15 + 164 + 18 + 275 = 840）：
 
 | 目录 | 文件数 | 谁来跑 |
 |---|---|---|
-| `check/` | 367 | `check.mjs`（同时驱动 `check/peers/` 的 15 个对端，见下文） |
+| `check/` | 368 | `check.mjs`（同时驱动 `check/peers/` 的 15 个对端，见下文） |
 | `t/` | 98 | `runall.mjs`（早期按主题分的用例，`2dc683e` 起纳入） |
 | `negative/` | 164 | `negative.mjs` |
 | `suite/` | 50 | `runall.mjs` |

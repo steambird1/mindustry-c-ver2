@@ -20,7 +20,7 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 367 passed, 0 failed (298 shape assertions, 1647 pragma-invariance runs) |
+| `node ../tools/check.mjs` | 368 passed, 0 failed (299 shape assertions, 1652 pragma-invariance runs) |
 | `node ../tools/negative.mjs` | 164 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 14 passed, 0 failed, 2 exempt |
@@ -2904,7 +2904,8 @@ is now "readable + known length", and writeability is a separate question.
   aggregate; former negative), t350 (`p++` / `p--` across the boundary),
   t351 (shared pointer parameter, stepping and slot serialization), t352
   (member-wise struct copy across the boundary), t353 (two processors with
-  different `@links` orders) and t354 (one processor with reversed links).
+  different `@links` orders), t354 (one processor with reversed links) and
+  t355 (`(int)sharedPtr` / int -> shared pointer across a boundary).
   Negative: `shared_pointer_private_straddling_object.c`.
 - The simulator can now give each processor its own block order:
   `// LINK-ORDER: reverse` (main only) or `// LINK-ORDER: processorA=reverse`
@@ -2914,7 +2915,13 @@ is now "readable + known length", and writeability is a separate question.
   processor with the same reversed block order, pinning the single-program
   path. Before this, `runProcessors` gave every program the same links, so a
   stable-id/local-id mix-up could pass a peer test.
+- Integer addresses now follow the same two rules. `pointerToValue` reads
+  slot 3 directly when the block half is a building (`(int)sharedPtr`), and
+  `valueToPointer` starts an int -> shared pointer at the first shared block
+  and uses the shared walker. Previously both used the private chain: the
+  address was computed as 0 and the cast landed in bank2. t355 covers a
+  crossing `(int)p` / int -> shared pointer round trip.
 - Still deferred: shared variants of `__memcpy` and array handles over shared
   storage.
-- Full runners after this change: check 367, negative 164, nomem 18,
+- Full runners after this change: check 368, negative 164, nomem 18,
   loadorder 14 + 2 exempt, runall 267/275 (same eight known gaps).
