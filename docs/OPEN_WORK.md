@@ -20,8 +20,8 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 373 passed, 0 failed (308 shape assertions, 1677 pragma-invariance runs) |
-| `node ../tools/negative.mjs` | 165 passed, 0 failed |
+| `node ../tools/check.mjs` | 374 passed, 0 failed (309 shape assertions, 1682 pragma-invariance runs) |
+| `node ../tools/negative.mjs` | 166 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
 | `node ../tools/layout.mjs` | 8 passed, 0 failed |
@@ -2557,6 +2557,26 @@ the copy either landed in the wrong building or resolved to `null`.
   t359 checks a straddling struct through both mixed and shared helpers; t360
   checks a shared source and a private destination crossing two chains at once.
 
+### 7.57.5 Array handles over shared arrays
+
+An array with no address of its own travels as a HANDLE: one packed register
+holding the get/set helper entry points, a length and a slice offset. The
+helper body is built once for the array, so it has to walk the right chain.
+
+- Same-program handles over a shared array now use `__sharedPointerForward`
+  instead of `__pointerForward`. A fixed shared array's `_block` is a local
+  link id, so the helper resolves it to a building with `getlink` first; the
+  walker then follows the stable-id chain for the next block.
+- Previously the ordinary walker read slot 1 (a stable id) and resolved it with
+  `getlink` against the local link order. That happened to work in the natural
+  order and failed under `LINK-ORDER: reverse`, where stable id 2 is the first
+  linked block. t361 slices across bank2 15 into bank3 with reversed links.
+- A handle stored in shared memory is refused:
+  `shared int h[];` has width 1, and its helper entry points are line numbers
+  local to one program. Another processor would jump to unrelated
+  instructions. Fixed shared arrays (`shared int a[16]`) are unaffected; only
+  the open/handle form is rejected. `shared_array_handle_storage.c` covers it.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the
@@ -2999,5 +3019,5 @@ is now "readable + known length", and writeability is a separate question.
   crossing `(int)p` / int -> shared pointer round trip.
 - Still deferred: shared variants of `__memcpy` and array handles over shared
   storage.
-- Full runners after this change: check 373, negative 165, nomem 18,
+- Full runners after this change: check 374, negative 166, nomem 18,
   loadorder 15 + 2 exempt, layout 8, runall 267/275 (same eight known gaps).

@@ -5826,16 +5826,35 @@ function handleShapeOf(array) {
 		fixed array may keep the building itself in `_block`, which is useful
 		for direct read/write but is not a link index.
 		*/
+		const shared = pointer.sharedAddress === true
+			|| isSharedPointerType(pointer.type)
+			|| isSharedStorageType(array.type)
+			|| isSharedStorageType(pointer.type);
 		let block = `${pointer.name}_block`;
-		try {
-			block = pointer.storageBlockName?.() ?? block;
-		} catch (e) {
-			// A shared pointer has no serialisable block here; keep the register.
+		let blockIsBuilding = pointer.blockIsBuilding === true;
+		if (shared) {
+			/*
+			A shared array follows the stable-id chain, not the private link
+			chain. The helper needs a BUILDING at the entry: a fixed array's
+			`_block` is a local link id, which `getlink` resolves; a value that
+			already keeps the building in `_block` is passed as it is.
+			*/
+			block = pointer.buildingAlias ?? `${pointer.name}_block`;
+			blockIsBuilding = !!pointer.buildingAlias
+				|| pointer.blockIsBuilding === true;
+		} else {
+			try {
+				block = pointer.storageBlockName?.() ?? block;
+			} catch (e) {
+				// A shared pointer has no serialisable block here; keep the register.
+			}
 		}
 		return {
 			length: array.length,
 			kind: 'memory',
 			block,
+			blockIsBuilding,
+			shared,
 			pos: `${pointer.name}_pos`,
 			size: array.elementSize ?? 1,
 			/*
@@ -5934,7 +5953,27 @@ export function ensureArrayHandle(glob, array) {
 			}
 			let blockRegister = '__arrblk';
 			let posRegister = '__arrsel';
-			if (shape.near === true) {
+			if (shape.shared) {
+				/*
+				A shared array has to follow the stable-id chain. Using the
+				ordinary walker here resolved the stable id with `getlink`
+				against this processor's link order, which only worked when the
+				ids happened to match it.
+				*/
+				body.concat(InstructionBuilder.set('__arrsel', shape.pos));
+				if (shape.blockIsBuilding) {
+					body.concat(InstructionBuilder.set('__arrblk', shape.block));
+				} else {
+					body.concat(InstructionBuilder.getlink('__arrblk', shape.block));
+				}
+				body.concat(reg.getFunctionCall('__sharedPointerForward', new Map([
+					['__ptrpos', '__arrsel'],
+					['__ptrblock', '__arrblk'],
+					['__step', '__arrstep']
+				]), null));
+				blockRegister = '__ptrblock';
+				posRegister = '__ptrpos';
+			} else if (shape.near === true) {
 				body.concat(InstructionBuilder.op('add', '__arrsel', shape.pos, '__arrstep'));
 				body.concat(InstructionBuilder.getlink('__arrblk', shape.block));
 			} else {

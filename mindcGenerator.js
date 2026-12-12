@@ -516,6 +516,18 @@ export class CodeGenerator extends ASTVisitor {
 		}
 
 		if (type.kind === 'array') {
+			/*
+			A handle is ONE packed register holding the get/set helper entry
+			points -- line numbers in THIS program. Another processor would
+			unpack its own helpers, or read whatever happens to be at those
+			addresses. A fixed array has a memory image and is fine.
+			*/
+			if (widthOfType(type) === 1) {
+				this.addError('an array handle cannot be stored in shared memory: '
+					+ 'its accessor entry points are line numbers local to one program',
+					location);
+				return;
+			}
 			this.validateSharedStorageType(type.pointerTo, location, seen);
 			return;
 		}
