@@ -11,7 +11,7 @@ three claims in the plan that did not survive checking, all corrected in place a
 marked below.
 
 Everything here was measured against `94f5737`, re-checked at `f391690`, and the status
-rows below were refreshed at `245c163` �?every suite was re-run then, and the defects in
+rows below were refreshed at `e79416a` �?every suite was re-run then, and the defects in
 §3.3–�?.6 were each re-measured against `2dc683e` (before this work's phases) to confirm
 none of them was caused by a phase. Line numbers drift; symbol names do not, so each item
 cites both and the symbol is the thing to grep for.
