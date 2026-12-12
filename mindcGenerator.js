@@ -485,10 +485,30 @@ export class CodeGenerator extends ASTVisitor {
 		    itself -- asking again here is what let the two disagree.
 		*/
 		const addressUses = this.semantic?.addressUseTable?.get(symbol.getAssemblySymbol?.() ?? symbol.name) ?? null;
+		/*
+		`&x` stored into a pointer MEMBER (`struct S s = {7, &x};`) is a
+		real-address use that no pointer variable can turn into a name. It is
+		counted separately from `other` so an `auto`/`byname` call argument
+		(which may legitimately become a name) does not force memory.
+		*/
+		const hasAggregateAddressUse = (addressUses?.aggregate ?? 0) > 0;
+		/*
+		`byname(&x)` asks for x's register NAME, while storing `&x` into a
+		pointer member needs its real block/position. A register cannot be
+		both; leaving it to code generation produced a pointer pair with an
+		unset block and a runtime trap.
+		*/
+		if (hasAggregateAddressUse && symbol.forcedNamePointer === true) {
+			this.addError(
+				`Variable '${symbol.name}' is named by 'byname' but also has its real address stored in a pointer member; `
+				+ `use the name representation everywhere or keep the address everywhere`,
+				symbol.location ?? null);
+		}
 		const pointerTakers = [...(addressUses?.pointers ?? [])]
 			.map(name => this.currentScope?.lookup?.(name) ?? this.semantic?.globalScope?.lookup?.(name) ?? null);
 		const onlyBuiltinOutputs = !!addressUses && addressUses.other === 0
-			&& addressUses.pointers.size === 0 && addressUses.builtin > 0;
+			&& addressUses.pointers.size === 0 && addressUses.builtin > 0
+			&& !hasAggregateAddressUse;
 		/*
 		Every pointer that takes `&x` has to really HOLD A NAME. A pointer the
 		analysis refused (because it is stepped, indexed, or otherwise needs a
@@ -498,6 +518,7 @@ export class CodeGenerator extends ASTVisitor {
 		*/
 		const takenByNamePointers = !!addressUses && addressUses.other === 0
 			&& addressUses.pointers.size > 0
+			&& !hasAggregateAddressUse
 			&& pointerTakers.length > 0
 			&& pointerTakers.every(p => p !== null && p.usesNamePointer === true);
 		const addressedAsOutput = symbol.addressedAsBuiltinOutput === true
@@ -2483,6 +2504,20 @@ export class CodeGenerator extends ASTVisitor {
 					InstructionBuilder.set(`__return_block`, returnBlock),
 					InstructionBuilder.set(`__return_pos`, `${result.instructionReturn}_pos`)
 				])
+			} else if (node.dataType
+				&& (node.dataType.kind === 'struct' || node.dataType.kind === 'union')
+				&& (result instanceof PointerRet
+					|| result.getAttribute?.('isPointerAccess') === true
+					|| result.getAttribute?.('isPointer') === true)) {
+				/*
+				A register-valued struct returned from an ADDRESS
+				(`return *p;`): there is no member register on the source to
+				copy from, so walk the struct through the pointer into the
+				`__return.<member>` slots the caller reads.
+				*/
+				stmt.concat(result);
+				stmt.concat(this.copyStruct('__return', result.instructionReturn,
+					node.dataType, node.argument.dataType, true));
 			} else if (result.getAttribute('isPointer')) {
 				stmt.concat(result);
 				stmt.concat(this.memory.outputPointerFetchOf(result.instructionReturn, "__return"));
@@ -3650,6 +3685,13 @@ export class CodeGenerator extends ASTVisitor {
 			if (member.type?.kind === 'struct') {
 				result.concat(this.copyStruct(target, value.instructionReturn ?? 'null',
 					member.type, member.type));
+			} else if (member.type?.kind === 'pointer' && !isNamePointerType(member.type)) {
+				/*
+				A pointer member is a block/position pair. Writing only
+				`<member>` left `<member>_block` / `<member>_pos` at zero.
+				*/
+				result.concat(this.copyObject(target, value.instructionReturn ?? 'null',
+					member.type, child.dataType ?? member.type));
 			} else {
 				result.concat(InstructionBuilder.set(target,
 					value.instructionReturn !== null && value.instructionReturn !== undefined
@@ -4118,7 +4160,17 @@ export class CodeGenerator extends ASTVisitor {
 							*/
 							const structTarget = structValued && symbol.accessThroughPointer
 								? `${symbol.getAssemblySymbol()}.__pointer` : symbol.getAssemblySymbol();
-							finalize.concat(this.copyStruct(structTarget, evaluation.instructionReturn ?? 'null', symbol.myType(), node.initializer.dataType));
+							/*
+							A source reached through a pointer (`struct S s = *p;`)
+							is an ADDRESS, not a group of member registers: the
+							member walk has to read through it. Without this flag
+							`copyStruct` looked for `p.a`, which does not exist.
+							*/
+							const sourceByPointer = evaluation instanceof PointerRet
+								|| evaluation.getAttribute?.('isPointerAccess') === true
+								|| evaluation.getAttribute?.('isPointer') === true;
+							finalize.concat(this.copyStruct(structTarget, evaluation.instructionReturn ?? 'null',
+								symbol.myType(), node.initializer.dataType, sourceByPointer));
 						}
 					} else {
 						/*
@@ -4291,6 +4343,16 @@ export class CodeGenerator extends ASTVisitor {
 					result.concat(ret);
 					result.concat(this.copyObject(currentTarget, 
 						ret.instructionReturn, current.type, node.children[i].dataType));
+				} else if (current.type?.kind === 'pointer' && !isNamePointerType(current.type)) {
+					/*
+					A register struct keeps a normal pointer member as TWO
+					registers (`<member>_block` / `<member>_pos`), exactly like a
+					pointer variable. Renaming the value's single register into
+					`<member>` left both halves unset, so `s.p` read 0.
+					*/
+					result.concat(ret);
+					result.concat(this.copyObject(currentTarget, ret.instructionReturn,
+						current.type, node.children[i].dataType));
 				} else {
 					result.concat(ret.replace_variable(currentTarget, ret.instructionReturn));
 				}
@@ -6521,6 +6583,7 @@ export class CodeGenerator extends ASTVisitor {
 	 * @todo Similar to the simplifier of assignment expressions
 	 */
 	visitUnaryExpression(node) {
+		const glob = this.glob;
 		let result, collector, temp;
 		let asPointer = false;
 
@@ -6644,6 +6707,29 @@ export class CodeGenerator extends ASTVisitor {
 				}
 				if (pointer instanceof RemoteStructPointerRet) {
 					return pointer.deref();
+				}
+				/*
+				A struct/union dereference denotes the aggregate AT that
+				address, not a word (or a pointer) stored there. In this
+				compiler a memory-implemented aggregate value is its
+				block/offset pair, so `*p` hands that pair back unchanged.
+				The old code fell through to the `widthOfType` test below,
+				where a memory struct's width of 2 looked like "the pointee is
+				itself a two-word pointer"; it then READ the struct's leading
+				members and called that a pointer. That is why `*q = *p` wrote
+				one garbage word instead of copying the struct.
+				*/
+				if (node.dataType
+					&& (node.dataType.kind === 'struct' || node.dataType.kind === 'union')) {
+					const address = pointer.get();
+					if (address instanceof PointerRet) {
+						const aggregate = new RefPointerRet(glob, address.instructions,
+							address.name, node.dataType, address.temporary,
+							address.buildingAlias ?? null, address.blockIsBuilding === true);
+						aggregate.setAttribute('isNearPointer', address.isNear === true
+							|| node.dataType.isNear?.() === true);
+						return aggregate;
+					}
 				}
 				collector = this.getTempSymbol(node.dataType);
 				if (widthOfType(node.dataType) >= 2) {

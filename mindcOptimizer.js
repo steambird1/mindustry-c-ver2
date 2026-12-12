@@ -1446,9 +1446,16 @@ export class Optimizer extends ASTVisitor {
 		for (const [target, takers] of addressTaken) {
 			if (takers.size === 0) continue;
 			const entries = [...takers].map(t => pointers.get(t)).filter(e => !!e);
+			/*
+			`aggregate` counts an address stored into a pointer MEMBER
+			(`struct S s = {7, &x};` / `s.p = &x;`). A member is not a pointer
+			variable whose representation the name pass can switch, so that use
+			always needs a real address.
+			*/
+			const aggregateUses = this.semantic?.addressUseTable?.get(target)?.aggregate ?? 0;
 			const allNames = entries.length > 0
 				&& entries.every(e => e.symbol?.usesNamePointer === true);
-			if (allNames) {
+			if (allNames && aggregateUses === 0) {
 				this.markNameOnlyTarget(target);
 				continue;
 			}
@@ -1459,10 +1466,20 @@ export class Optimizer extends ASTVisitor {
 			`rs`'s name, and asking for memory here made a program that needs
 			none fail to build.
 			*/
-			if (entries.length > 0 && entries.every(e => isRemotePointerSymbol(e.symbol))) {
+			if (aggregateUses === 0 && entries.length > 0
+				&& entries.every(e => isRemotePointerSymbol(e.symbol))) {
 				this.markNameOnlyTarget(target);
 				continue;
 			}
+			/*
+			The target needs a real address because of the member store.
+			Automatic name pointers at it must become ordinary pointers; an
+			explicit `byname` cannot, so it is reported below.
+			*/
+			entries.filter(e => e.requested !== true
+					&& e.symbol?.usesNamePointer === true
+					&& !isRemotePointerSymbol(e.symbol))
+				.forEach(e => { e.symbol.usesNamePointer = false; });
 			/*
 			Some pointer asked for the NAME of this variable, and another one
 			needs its real address: a register cannot be both. The name request
