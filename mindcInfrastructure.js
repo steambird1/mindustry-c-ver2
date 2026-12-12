@@ -1351,8 +1351,28 @@ export class VariableRet extends Instruction {
 			conversion = knownId === null
 				? InstructionBuilder.sensor(target, value.name, '@id')
 				: InstructionBuilder.set(target, String(knownId));
+		} else if (isSpecialLike(glob, dst) && isContentLike(glob, src)) {
+			/*
+			`item_t` & friends are stored in their integral form, so a content
+			HANDLE has to become its id. Without this an explicit cast such as
+			`(block_t)@router` kept the handle, and `(int)`/comparison on the
+			result read a different representation from the one an implicit
+			`block_t b = @router` produced.
+			*/
+			const knownId = knownContentIdOf(glob, value.name);
+			conversion = knownId === null
+				? InstructionBuilder.sensor(target, value.name, '@id')
+				: InstructionBuilder.set(target, String(knownId));
 		} else if (isContentLike(glob, dst) && (isIntegerLike(glob, src) || isSpecialLike(glob, src))) {
-			conversion = InstructionBuilder.lookup(category ?? contentTypeOf(src.name), target, value.name);
+			/*
+			A symbol that is already a content handle (an `@name` folded into a
+			`block_t` by the optimizer, or one written through an explicit cast)
+			needs no `lookup`: feeding it to `lookup` as an index would read
+			`null`. Only an integral value is an id that has to be looked up.
+			*/
+			conversion = (typeof value.name === 'string' && value.name[0] === '@')
+				? InstructionBuilder.set(target, value.name)
+				: InstructionBuilder.lookup(category ?? contentTypeOf(src.name), target, value.name);
 		} else if (isBoolLike(glob, dst)) {
 			conversion = InstructionBuilder.op('notEqual', target, value.name, 0);
 		} else if (isIntegerLike(glob, dst) && isBoolLike(glob, src)) {

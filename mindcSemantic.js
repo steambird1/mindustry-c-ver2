@@ -2860,6 +2860,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 			*/
 			const requestedImpl = declarator.getAttribute?.('arrayImplementation') ?? null;
 			const staysInRegisters = !!requestedImpl && requestedImpl !== 'traditional';
+			/*
+			A content_t array is given the embedded layout below (see
+			`enforceContentArrayLayout`) when nothing was requested, so the
+			"cannot be stored in memory" warning would be about a layout the
+			array does not use. Memory/encoded requests are refused there.
+			*/
+			const contentArray = finalType.kind === 'array'
+				&& this.innermostArrayElementOf?.(finalType)?.name === 'content_t';
 			const incompleteByValue = t => {
 				if (!t || !t.isTypeInfo) return false;
 				if (t.incomplete === true) return true;
@@ -2871,7 +2879,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 					declarator.location ?? node.location);
 				return;
 			}
-			if (!staysInRegisters && (finalType.qualifiers.some(q => warningStorages.includes(q)) || warningKinds.includes(finalType.kind)) && warningTypes.includes(extractToBottom(finalType).name)) {
+			if (!contentArray && !staysInRegisters && (finalType.qualifiers.some(q => warningStorages.includes(q)) || warningKinds.includes(finalType.kind)) && warningTypes.includes(extractToBottom(finalType).name)) {
 				this.addWarning(`Variable ${declarator.name} (with type ${varType.toString()}) cannot be stored in memory`, declarator.location);
 			}
 
@@ -3020,6 +3028,13 @@ export class SemanticAnalyzer extends ASTVisitor {
 			here -- the rest of the compiler only ever sees the contents.
 			*/
 			this.consumeArrayDirective(declarator, varSymbol);
+			/*
+			`content_t` is a HANDLE, not a number. A memory array eventually
+			stores it in a cell and an encoded table is a string of numeric
+			cells; neither can hold it. An embedded register array can, so that
+			is the default, and an explicit memory/encoded request is refused.
+			*/
+			this.enforceContentArrayLayout(declarator, varSymbol, finalType);
 			/*
 			`int *byname r` -- the pointer holds a NAME, so `*r` is
 			`read / write @this <the name>`. Written on the declaration it is an
@@ -4188,6 +4203,67 @@ export class SemanticAnalyzer extends ASTVisitor {
 		if (contents) {
 			this.recordArrayInitialValues(symbol, contents, requested === 'encoded',
 				initializer.location);
+		}
+	}
+
+	/**
+	 * Keep arrays of `content_t` handles out of memory and encoded tables.
+	 *
+	 * `item_t` & friends are numbers and travel anywhere. `content_t` is a
+	 * handle: a memory cell or a base-57 encoded table can only hold its
+	 * numeric shadow, and writing the handle itself loses it. Embedded
+	 * register arrays are the representation that really stores the handle,
+	 * so they are the default; asking for memory or `encoded` is an error.
+	 *
+	 * @param {any} declarator
+	 * @param {SymbolEntry} symbol
+	 * @param {TypeInfo} type
+	 * @returns {void}
+	 */
+	enforceContentArrayLayout(declarator, symbol, type) {
+		if (!type || type.kind !== 'array') return;
+		const element = this.innermostArrayElementOf?.(type) ?? null;
+		if (element?.name !== 'content_t') return;
+		/*
+		A VLA's length is a runtime value, so it can only live in memory. That
+		is the one representation a content handle cannot use.
+		*/
+		if (type.isVLA === true) {
+			this.addError(
+				`A content_t array cannot be a variable-length array: its storage is `
+				+ `memory, and memory cells cannot hold content handles. Use a fixed `
+				+ `length and the embedded register layout.`,
+				declarator.location);
+			return;
+		}
+		const requested = symbol.requestedArrayImplementation ?? null;
+		if (requested === 'traditional' || requested === 'encoded') {
+			this.addError(
+				`A content_t array cannot use the '${requested}' layout: memory cells `
+				+ `and encoded tables can only hold numbers, not content handles. `
+				+ `Use array("embedded_divided", ...)`,
+				declarator.location);
+			return;
+		}
+		/*
+		A remote content array lives in the other processor's registers; its
+		layout is already settled by the binding.
+		*/
+		if (symbol.isRemote === true) return;
+		const forcedMemory = symbol.isVolatile === true
+			|| (type.isVolatile?.() === true)
+			|| isSharedStorageType(type);
+		if (forcedMemory) {
+			this.addError(
+				`A content_t array cannot be kept in memory: '${declarator.name}' is `
+				+ `volatile/shared, but its elements are content handles. Use an `
+				+ `embedded array without those qualifiers.`,
+				declarator.location);
+			return;
+		}
+		if (!requested) {
+			symbol.requestedArrayImplementation = 'embedded_divided';
+			declarator.setAttribute('arrayImplementation', 'embedded_divided');
 		}
 	}
 

@@ -3108,3 +3108,51 @@ from the wrong address.
 - Tests: t366 (struct deref copy), t367 (const qualifiers), t368 (pointer
   member initialization); negatives `const_*` and
   `byname_and_pointer_member_address.c`.
+
+### 7.69 Content handle conversions and linter-only `mindc.h`
+
+**Fixed.** The two representations of a content were not kept apart.
+
+- Content names are normalised from the source spelling to mlog's:
+  `@thorium_reactor` and `@thorium-reactor` are the same key. Semantic
+  analysis used to see the underscored form as an unknown ("opaque") content,
+  so `block_t b = @thorium_reactor;` was refused even though
+  `(int)@thorium_reactor` already knew the id.
+- `item_t` / `liquid_t` / `unit_t` / `block_t` store NUMERIC ids;
+  `content_t` stores the HANDLE. `convertTo` now covers both
+  `content_t -> specific` (emit the id, or `sensor @id` at run time) and
+  `specific -> content_t` (lookup only when the operand really is a number;
+  an already symbolic `@name` passes through).
+- Function calls convert an immediate content argument to a specific content
+  parameter. Inlining used the ARGUMENT's type for the parameter alias, so
+  `block_t b` became a `content_t`; it now uses the parameter's type.
+- Inlining a parameter used under a cast (`(int)b`) replaced nothing,
+  because `replaceNode` / `findAndReplaceNode` did not know that a
+  `CastExpression` keeps its operand in `expression`. The alias declaration
+  was then dead and the body read an unwritten register.
+- The optimizer records a content constant according to the destination type:
+  a numeric id for the specific types, the handle for `content_t`, and no
+  constant at all when a numeric id would have to become a `content_t`.
+  Replacing an operand with a folded literal now keeps the operand's type, so
+  a later conversion still sees the right source type. Comparing a content
+  constant with a numeric id is left to the generator.
+- `content_t` arrays cannot live in memory or in an `encoded` table: both
+  only hold numbers. They default to `embedded_divided`; explicit
+  `traditional` / `encoded` and memory-forcing `volatile` / `shared`
+  declarations are refused. Embedded initializer lists keep the handle
+  instead of folding it to an id. Numeric content types still work in memory
+  and encoded arrays.
+- `#ifndef ... #else ... #endif` recorded the wrong "executed" state, so a
+  defined macro skipped both branches (and an undefined one could run both).
+- `include/mindc.h` is now explicitly linter-only: the compiler defines
+  `__MINDUSTRY__` and skips the whole header. Its editor-facing branch adds
+  placeholder macros for `lenof`, `widthof`, `slice`, `array`,
+  `remote`, `byname`, `byvaluename`, `shared` and `noinit`.
+
+Tests: `check/t369_content_type_conversions.c`,
+`check/t370_content_type_conversions_noinline.c`,
+`check/t371_content_arrays.c`, `check/t372_ifndef_else.c`,
+`check/t373_mindc_header_noop.c`; negatives
+`content_array_encoded_refused.c`, `content_array_memory_refused.c`,
+`content_array_volatile_refused.c`, `content_array_vla_refused.c` and
+`content_array_recursive_refused.c`.

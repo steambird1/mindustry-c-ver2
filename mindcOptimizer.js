@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 import { InstructionBuilder } from "./mindcGeneratorBase.js";
 
 import { SymbolEntry, Scope, TypeInfo, MemberInfo, SemanticAnalyzer, VariableLinker } from "./mindcSemantic.js";
-import { widthOfType, isNameableRegisterStruct } from "./mindcInfrastructure.js";
+import { widthOfType, isNameableRegisterStruct, SPECIAL_CONTENT_TYPES } from "./mindcInfrastructure.js";
 
 // Auxiliary type to handle break/continue
 class BreakException {
@@ -2492,10 +2492,12 @@ export class Optimizer extends ASTVisitor {
 				}
                 if (canOptimizeThis && this.shouldRunEvaluation(node, info, symbol)) {
 					const constValue = this.evaluateConstantExpression(declarator.initializer);
-					if (constValue !== undefined) {
-						localConstants.set(declarator.name, constValue);
+					const storedValue = constValue === undefined
+						? undefined : this.contentValueForType(constValue, symbol.myType());
+					if (storedValue !== undefined) {
+						localConstants.set(declarator.name, storedValue);
 						const shouldEval = this.shouldRunEvaluation(node, info);	// For compatibility
-						this.addWrittenSymbol(symbol, constValue, shouldEval);
+						this.addWrittenSymbol(symbol, storedValue, shouldEval);
 						// 标记符号为常量
 						// symbol.markAsConstant(constValue);
 
@@ -2505,10 +2507,13 @@ export class Optimizer extends ASTVisitor {
 							declarator.setAttribute('candidateRemoval', 1);
 						}
 						
-					} else if (declarator.initializer.type === 'Identifier' && !declarator.initializer.name.startsWith('@')) {
+					} else if (constValue === undefined
+						&& declarator.initializer.type === 'Identifier'
+						&& !declarator.initializer.name.startsWith('@')) {
 						// Can't be builtin constant, or already optimized in the past component
 						const relevantSymbol = this.currentScope.lookup(declarator.initializer.name);
-						if (symbol.variableReferrer && relevantSymbol) {
+						if (symbol.variableReferrer && relevantSymbol
+							&& !this.contentConversionBetween(symbol.myType(), relevantSymbol.myType())) {
 							symbol.variableReferrer.linkTo(relevantSymbol.variableReferrer);
 							symbol.variableReferrer.registerCandidate(declarator);
 						}
@@ -5757,6 +5762,63 @@ export class Optimizer extends ASTVisitor {
 		}
 	}
 
+	/**
+	 * Turn a content constant into the representation a type stores.
+	 *
+	 * `item_t` / `liquid_t` / `unit_t` / `block_t` are numeric ids, while
+	 * `content_t` keeps the symbolic handle. Recording `@router` as the
+	 * constant of a `block_t` was what made inlined reads and array elements
+	 * compare a handle against an id.
+	 *
+	 * @param {any} value A value from `evaluateConstantExpression`
+	 * @param {TypeInfo?} type The type that will hold it
+	 * @returns {any}
+	 */
+	contentValueForType(value, type) {
+		/*
+		`content_t` holds the HANDLE. A numeric value in that position is an
+		id that still has to be converted with `lookup` at run time; folding it
+		as a "known content constant" would store the number where the type
+		expects a handle.
+		*/
+		if (type?.name === 'content_t') {
+			return (value?.isBuiltinConstant === true) ? value : undefined;
+		}
+		if (value?.isBuiltinConstant !== true
+			|| !SPECIAL_CONTENT_TYPES.includes(type?.name)) {
+			return value;
+		}
+		const table = this.contentTable;
+		if (!table) return value;
+		for (const category of ['item', 'liquid', 'unit', 'block']) {
+			const id = table.idOf(category, value.name);
+			if (id !== undefined) return (id === null) ? value : id;
+		}
+		return value;
+	}
+
+	/**
+	 * Whether copying between two types needs the content handle/id conversion.
+	 *
+	 * A plain alias (`cu = cu2`, `b = b2`) may share storage, but a `content_t`
+	 * handle and a numeric id cannot: the value has to pass through `lookup` or
+	 * `sensor @id`, so the variable must stay a real declaration.
+	 *
+	 * @param {TypeInfo?} left
+	 * @param {TypeInfo?} right
+	 * @returns {boolean}
+	 */
+	contentConversionBetween(left, right) {
+		const l = left?.name ?? null;
+		const r = right?.name ?? null;
+		if (!l || !r) return false;
+		const lContent = l === 'content_t';
+		const rContent = r === 'content_t';
+		const lSpecial = SPECIAL_CONTENT_TYPES.includes(l);
+		const rSpecial = SPECIAL_CONTENT_TYPES.includes(r);
+		return (lContent && rSpecial) || (lSpecial && rContent);
+	}
+
 	// ! Manually adjusted !
 	/**
 	 * 
@@ -5867,6 +5929,24 @@ export class Optimizer extends ASTVisitor {
 		/* ---- 3. DEFINITE with a known value: record it ---- */
 		let recorded = value;
 		const varType = varSymbol.myType();
+		/*
+		`block_t b = @router` stores the content's numeric ID, so that is what
+		a later read may be replaced with. Keeping the symbolic `@router`
+		handle here made an inlined `(int)b` see a handle where the type says
+		"number", and made `f(b)` pass a handle into an integral slot.
+		*/
+		recorded = this.contentValueForType(recorded, varType);
+		if (recorded === undefined) {
+			/*
+			A content_t write whose value is only a numeric id is not a
+			compile-time content handle: keep the conversion for run time.
+			*/
+			localConstants.delete(varName);
+			varSymbol.isConstant = false;
+			varSymbol.constantValue = null;
+			varSymbol.variableReferrer?.modify();
+			return;
+		}
 		if (this.semantic.isTypeCompatibleForAny(varType, ['int', 'long', 'unsigned', 'signed'], true)) {
 			if (typeof recorded === 'number') recorded = Math.floor(recorded);
 		}
@@ -5939,8 +6019,21 @@ export class Optimizer extends ASTVisitor {
 	 */
 	recordConstantArray(symbol, values) {
 		if (!symbol || !Array.isArray(values) || values.length === 0) return;
+		const elementType = this.constantArrayElementTypeOf(symbol);
+		const normalized = values.map(value => this.contentValueForType(value, elementType));
 		this.constantArrays = this.constantArrays ?? new Map();
-		this.constantArrays.set(this.constantArrayKey(symbol), values.slice());
+		this.constantArrays.set(this.constantArrayKey(symbol), normalized);
+	}
+
+	/**
+	 * The type of one element of a constant-tracked array.
+	 * @param {SymbolEntry} symbol
+	 * @returns {TypeInfo?}
+	 */
+	constantArrayElementTypeOf(symbol) {
+		const type = symbol?.myType?.() ?? null;
+		if (!type || type.kind !== 'array') return null;
+		return this.semantic?.innermostArrayElementOf?.(type) ?? type.pointerTo ?? null;
 	}
 
 	/**
@@ -5966,7 +6059,8 @@ export class Optimizer extends ASTVisitor {
 			elements[index] = undefined;
 			return;
 		}
-		elements[index] = value;
+		elements[index] = this.contentValueForType(value,
+			this.constantArrayElementTypeOf(symbol));
 	}
 
 	/**
@@ -6490,18 +6584,24 @@ export class Optimizer extends ASTVisitor {
 						// Only the right hand side is a value here.
 						if (!this.isLiteralNode(node.right) && rightValue !== undefined
 							&& this.isSafeConstantReplacement(node.right)) {
-							this.replaceNode(node.right, this.getLiteral(rightValue));
+							const replacement = this.getLiteral(rightValue);
+							if (replacement) replacement.dataType = node.right.dataType;
+							this.replaceNode(node.right, replacement);
 						}
 					} else {
 						if (!this.isLiteralNode(node.left) && leftValue !== undefined
 							&& this.isSafeConstantReplacement(node.left)) {
 							console.log(`Replacing binary expression left`,node.left,`with value`,leftValue);
-							this.replaceNode(node.left, this.getLiteral(leftValue));
+							const replacement = this.getLiteral(leftValue);
+							if (replacement) replacement.dataType = node.left.dataType;
+							this.replaceNode(node.left, replacement);
 						}
 						if (!this.isLiteralNode(node.right) && rightValue !== undefined
 							&& this.isSafeConstantReplacement(node.right)) {
 							console.log(`Replacing binary expression right`,node.right,`with value`,rightValue);
-							this.replaceNode(node.right, this.getLiteral(rightValue));
+							const replacement = this.getLiteral(rightValue);
+							if (replacement) replacement.dataType = node.right.dataType;
+							this.replaceNode(node.right, replacement);
 						}
 
 						// 代数简化
@@ -6567,7 +6667,9 @@ export class Optimizer extends ASTVisitor {
 					&& this.isSafeConstantReplacement(node.right)) {
 					// This is a constant, add it into constant set
 					console.log(`Optimzing assignment expression right`,node.right);
-					this.replaceNode(node.right, this.getLiteral(rightConstValue));
+					const replacement = this.getLiteral(rightConstValue);
+					if (replacement) replacement.dataType = node.right.dataType;
+					this.replaceNode(node.right, replacement);
 				} else {
 					// Consider removal
 					// this.replaceConstantsAt(node.right, constants);
@@ -6584,7 +6686,9 @@ export class Optimizer extends ASTVisitor {
 					&& !(typeof rightConstValue === 'object' && rightConstValue.isBuiltinConstant && rightConstValue.category === 'unknown')) {
 						// This is a constant, add it into constant set
 						console.log(`Optimzing assignment expression right`,node.initializer);
-						this.replaceNode(node.initializer, this.getLiteral(rightConstValue));
+						const replacement = this.getLiteral(rightConstValue);
+						if (replacement) replacement.dataType = node.initializer.dataType;
+						this.replaceNode(node.initializer, replacement);
 					} else {
 						// Consider removal
 						// this.traverseAndReplaceConstants(node.initializer, constants);
@@ -7586,6 +7690,17 @@ export class Optimizer extends ASTVisitor {
 		const isInt = typeDelim && (this.semantic.isTypeCompatibleForAny(typeDelim, ['int', 'long', 'signed', 'unsigned'], true));
 		const isBool = typeDelim && (this.semantic.isTypeCompatibleForAny(typeDelim, ['bool'], true));
 
+		/*
+		A content constant (`@router`) and an integral content id are the SAME
+		value in two representations. Comparing them here would be a raw
+		`object === number` and always false; leave the decision to the
+		generator, which knows the operand types and can `lookup` the id.
+		*/
+		if (['==', '!='].includes(operator)
+			&& isBuiltinConstant(left) !== isBuiltinConstant(right)) {
+			return undefined;
+		}
+
 		if (!(['==', '!='].includes(operator)) && (isBuiltinConstant(left) || isBuiltinConstant(right))) {
 			return undefined;
 		}
@@ -8203,6 +8318,40 @@ export class Optimizer extends ASTVisitor {
 					return;
 				}
 				break;
+
+			case 'CastExpression':
+				/*
+				The operand lives in `expression`, not in `children`. Inlining
+				a parameter that appears under a cast (`(int)b`) used to leave
+				the clone pointing at the original function's parameter.
+				*/
+				if (oldNode === parent.expression) {
+					if (newNode) {
+						newNode.parent = parent;
+						parent.expression = newNode;
+					}
+					return;
+				}
+				if (oldNode === parent.typeNode) {
+					if (newNode) {
+						newNode.parent = parent;
+						parent.typeNode = newNode;
+					}
+					return;
+				}
+				break;
+
+			case 'ConditionalExpression':
+				for (const key of ['test', 'consequent', 'alternate']) {
+					if (oldNode === parent[key]) {
+						if (newNode) {
+							newNode.parent = parent;
+							parent[key] = newNode;
+						}
+						return;
+					}
+				}
+				break;
 				
 			case 'AssignmentExpression':
 				if (oldNode === parent.left) {
@@ -8358,6 +8507,18 @@ export class Optimizer extends ASTVisitor {
 			break;
 		case 'UnaryExpression':
 			fieldsToCheck.push('argument');
+			break;
+		case 'CastExpression':
+			/*
+			A cast keeps its operand in `expression`, not in `children`. Without
+			this an inlined `(int)param` kept pointing at the ORIGINAL
+			function's parameter: the alias declaration became dead, and the
+			body read a register nobody had written.
+			*/
+			fieldsToCheck.push('expression', 'typeNode');
+			break;
+		case 'ConditionalExpression':
+			fieldsToCheck.push('test', 'consequent', 'alternate');
 			break;
 		case 'FunctionCall':
 		case 'BuiltinCall':
@@ -8883,6 +9044,19 @@ export class Optimizer extends ASTVisitor {
 					 * @type {TypeInfo}
 					 */
 					const currentType = callNode.arguments[index].dataType;
+					/*
+					An inlined parameter is a declaration of its own, and it has
+					to have the PARAMETER's type, not the argument's. `block_t b`
+					called with `@router` used to become a `content_t` alias, so
+					the inline body never applied the content -> id conversion
+					that a real `block_t` declaration performs.
+					*/
+					const parameterType = funcNode.scope?.lookup?.(param.name)?.myType?.() ?? null;
+					const contentAliasType = (parameterType?.kind === 'basic'
+						&& (parameterType.name === 'content_t'
+							|| SPECIAL_CONTENT_TYPES.includes(parameterType.name)))
+						? parameterType : null;
+					const aliasType = contentAliasType ?? currentType;
 					const symbolName = `${funcNode.name}:${param.name}:${this.inlinedScopeId}`;//funcNode.name + ':' + param.name;
 					const ident = ASTBuilder.identifier(symbolName);
 					const value = this.cloneAST(callNode.arguments[index]);
@@ -8893,9 +9067,9 @@ export class Optimizer extends ASTVisitor {
 					// decler.type.setAttribute('qualifiers', currentType.qualifiers);
 					value.parent = decler;
 					// Warning: not a type specifier now!!!
-					const decl = ASTBuilder.variableDeclaration(new TypeSpecifierNode(callNode.arguments[index].dataType), [decler]);
+					const decl = ASTBuilder.variableDeclaration(new TypeSpecifierNode(aliasType), [decler]);
 					decler.parent = decl;
-					ident.dataType = currentType;
+					ident.dataType = aliasType;
 					//ident.parent = assigner;
 					decl.setAttribute('inliningAlias', param);
 					//clonedBody.statements.unshift(assigner);

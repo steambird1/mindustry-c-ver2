@@ -1055,7 +1055,7 @@ export class Lexer {
         const macroName = args.trim();
         const isDefined = this.macros.hasOwnProperty(macroName);
         
-        this.conditionalStack.push({ origin: this.skipping, executed: isDefined, suppress: false });
+        this.conditionalStack.push({ origin: this.skipping, executed: !isDefined, suppress: false });
         this.skipping = this.skipping || isDefined;
         this.tokens.push(new Token(TokenType.PREPROCESSOR_IFNDEF, `#ifndef ${args}`.trim(), location));
     }

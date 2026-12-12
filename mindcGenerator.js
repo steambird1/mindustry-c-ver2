@@ -4069,13 +4069,14 @@ export class CodeGenerator extends ASTVisitor {
 				continue;
 			}
 			/*
-			A content constant (@lead) initialising a numeric array must become
+			A content constant (@lead) initialising a NUMERIC array must become
 			its id: the register would otherwise hold the content itself and
-			print as `@lead` instead of `1`.
+			print as `@lead` instead of `1`. A `content_t` element is the
+			opposite: it is a handle, so keep the content name.
 			*/
 			const isContent = item && item.type === 'Identifier'
 				&& typeof item.name === 'string' && item.name[0] === '@';
-			if (isContent) {
+			if (isContent && elementType?.name !== 'content_t') {
 				const id = this.semantic?.numberOfInitializerItem?.(item) ?? null;
 				if (id !== null) {
 					result.concat(InstructionBuilder.set(register, String(id)));
@@ -7813,6 +7814,23 @@ export class CodeGenerator extends ASTVisitor {
 		*/
 		if (symbol?.arrayAliasOf) return this.arrayStyleFor(symbol.arrayAliasOf);
 		/*
+		A content_t array needs registers: a memory cell cannot keep a handle.
+		Semantic analysis refuses the layouts the source can name; recursion is
+		only known here, and it forces the stack (memory) layout.
+		*/
+		const firstElement = this.semantic?.innermostArrayElementOf?.(symbol?.myType?.() ?? null) ?? null;
+		if (firstElement?.name === 'content_t') {
+			const forced = this.forcedTraditionalReason(symbol);
+			if (forced && !symbol.contentArrayMemoryReported) {
+				symbol.contentArrayMemoryReported = true;
+				this.addError(
+					`A content_t array cannot be kept in memory: '${symbol.name}' is `
+					+ `forced into the traditional layout (${forced}), but its `
+					+ `elements are content handles`,
+					symbol.location ?? null);
+			}
+		}
+		/*
 		A VLA is always a runtime-strided memory array. It cannot be a handle
 		(one packed length cannot describe `arr[sz][sz + 1]`) and it cannot be
 		an embedded register layout (its length is not known).
@@ -9296,6 +9314,15 @@ export class CodeGenerator extends ASTVisitor {
 				if (this.semantic.isSameType(slot.type, contentType)) {
 					value = value.convertTo(contentType,
 						contentTypeOf(argument.dataType ? argument.dataType.name : null));
+				} else if (slot.type?.name && SPECIAL_CONTENT_TYPES.includes(slot.type.name)
+					&& value.type && this.semantic.isSameType(value.type, contentType)) {
+					/*
+					`block_t b` is stored as its numeric id. A content handed to
+					such a parameter has to be converted here: the delivery code
+					writes immediate constants out verbatim, so without this
+					`f(@router)` put the handle `@router` into a `block_t` slot.
+					*/
+					value = value.convertTo(slot.type);
 				}
 			}
 			result.concat(this.deliverArgument(slot.name, slot.type, value,

@@ -135,6 +135,23 @@ export function normalizeCategory(word) {
 }
 
 /**
+ * Normalise a content name to the spelling mlog uses.
+ *
+ * Source code has to write `@thorium_reactor` because the lexer's identifier
+ * characters do not include `-`, while the content tables (and mlog itself)
+ * spell it `@thorium-reactor`. `visitIdentifier` already translates the name
+ * when it emits code; the semantic side has to agree, or `@thorium_reactor`
+ * counts as an unknown content and cannot be assigned to `block_t`.
+ *
+ * @param {string} name
+ * @returns {string}
+ */
+export function normalizeContentName(name) {
+	return (typeof name === 'string' && name[0] === '@')
+		? name.replace(/_/g, '-') : name;
+}
+
+/**
  * Everything the compiler needs to know about `@` constants for one program.
  *
  * The defaults come from the tables above; `#pragma id(...)` entries are laid
@@ -167,16 +184,17 @@ export class ContentIdTable {
 	define(category, name, id) {
 		const cat = normalizeCategory(category);
 		if (!cat) return;
+		const key = normalizeContentName(name);
 		const map = this.overrides.get(cat);
-		if (DEFAULT_CONTENT_IDS[cat].has(name)) {
-			map.set(name, id);
+		if (DEFAULT_CONTENT_IDS[cat].has(key)) {
+			map.set(key, id);
 			return;
 		}
 		// A brand new name: remember it, and keep the declaration order
 		const list = this.extra.get(cat);
-		const known = list.findIndex(entry => entry.name === name);
+		const known = list.findIndex(entry => entry.name === key);
 		if (known >= 0) list[known].id = id;
-		else list.push({ name, id });
+		else list.push({ name: key, id });
 	}
 
 	/**
@@ -187,9 +205,10 @@ export class ContentIdTable {
 	idOf(category, name) {
 		const cat = normalizeCategory(category);
 		if (!cat) return undefined;
-		if (this.overrides.get(cat).has(name)) return this.overrides.get(cat).get(name);
-		if (DEFAULT_CONTENT_IDS[cat].has(name)) return DEFAULT_CONTENT_IDS[cat].get(name);
-		const found = this.extra.get(cat).find(entry => entry.name === name);
+		const key = normalizeContentName(name);
+		if (this.overrides.get(cat).has(key)) return this.overrides.get(cat).get(key);
+		if (DEFAULT_CONTENT_IDS[cat].has(key)) return DEFAULT_CONTENT_IDS[cat].get(key);
+		const found = this.extra.get(cat).find(entry => entry.name === key);
 		return found ? found.id : undefined;
 	}
 

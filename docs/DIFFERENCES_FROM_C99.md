@@ -341,6 +341,8 @@ int enc[4] = array("encoded", {1, 2, 3, 4});
 - `embedded_lookup` 支持单 cell 元素和**单寄存器 packed struct**（`registerElementLayoutOf(...).components === 1`，例如 9 个 5-bit 位域共 45 bit）。元素本身就是 content 名字寄存器，成员位域直接在它上面 extract。`encoded` 仍只支持单 cell。普通指针（block/pos）、union、含数组或需要 memory 的 struct 元素使用 memory 布局；多寄存器 struct 使用 `embedded_divided`，显式 lookup 会拒绝。多寄存器 struct 元素支持常量/动态下标；但作为非内联 open handle 传递暂不支持。
 - lookup 数组的 handle helper 使用 `lookup` + `sensor` + `read/write`，不会展开 select 名字链；本地和 remote lookup 都适用。
 - memory 布局的 struct 数组初始化按成员布局写入：位域成员打包进共享存储 cell，`byname` 指针成员只写目标名字，省略成员补零；标量成员外多余的 `{}` 会被展开。
+- `content_t` 元素是**句柄**，不是数字：memory 单元和 encoded 表都只能保存数值影子，因此不能放 `content_t`。没有显式 `array(...)` 时，`content_t` 数组自动使用 `embedded_divided`；显式 `traditional`/`encoded`、以及 `volatile`/`shared` 强制 memory 的声明会被拒绝。初始化列表在 embedded 数组中保留句柄本身。
+- `item_t` / `liquid_t` / `unit_t` / `block_t` 元素是数字 id，可以正常放进 memory 和 encoded 数组；它们与 `content_t` 的赋值、cast、参数、返回值、比较和数组元素访问都会自动转换。
 
 ### 7.3 开放数组与句柄
 
@@ -593,7 +595,7 @@ asm("print ${x}");
 
 - `@copper`、`@water`、`@duo`、`@dagger` 等是 Mindustry 的内容句柄，类型是 `content_t`/`item_t`/`liquid_t`/`block_t`/`unit_t`。
 - `@this`、`@unit`、`@counter`、`@time` 等是运行时内置名；`sensor(device, @property)` 用它们查询属性。
-- `mindc.h` 为常见内容名提供了不带 `@` 的别名（`copper`、`water`、……），并在编译器模式下映射到 `@...`；完整列表见 `include/mindc.h`。
+- `mindc.h` 是给普通 C 语法高亮/提示用的：里面有不带 `@` 的数值别名（`copper`、`water`、……），以及 `lenof` / `widthof` / `slice` / `array` 等占位宏。编译器定义了 `__MINDUSTRY__`，会跳过这个头的整个内容；真正的程序仍要用 `@copper` 这样的名字。
 - `#pragma id` 可以改写某个内容的 id；`#pragma var` 可以新增 `@name` 处理器变量。
 - 内置名不是普通 C 标识符；不要用 `#define`/变量去覆盖它们。
 

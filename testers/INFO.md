@@ -13,8 +13,8 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **381 passed, 0 failed**（310 shape assertions, 1708 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
-| `node ..\tools\negative.mjs` | `negative/` | **178 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
+| `node ..\tools\check.mjs` | `check/` | **386 passed, 0 failed**（310 shape assertions, 1732 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\negative.mjs` | `negative/` | **183 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **15 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
 | `node ..\tools\layout.mjs` | `layout/` | **8 passed, 0 failed** | 编译两个程序，比对共享内存 manifest 的指纹；也可 `--check a.c b.c` |
@@ -82,13 +82,13 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 ## 目录地图
 
-`testers/unit_tests/` 下共 **884 个 `.c`，全部有 runner**（381 + 16 + 178 + 18 + 275 + 8 + 8 = 884；最后两项是 `layout/` 和 `layout/peers/`）：
+`testers/unit_tests/` 下共 **894 个 `.c`，全部有 runner**（386 + 16 + 183 + 18 + 275 + 8 + 8 = 894；最后两项是 `layout/` 和 `layout/peers/`）：
 
 | 目录 | 文件数 | 谁来跑 |
 |---|---|---|
-| `check/` | 381 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
+| `check/` | 386 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
 | `t/` | 98 | `runall.mjs`（早期按主题分的用例，`2dc683e` 起纳入） |
-| `negative/` | 178 | `negative.mjs` |
+| `negative/` | 183 | `negative.mjs` |
 | `suite/` | 50 | `runall.mjs` |
 | `mem/` | 25 | `runall.mjs` |
 | `tests/` | 25 | `runall.mjs`（另有手工的 `batch.mjs [baseline]`） |
@@ -112,7 +112,7 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 ## check/ 的编号约定
 
-`check/` 用 `tNN_主题.c` 命名，**编号 1–368 已用满，没有空号**，下一个用例是 `t369`。
+`check/` 用 `tNN_主题.c` 命名，**编号 1–373 已用满，没有空号**，下一个用例是 `t374`。
 另有 13 个不带编号的（`m1`–`m3`、`n1`–`n2`、`rw1`–`rw2`、`seq1`、`memsp2`–`memsp3`），
 它们早于编号制，保留原名。
 
@@ -312,6 +312,11 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 | `t306` | **优化器/循环短路条件**：`i<5 && sum<100`、`!(j>=5)`、`k<3 \|\| u==99` 都能在编译期算完；`EMIT-NOT: op lessThan`；输出 `10 5 10 5 3 3` |
 | `t307` | **优化器/累加器赋值**：`sum = sum + i` 与 `sum += i` 一样完全折叠，while/for/do-while 三种形式都覆盖；`EMIT-NOT: op lessThan`；输出 `10 5 10 10 5` |
 | `t308` | **优化器/综合管道**：确定性循环 → 逻辑判断 → 三元选择 → 第二个循环，逐级常量传播；`EMIT: print 39`、`EMIT-NOT: op lessThan`；输出 `39 1 40 39` |
+| `t369` | **content_t ↔ 数值特化类型**：赋值、cast、参数、返回值、struct 成员、数组元素、比较；多词 `@thorium_reactor`；输出 `81 1 81 1 50 1 50 1 81 1 50 1 81 50 50 50 1 7 1 81 1 81 1 50` |
+| `t370` | **非内联参数传递**：`block_t` / `content_t` 形参与实参的双向转换，`#pragma noinline`；输出 `81 50 81 1 50 1` |
+| `t371` | **content_t 数组**：默认/显式 embedded 初始化列表、数组参数 handle、`static`、以及 `item_t`/`block_t` 的数值数组；输出 `81 50 1 81 50 1 81 81 7 0 81 81` |
+| `t372` | **预处理器 `#ifndef ... #else`**：定义/未定义两种分支、与 `#ifdef` 对照；输出 `1 3 5` |
+| `t373` | **`mindc.h` 在编译器模式下为空**：`#include <mindc.h>` 不声明编辑器别名、不影响内置内容名；输出 `81` |
 
 设计背景见 `docs/PLAN_array_layout.md`。
 

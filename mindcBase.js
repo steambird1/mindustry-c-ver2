@@ -1,4 +1,4 @@
-import { CONTENT_ORDER } from './mindcContent.js';
+import { CONTENT_ORDER, normalizeContentName } from './mindcContent.js';
 
 // 抽象语法树节点类型
 
@@ -876,10 +876,11 @@ export class ASTVisitor extends CompilationPhase {
 
 export class ConstantManager {
 	static categorize(token) {
-		if (objectList.includes(token)) return 'object';
-		else if (liquidList.includes(token)) return 'liquid';
-		else if (unitList.includes(token)) return 'unit';
-		else if (buildingList.includes(token)) return 'building';
+		const key = normalizeContentName(token);
+		if (objectList.includes(key)) return 'object';
+		else if (liquidList.includes(key)) return 'liquid';
+		else if (unitList.includes(key)) return 'unit';
+		else if (buildingList.includes(key)) return 'building';
 		else return 'unknown';
 	}
 }
