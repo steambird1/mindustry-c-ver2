@@ -2007,15 +2007,47 @@ export class MemoryManager {
 	}
 
 	/**
-	 * 
-	 * @param {FunctionRegisterer} funcReg 
+	 * Emit one `__memcpy` helper.
+	 *
+	 * The copy loop itself is the same for every address space; only "how to
+	 * reach the next block" differs:
+	 *
+	 *   ordinary -- slot 1 is a LOCAL link id, follow it with `getlink`;
+	 *   shared   -- slot 1 is a program-level STABLE id, map it back to this
+	 *               processor's building with the shared select chain, and
+	 *               trap (instead of walking off the end) when it is absent;
+	 *   near     -- there is no chain at all: the pointer stays in one
+	 *               building and the copy is a plain `pos + 1`.
+	 *
+	 * Entry operands follow the same rule: ordinary/near helpers are given a
+	 * local id (the caller serialised a building), shared helpers are given a
+	 * stable id. That matches how a shared pointer is stored in memory.
+	 *
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {string} name
+	 * @param {'ordinary'|'near'|'shared'} [srcKind='ordinary']
+	 * @param {'ordinary'|'near'|'shared'} [tgtKind='ordinary']
 	 */
-	outputMemcpyFunction(funcReg, name = '__memcpy', srcNear = false, tgtNear = false) {
+	outputMemcpyFunction(funcReg, name = '__memcpy', srcKind = 'ordinary', tgtKind = 'ordinary') {
+		const srcNear = srcKind === 'near', tgtNear = tgtKind === 'near';
 		const body = new Instruction();
 		const loopBack = InstructionBuilder.jump('{memcpy_loop}', 'always');
 		const endTest = InstructionBuilder.jump('{memcpy_end}', 'lessThanEq', '__remain', 0);
-		body.concat(InstructionBuilder.getlink('__srcblock', '__srcblock'));
-		body.concat(InstructionBuilder.getlink('__tgtblock', '__tgtblock'));
+		/*
+		A shared operand arrives as a stable id and has to become a building
+		before it can be read. A numeric entry for the other two kinds is a
+		local link id (`getlink` turns it into the building). `near` still
+		normalises its entry: its pointer value is serialised to a local id as
+		well, even though it never follows a chain afterwards.
+		*/
+		const entry = (block, kind) => kind === 'shared'
+			? new Instruction([
+				InstructionBuilder.set(`${block}_stable`, block),
+				this.sharedStableIdToBuilding(`${block}_stable`, block)
+			])
+			: InstructionBuilder.getlink(block, block);
+		body.concat(entry('__srcblock', srcKind));
+		body.concat(entry('__tgtblock', tgtKind));
 		body.concat(new InstructionReferrer(loopBack, 'memcpy_loop'));
 		body.concat(endTest);
 		body.concat(InstructionBuilder.read('__tmp', '__srcblock', '__srcpos'));
@@ -2029,24 +2061,44 @@ export class MemoryManager {
 		that is what a `memsp_near` source/destination must not do.
 		*/
 		if (!srcNear) {
-			const srcDone = InstructionBuilder.jump('{memcpy_src_ok}', 'lessThan',
+			const srcDone = InstructionBuilder.jump('{memcpy_src_ok}', 'lessThanEq',
 				'__srcpos', '__srcmax');
 			body.concat(InstructionBuilder.read('__srcmax', '__srcblock', 2));
 			body.concat(InstructionBuilder.op('sub', '__srcmax', '__srcmax', 1));
 			body.concat(srcDone);
 			body.concat(InstructionBuilder.read('__curb', '__srcblock', 1));
-			body.concat(InstructionBuilder.getlink('__srcblock', '__curb'));
+			if (srcKind === 'shared') {
+				const hasNext = InstructionBuilder.jump('{memcpy_src_next}', 'greaterThan',
+					'__curb', 0);
+				body.concat(hasNext);
+				body.concat(InstructionBuilder.set('__error', '"shared pointer out of range"'));
+				body.concat(InstructionBuilder.stop());
+				body.concat(new InstructionReferrer(hasNext, 'memcpy_src_next'));
+				body.concat(this.sharedStableIdToBuilding('__curb', '__srcblock'));
+			} else {
+				body.concat(InstructionBuilder.getlink('__srcblock', '__curb'));
+			}
 			body.concat(InstructionBuilder.set('__srcpos', this.reservedSize));
 			body.concat(new InstructionReferrer(srcDone, 'memcpy_src_ok'));
 		}
 		if (!tgtNear) {
-			const tgtDone = InstructionBuilder.jump('{memcpy_tgt_ok}', 'lessThan',
+			const tgtDone = InstructionBuilder.jump('{memcpy_tgt_ok}', 'lessThanEq',
 				'__tgtpos', '__tgtmax');
 			body.concat(InstructionBuilder.read('__tgtmax', '__tgtblock', 2));
 			body.concat(InstructionBuilder.op('sub', '__tgtmax', '__tgtmax', 1));
 			body.concat(tgtDone);
 			body.concat(InstructionBuilder.read('__curb', '__tgtblock', 1));
-			body.concat(InstructionBuilder.getlink('__tgtblock', '__curb'));
+			if (tgtKind === 'shared') {
+				const hasNext = InstructionBuilder.jump('{memcpy_tgt_next}', 'greaterThan',
+					'__curb', 0);
+				body.concat(hasNext);
+				body.concat(InstructionBuilder.set('__error', '"shared pointer out of range"'));
+				body.concat(InstructionBuilder.stop());
+				body.concat(new InstructionReferrer(hasNext, 'memcpy_tgt_next'));
+				body.concat(this.sharedStableIdToBuilding('__curb', '__tgtblock'));
+			} else {
+				body.concat(InstructionBuilder.getlink('__tgtblock', '__curb'));
+			}
 			body.concat(InstructionBuilder.set('__tgtpos', this.reservedSize));
 			body.concat(new InstructionReferrer(tgtDone, 'memcpy_tgt_ok'));
 		}
@@ -2057,34 +2109,54 @@ export class MemoryManager {
 	}
 
 	/**
-	 * 
-	 * @param {{block: string, pos: string}} target
-	 * @param {{block: string, pos: string}} source
-	 * @param {any} size 
-	 * @param {FunctionRegisterer} funcReg 
-	 * @param {boolean} [srcNear=false]
-	 * @param {boolean} [tgtNear=false]
+	 * The helper name for one pair of address spaces. The ordinary/near names
+	 * are kept exactly as they were (`__memcpyNearFar`, ...) so existing output
+	 * does not change.
+	 *
+	 * @param {'ordinary'|'near'|'shared'} srcKind
+	 * @param {'ordinary'|'near'|'shared'} tgtKind
+	 * @returns {string}
+	 */
+	memcpyHelperName(srcKind, tgtKind) {
+		const suffix = kind => kind === 'near' ? 'Near'
+			: (kind === 'shared' ? 'Shared' : 'Far');
+		if (srcKind === tgtKind && srcKind === 'ordinary') return '__memcpy';
+		return `__memcpy${suffix(srcKind)}${suffix(tgtKind)}`;
+	}
+
+	/**
+	 *
+	 * @param {{block: string, pos: string, prefix?: Instruction}} target
+	 * @param {{block: string, pos: string, prefix?: Instruction}} source
+	 * @param {any} size
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {'ordinary'|'near'|'shared'} [srcKind='ordinary']
+	 * @param {'ordinary'|'near'|'shared'} [tgtKind='ordinary']
 	 * @returns {Instruction}
 	 */
-	outputMemcpyCall(target, source, size, funcReg, srcNear = false, tgtNear = false) {
-		const name = srcNear && tgtNear ? '__memcpyNearNear'
-			: (srcNear ? '__memcpyNearFar' : (tgtNear ? '__memcpyFarNear' : '__memcpy'));
+	outputMemcpyCall(target, source, size, funcReg, srcKind = 'ordinary', tgtKind = 'ordinary') {
+		const name = this.memcpyHelperName(srcKind, tgtKind);
 		if (!funcReg.functionCollection.has(name)) {
-			this.outputMemcpyFunction(funcReg, name, srcNear, tgtNear);
+			this.outputMemcpyFunction(funcReg, name, srcKind, tgtKind);
 		}
 		/*
 		The `memcpy` builtin resolves its pointers (a building-backed one has
 		to hand over its `_id` register); internal copies such as struct
-		assignment still pass the register prefix itself.
+		assignment still pass the register prefix itself. A caller that has to
+		convert a block operand (a shared object's local id -> stable id) can
+		attach the conversion instructions as `prefix`.
 		*/
 		const operand = value => (typeof value === 'string')
 			? { block: `${value}_block`, pos: `${value}_pos` }
 			: value;
 		const src = operand(source), tgt = operand(target);
+		const prefix = new Instruction();
+		if (src.prefix) prefix.concat(src.prefix);
+		if (tgt.prefix) prefix.concat(tgt.prefix);
 		const caller = funcReg.getFunctionCall(name,
 			new Map([["__srcblock", src.block],
 				["__srcpos", src.pos], ["__tgtblock", tgt.block],
 				["__tgtpos", tgt.pos], ["__remain", size]]), this);
-		return caller;
+		return prefix.instructions.length ? new Instruction([prefix, caller]) : caller;
 	}
 }

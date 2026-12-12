@@ -20,7 +20,7 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 370 passed, 0 failed (303 shape assertions, 1662 pragma-invariance runs) |
+| `node ../tools/check.mjs` | 373 passed, 0 failed (308 shape assertions, 1677 pragma-invariance runs) |
 | `node ../tools/negative.mjs` | 165 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
@@ -2521,6 +2521,42 @@ is now a value instead of a convention.
   in the shared cursor would make the ABI depend on whether a program took the
   address of the object. t345 now pins `sdata.__pointer` in a private block.
 
+### 7.57.4 `memcpy` across address spaces
+
+`memcpy` used to assume both operands lived on the ordinary link chain: the
+helper began with `getlink` and, at a block boundary, followed slot 1 with
+another `getlink`. A shared operand stores a program-level stable id there, so
+the copy either landed in the wrong building or resolved to `null`.
+
+- The helper family is now parameterized by how each side reaches its next
+  block: `ordinary` (`getlink` on slot 1), `shared` (map the stable id back to
+  a building, trap with `"shared pointer out of range"` when it is absent), or
+  `near` (no chain at all). Names are `__memcpy`, `__memcpyNearFar`,
+  `__memcpySharedShared`, ...; the pre-existing ordinary/near names are
+  unchanged.
+- Shared operands pass STABLE ids. A building-backed shared pointer is
+  serialized at the call site: a statically known building becomes a constant
+  id, a run-time building uses `buildingToStableId`; a shared pointer already
+  stored in memory already holds the id. A shared OBJECT (`shared struct`,
+  `shared int[]`) stores a local link id in `_block`, so it is converted with
+  `localIdToStableId` first.
+- Mixed copies work in both directions. `s1 = src` where `s1` is shared and
+  `src` private-private uses `__memcpyFarShared`; `p2 = s1` uses
+  `__memcpySharedFar`; the shared half and the private half may cross their
+  own block boundaries independently.
+- Struct assignment reaches the same helpers when both sides are
+  memory-implemented; the t352 pointer-member path still steps each member
+  through the shared walker instead (a register source has no contiguous
+  image).
+- The boundary test exposed a one-cell gap in the old walker condition: after
+  the copy loop incremented `pos`, it wrapped when `pos == capacity - 1`, so
+  the last cell of every block was skipped. The condition is now `<=` (the
+  last valid position still fits; only `pos == capacity` wraps). No test
+  asserted the old instruction text, and t358/t360 pin the fixed edge.
+- t358 checks a shared/shared copy that uses bank2 15 and continues at bank3 4;
+  t359 checks a straddling struct through both mixed and shared helpers; t360
+  checks a shared source and a private destination crossing two chains at once.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the
@@ -2963,5 +2999,5 @@ is now "readable + known length", and writeability is a separate question.
   crossing `(int)p` / int -> shared pointer round trip.
 - Still deferred: shared variants of `__memcpy` and array handles over shared
   storage.
-- Full runners after this change: check 370, negative 165, nomem 18,
+- Full runners after this change: check 373, negative 165, nomem 18,
   loadorder 15 + 2 exempt, layout 8, runall 267/275 (same eight known gaps).

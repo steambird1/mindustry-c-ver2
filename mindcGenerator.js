@@ -31,6 +31,7 @@ import { ensureMemspHelper, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet
 	RegistryStructRet, NamePointerRet, MemoryNamePointerRet,
 	arrayRetOf, selectArrayImplementation, accessCostOf,
 	pointerToValue, valueToPointer, contentTypeOf, SPECIAL_CONTENT_TYPES, fixedBuildingAliasOf, isSharedPointerType, isSharedStorageType, isNameableRegisterStruct, pointerAddressSpaceOf,
+	stableIdOfBlock, buildingToStableId, localIdToStableId,
 	arithmetic, widthOfType, knownContentIdOf, memberTypeOf, InvalidCastException, InfrastructureNotImplementedExpection,
 	ENCODED_OFFSET, ENCODED_RADIX
  } from "./mindcInfrastructure.js";
@@ -2263,7 +2264,11 @@ export class CodeGenerator extends ASTVisitor {
 						InstructionBuilder.set(`${target}_pos`, `${source}_pos`)
 					]));
 				} else {
-					result.concat(this.memory.outputMemcpyCall(target, source, actualType.size, this.functionManagement));
+					const targetOperand = this.memcpyStorageOperand(target, actualType);
+					const sourceOperand = this.memcpyStorageOperand(source, finalSourceType);
+					result.concat(this.memory.outputMemcpyCall(targetOperand, sourceOperand,
+						actualType.size, this.functionManagement,
+						sourceOperand.kind, targetOperand.kind));
 				}
 			} else {
 				throw new InternalGenerationFailure(`Cannot generate copy from ${source} to ${target}`);
@@ -2299,7 +2304,11 @@ export class CodeGenerator extends ASTVisitor {
 		const finalSourceType = sourceType ? sourceType : type;
 		if (type.isPointerImpl()) {
 			if (finalSourceType.isPointerImpl()) {
-				return this.memory.outputMemcpyCall(target, source, type.size, this.functionManagement);
+				const targetOperand = this.memcpyStorageOperand(target, type);
+				const sourceOperand = this.memcpyStorageOperand(source, finalSourceType);
+				return this.memory.outputMemcpyCall(targetOperand, sourceOperand,
+					type.size, this.functionManagement,
+					sourceOperand.kind, targetOperand.kind);
 			} else {
 				let latest = 0;
 				return new Instruction(
@@ -2415,8 +2424,14 @@ export class CodeGenerator extends ASTVisitor {
 			|| sourceValue?.getAttribute?.('isPointer') === true
 			|| sourceTypeInfo?.isPointerImpl?.() === true;
 		if (sourceIsPointer && sourceName) {
-			return this.memory.outputMemcpyCall(pointerName, sourceName,
-				Number(type?.size) || 0, this.functionManagement);
+			const targetOperand = this.memcpyAddressOperand(pointerName,
+				shared ? 'shared' : 'ordinary', blockIsBuilding);
+			const sourceOperand = (sourceValue instanceof PointerRet)
+				? this.memcpyPointerOperand(sourceValue, null)
+				: { block: `${sourceName}_block`, pos: `${sourceName}_pos`, kind: 'ordinary' };
+			return this.memory.outputMemcpyCall(targetOperand, sourceOperand,
+				Number(type?.size) || 0, this.functionManagement,
+				sourceOperand.kind, targetOperand.kind);
 		}
 		const result = new Instruction();
 		this.copyStructMembersToPointer(result, pointerName, sourceValue, type,
@@ -5336,30 +5351,144 @@ export class CodeGenerator extends ASTVisitor {
 
 	/**
 	 * The `(block operand, position register)` pair `memcpy` has to hand its
-	 * helper.
+	 * helper, together with the address space the helper must walk.
 	 *
 	 * A building-backed pointer (`&arr[i]` on a fixed array) keeps the
-	 * BUILDING in `_block`; the helper starts with `getlink`, so handing it
-	 * the building would ask `getlink` for a link index it never had. The
-	 * pointer's own storage name converts it (`bank1` -> `bank1_id`), exactly
-	 * as storing the pointer into memory does.
+	 * BUILDING in `_block`; the ordinary helper starts with `getlink`, so
+	 * handing it the building would ask `getlink` for a link index it never
+	 * had. The pointer's own storage name converts it (`bank1` -> `bank1_id`),
+	 * exactly as storing the pointer into memory does.
+	 *
+	 * A SHARED pointer is serialized as a program-level stable id. A
+	 * building-backed shared pointer becomes a constant when its block is
+	 * statically known, or a run-time `buildingToStableId` conversion
+	 * otherwise; a pointer already stored in shared memory already holds the
+	 * stable id. The shared helper maps it back to this processor's building.
 	 *
 	 * @param {any} value
 	 * @param {ASTNode?} node
-	 * @returns {{block: string, pos: string}}
+	 * @returns {{block: string, pos: string, kind: 'ordinary'|'near'|'shared', prefix?: Instruction}}
 	 */
 	memcpyPointerOperand(value, node) {
-		const type = node?.dataType ?? null;
+		const type = node?.dataType ?? value?.type ?? null;
+		const kind = this.memcpyPointerKind(node, value);
 		const pointer = ExportRet(this.glob, value, type);
 		if (pointer instanceof PointerRet) {
-			return {
-				block: pointer.storageBlockName(),
-				pos: `${pointer.name}_pos`
-			};
+			const pos = `${pointer.name}_pos`;
+			if (kind === 'shared') {
+				if (pointer.blockIsBuilding) {
+					if (pointer.buildingAlias) {
+						const id = stableIdOfBlock(this.glob, pointer.buildingAlias);
+						if (id > 0) return { block: String(id), pos, kind };
+					}
+					const temp = this.getTempSymbol(this.semantic.getTypeInfo('int'));
+					const target = temp.getAssemblySymbol();
+					return {
+						block: target, pos, kind,
+						prefix: buildingToStableId(this.glob,
+							`${pointer.name}_block`, target)
+					};
+				}
+				if (type && ['array', 'struct', 'union'].includes(type.kind)) {
+					return this.memcpyStorageOperand(pointer.name, type);
+				}
+				/*
+				Not building-backed: a shared pointer stored in a slot holds
+				the stable id itself, so it needs no conversion here.
+				*/
+				return { block: `${pointer.name}_block`, pos, kind };
+			}
+			return { block: pointer.storageBlockName(), pos, kind };
 		}
 		const name = value?.instructionReturn ?? value?.name ?? 'null';
-		return { block: `${name}_block`, pos: `${name}_pos` };
+		if (kind === 'shared' && type
+			&& ['array', 'struct', 'union'].includes(type.kind)) {
+			return this.memcpyStorageOperand(name, type);
+		}
+		return { block: `${name}_block`, pos: `${name}_pos`, kind };
 	}
+
+	/**
+	 * The address space of a `memcpy` operand.
+	 *
+	 * `near` is checked first because a near pointer is also a numeric local
+	 * address; its defining property is that it must not follow a chain.
+	 *
+	 * @param {ASTNode?} node
+	 * @param {any} [value]
+	 * @returns {'ordinary'|'near'|'shared'}
+	 */
+	memcpyPointerKind(node, value = null) {
+		if (this.isNearPointerExpression(node, value)) return 'near';
+		const type = node?.dataType ?? value?.type ?? null;
+		if ((value?.sharedAddress === true) || isSharedPointerType(type)
+			|| isSharedStorageType(type)) {
+			return 'shared';
+		}
+		return 'ordinary';
+	}
+
+	/**
+	 * A `memcpy` operand for an OBJECT's storage (a struct or array symbol).
+	 * Its `_block` is a local link id even when the object lives in a shared
+	 * block, so a shared operand has to be converted to a stable id before the
+	 * helper sees it.
+	 *
+	 * @param {string} name
+	 * @param {any} type
+	 * @returns {{block: string, pos: string, kind: 'ordinary'|'shared', prefix?: Instruction}}
+	 */
+	memcpyStorageOperand(name, type) {
+		const kind = isSharedStorageType(type) ? 'shared' : 'ordinary';
+		if (kind !== 'shared') {
+			return { block: `${name}_block`, pos: `${name}_pos`, kind };
+		}
+		const temp = this.getTempSymbol(this.semantic.getTypeInfo('int'));
+		const target = temp.getAssemblySymbol();
+		return {
+			block: target, pos: `${name}_pos`, kind,
+			prefix: localIdToStableId(this.glob, `${name}_block`, target)
+		};
+	}
+
+	/**
+	 * A `memcpy` operand for an address pair that is already in a register
+	 * (`X_block` / `X_pos`) rather than an object's storage.
+	 *
+	 * @param {string} name
+	 * @param {'ordinary'|'near'|'shared'} kind
+	 * @param {boolean} [blockIsBuilding=true]
+	 * @param {string?} [buildingAlias=null]
+	 * @returns {{block: string, pos: string, kind: string, prefix?: Instruction}}
+	 */
+	memcpyAddressOperand(name, kind, blockIsBuilding = true, buildingAlias = null) {
+		const pos = `${name}_pos`;
+		if (kind !== 'shared') {
+			if (!blockIsBuilding) return { block: `${name}_block`, pos, kind };
+			return {
+				block: buildingAlias ? `${buildingAlias}_id` : `${name}_block`,
+				pos, kind
+			};
+		}
+		if (!blockIsBuilding) {
+			/*
+			A shared pointer read from a slot already holds the stable id;
+			there is nothing to convert.
+			*/
+			return { block: `${name}_block`, pos, kind };
+		}
+		if (buildingAlias) {
+			const id = stableIdOfBlock(this.glob, buildingAlias);
+			if (id > 0) return { block: String(id), pos, kind };
+		}
+		const temp = this.getTempSymbol(this.semantic.getTypeInfo('int'));
+		const target = temp.getAssemblySymbol();
+		return {
+			block: target, pos, kind,
+			prefix: buildingToStableId(this.glob, `${name}_block`, target)
+		};
+	}
+
 
 	/**
 	 * 
@@ -5860,8 +5989,10 @@ export class CodeGenerator extends ASTVisitor {
 				const initialized = this.visitInitializerList(list);
 				initialization.concat(initialized);
 				if (!ownsStorage && initialized.instructionReturn && target.size > 0) {
+					const targetOperand = this.memcpyStorageOperand(
+						symbol.getAssemblySymbol(), target);
 					initialization.concat(this.memory.outputMemcpyCall(
-						symbol.getAssemblySymbol(), initialized.instructionReturn,
+						targetOperand, initialized.instructionReturn,
 						target.size, this.functionManagement));
 				}
 			}
@@ -6885,7 +7016,11 @@ export class CodeGenerator extends ASTVisitor {
 				InstructionBuilder.set(`${target}_pos`, `${rret}_pos`)
 			]));
 		} else {
-			result.concat(this.memory.outputMemcpyCall(target, listData.instructionReturn,
+			const targetOperand = (lval instanceof PointerRet && lval.sharedAddress)
+				? this.memcpyPointerOperand(lval, node.left)
+				: this.memcpyStorageOperand(target, node.left.dataType);
+			result.concat(this.memory.outputMemcpyCall(targetOperand,
+				listData.instructionReturn,
 				node.right.dataType.size ?? 0, this.functionManagement));
 		}
 		result.setAttribute('isPointer', true);
@@ -9963,15 +10098,15 @@ export class CodeGenerator extends ASTVisitor {
 				const targetSpace = this.visitAndRead(ast.arguments[0]);
 				const sourceSpace = this.visitAndRead(ast.arguments[1]);
 				const sizeValue = this.visitAndRead(ast.arguments[2]);
+				const targetOperand = this.memcpyPointerOperand(targetSpace, ast.arguments[0]);
+				const sourceOperand = this.memcpyPointerOperand(sourceSpace, ast.arguments[1]);
 				result.concat(targetSpace);
 				result.concat(sourceSpace);
 				result.concat(sizeValue);
 				result.concat(this.memory.outputMemcpyCall(
-					this.memcpyPointerOperand(targetSpace, ast.arguments[0]),
-					this.memcpyPointerOperand(sourceSpace, ast.arguments[1]),
+					targetOperand, sourceOperand,
 					sizeValue.instructionReturn, this.functionManagement,
-					this.isNearPointerExpression(ast.arguments[1], sourceSpace),
-					this.isNearPointerExpression(ast.arguments[0], targetSpace)));
+					sourceOperand.kind, targetOperand.kind));
 				return result;
 			},
 			memsp: ast => this.emitMemspFar(ast),
