@@ -643,12 +643,22 @@ export class Parser {
 
         // [Manually added: inline, 19 Aug]
         let isInline = false;
-        if (this.matchToken(TokenType.INLINE)) {
-            this.consumeToken();
-            isInline = true;
+        /*
+        Declaration specifiers may mix `inline` and qualifiers in any order
+        (`const inline int f()`). `parseTypeQualifiers()` stops at `inline`,
+        so alternate the two readers instead of checking `inline` only first.
+        */
+        let qualifiers = [];
+        while (true) {
+            if (this.matchToken(TokenType.INLINE)) {
+                this.consumeToken();
+                isInline = true;
+                continue;
+            }
+            const more = this.parseTypeQualifiers();
+            if (more.length === 0) break;
+            qualifiers.push(...more);
         }
-
-        const qualifiers = this.parseTypeQualifiers();
         /*
         // 检查基本类型
         const typeTokens = [
@@ -710,6 +720,7 @@ export class Parser {
                 typeNode.setAttribute('location', token.location);
                 typeNode.setAttribute('qualifiers', qualifiers);
 				typeNode.storageClass = storageClass;
+				typeNode.isInline = isInline;
                 
                 // 处理struct/union/enum类型
                 if (token.type === TokenType.STRUCT || token.type === TokenType.UNION) {
@@ -734,6 +745,7 @@ export class Parser {
                 typeNode.setAttribute('location', token.location);
                 typeNode.setAttribute('qualifiers', qualifiers);
 				typeNode.storageClass = storageClass;
+				typeNode.isInline = isInline;
 				if (storageClass === 'auto') {
 					typeNode.setAttribute('isAutoDevice', true);
 				}
@@ -1237,9 +1249,7 @@ export class Parser {
         while (this.matchToken(TokenType.STATIC) || 
                this.matchToken(TokenType.PERSISTENT) ||
                this.matchToken(TokenType.INLINE) || 
-               this.matchToken(TokenType.EXTERN) ||
-               this.matchToken(TokenType.VOLATILE) ||
-               this.matchToken(TokenType.CONST)) {
+               this.matchToken(TokenType.EXTERN)) {
             const token = this.consumeToken();
             if (token.type === TokenType.INLINE) {
                 isInline = true;
@@ -1252,6 +1262,16 @@ export class Parser {
 		
         const returnType = this.parseTypeSpecifier();
         if (!returnType) return null;
+		/*
+		`const` / `volatile` before the return type belong to the TYPE. The
+		loop above used to consume them and drop the qualifier, so
+		`const char *f()` was recorded as `char *f()`; returning a read-only
+		literal then looked like discarding const. `parseTypeSpecifier()`
+		already reads these qualifiers, so only the storage class / inline
+		need the look-ahead loop.
+		*/
+		if (!storageClass && returnType.storageClass) storageClass = returnType.storageClass;
+		if (!isInline && returnType.isInline === true) isInline = true;
 
         // 解析函数名
         const declarator = this.parseDeclarator(false);

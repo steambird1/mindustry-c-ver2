@@ -910,7 +910,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 * @param {any} ast
 	 */
 	collectAddressUses(ast) {
-		/** @type {Map<string, {builtin: number, pointers: Set<string>, other: number}>} */
+		/** @type {Map<string, {builtin: number, pointers: Set<string>, other: number, aggregate: number}>} */
 		const table = new Map();
 		// Symbols live in nested scopes, so resolve by name over the whole tree
 		let allSymbols = null;
@@ -932,7 +932,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (!symbol) return null;
 			const key = symbol.getAssemblySymbol?.() ?? symbol.name ?? null;
 			if (!key) return null;
-			if (!table.has(key)) table.set(key, { builtin: 0, pointers: new Set(), other: 0 });
+			if (!table.has(key)) table.set(key, { builtin: 0, pointers: new Set(), other: 0, aggregate: 0 });
 			return table.get(key);
 		};
 		const isOutputBuiltin = (name, index) => {
@@ -954,7 +954,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 					if (parent && (parent.type === 'FunctionCall' || parent.type === 'BuiltinCall')) {
 						const callee = parent.callee?.name ?? parent.functionName ?? parent.name ?? null;
 						const argIndex = Array.isArray(parent.arguments) ? parent.arguments.indexOf(node) : -1;
-						if (isOutputBuiltin(callee, argIndex)) entry.builtin++;
+						/*
+						`byname(&x)` asks for the NAME, not a real address. Counting
+						it as "other" made the name-pointer analysis see a real
+						address use beside the explicit request and refuse the
+						program.
+						*/
+						if (callee === 'byname') entry.builtin++;
+						else if (isOutputBuiltin(callee, argIndex)) entry.builtin++;
 						else entry.other++;
 					} else if (parent && parent.type === 'VariableDeclarator') {
 						/*
@@ -965,6 +972,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 					} else if (parent && parent.type === 'AssignmentExpression'
 						&& parent.right === node && parent.left?.type === 'Identifier') {
 						entry.pointers.add(parent.left.name);
+					} else if (parent && (parent.type === 'InitializerList'
+						|| (parent.type === 'AssignmentExpression' && parent.right === node))) {
+						/*
+						`struct S s = {7, &x}` / `s.p = &x` stores an ADDRESS into a
+						pointer MEMBER. It is not a pointer variable the name-pointer
+						analysis can decide later, so it always needs a real address.
+						*/
+						entry.aggregate++;
 					} else {
 						entry.other++;
 					}
@@ -1318,7 +1333,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			{ name: 'pow', returnType: 'float', parameters: ['float', 'float']},
 			{ name: 'abs', returnType: 'float', parameters: ['float']},
 			{ name: 'rand', returnType: 'float', parameters: ['float']},
-			{ name: 'memcpy', returnType: 'void', parameters: ['void*', 'void*', 'unsigned']},
+			{ name: 'memcpy', returnType: 'void', parameters: ['void*', 'const void*', 'unsigned']},
 			/*
 			`memsp(bank, addr)` enters a configured memory block: addr 0 is
 			the first usable slot of that block. It is a SINGLE-BLOCK address;
@@ -3673,6 +3688,28 @@ export class SemanticAnalyzer extends ASTVisitor {
 		open.arraySize = NaN;
 		open.size = NaN;
 		return readonly ? this.readonlyArrayType(open) : open;
+	}
+
+	/**
+	 * The type a `?:` expression gives its result.
+	 *
+	 * `isTypeCompatible` is directional: `const int *` accepts `int *`, but
+	 * not the other way round. The conditional must therefore keep the side
+	 * that can accept the other one. A null branch loses to a pointer branch
+	 * so that `cond ? 0 : p` stays a pointer.
+	 *
+	 * @param {TypeInfo?} consequent
+	 * @param {TypeInfo?} alternate
+	 * @returns {TypeInfo?} null when neither side can accept the other
+	 */
+	conditionalCommonType(consequent, alternate) {
+		if (!consequent) return alternate;
+		if (!alternate) return consequent;
+		if (consequent.name === 'null_t') return alternate;
+		if (alternate.name === 'null_t') return consequent;
+		if (this.isTypeCompatible(consequent, alternate)) return consequent;
+		if (this.isTypeCompatible(alternate, consequent)) return alternate;
+		return null;
 	}
 
 	/**
@@ -6435,26 +6472,37 @@ export class SemanticAnalyzer extends ASTVisitor {
 		if (type.isStrictPointerImpl()) return type;
 		this.memoryVariants = this.memoryVariants ?? new Map();
 		/*
-		A struct type has several qualified forms: `struct P` and
-		`shared struct P` share the layout but not the address space. Key the
-		memory copy by the qualifiers as well -- keying by the bare name handed
-		a shared instance the private variant, silently dropping `shared` and
-		placing the object in a private block.
+		A struct type has several qualified forms: `struct S`, `const struct S`
+		and `shared struct S` share a layout but not their address space or
+		constness. Key the memory copy by ALL qualifiers: keying by the bare
+		name handed a const/shared instance the wrong variant, silently dropping
+		`const` (so `p->a` was writable through a `const struct S *p`) or
+		`shared` (so the object landed in a private block).
 		*/
-		const variantKey = () => `${type.name}|${[...(type.qualifiers ?? [])].sort().join(',')}`;
-		const existing = this.memoryVariants.get(variantKey());
-		if (existing) return existing;
+		const variantKey = `${type.name}|${[...(type.qualifiers ?? [])].sort().join(',')}`;
+		const existing = this.memoryVariants.get(variantKey);
+		if (existing) {
+			/*
+			A pointer declared AFTER the variant was created copies its pointee
+			from the struct table, which still names the register type. Retarget
+			again on every lookup so that no later pointer is left believing the
+			struct has a register representation -- `*p` and `*q` would otherwise
+			disagree about the same struct.
+			*/
+			this.retargetPointersTo(type.name, existing, type.qualifiers);
+			return existing;
+		}
 		const copy = type.duplicate();
 		copy.forceMemoryImpl = true;
-		this.memoryVariants.set(variantKey(), copy);
+		this.memoryVariants.set(variantKey, copy);
 		/*
 		Every pointer to this struct must now see the memory copy: a pointer can
 		only ever point at an instance that has an address, and those are exactly
-		the ones using the copy. Only pointers carrying the same qualifiers are
-		retargeted: a private pointer must not be moved onto the shared copy
-		(or the other way round).
+		the ones using the copy. Only pointers with the SAME qualifiers are
+		retargeted: a private pointer must not be moved onto the shared copy,
+		and a writable pointer must not be moved onto the const copy.
 		*/
-		this.retargetPointersTo(type.name, copy);
+		this.retargetPointersTo(type.name, copy, type.qualifiers);
 		return copy;
 	}
 
@@ -6464,13 +6512,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 *
 	 * @param {string} structName
 	 * @param {TypeInfo} variant
+	 * @param {string[]} [qualifiers] Qualifiers of the pointee being retargeted
 	 * @returns {void}
 	 */
-	retargetPointersTo(structName, variant) {
+	retargetPointersTo(structName, variant, qualifiers = variant?.qualifiers ?? []) {
+		const wanted = [...(qualifiers ?? [])].sort();
 		const sameQualifiers = candidate => {
-			const left = [...(candidate?.qualifiers ?? [])].sort();
-			const right = [...(variant?.qualifiers ?? [])].sort();
-			return left.length === right.length && left.every((q, i) => q === right[i]);
+			const got = [...(candidate?.qualifiers ?? [])].sort();
+			return got.length === wanted.length && got.every((q, i) => q === wanted[i]);
 		};
 		const fixType = type => {
 			if (!type || !type.isTypeInfo) return;
@@ -7355,6 +7404,28 @@ export class SemanticAnalyzer extends ASTVisitor {
     }
 
     /**
+     * A COPY of `type` with `const` added at the object it describes.
+     *
+     * `const` on a struct/union object qualifies every member accessed
+     * through it. For an array it qualifies the elements, recursively, so
+     * `const struct S { int a[2][3]; }` makes `s.a[i][j]` a const int.
+     * A pointer member is itself the const object (`int *const`), while its
+     * pointee stays writable -- exactly what C says.
+     *
+     * @param {TypeInfo} type
+     * @returns {TypeInfo}
+     */
+    constQualifiedType(type) {
+        if (!type) return type;
+        const copy = type.duplicate();
+        copy.qualifiers = [...new Set([...(copy.qualifiers ?? []), 'const'])];
+        if (type.kind === 'array' && type.pointerTo) {
+            copy.pointerTo = this.constQualifiedType(type.pointerTo);
+        }
+        return copy;
+    }
+
+    /**
      * Make an existing handle symbol read-only in place (also for a handle
      * whose type was declared earlier by an assignment or a conditional).
      *
@@ -8145,7 +8216,18 @@ export class SemanticAnalyzer extends ASTVisitor {
 		}
 		
 		// 记录成员信息
-		node.dataType = memberInfo.type;	// Reserve 'volatile' if necessary
+		/*
+		`const` belongs to the OBJECT, so every member reached through a
+		const struct/union is const too. Without this, `p->a = 1` and
+		`p->arr[0] = 1` wrote through a `const struct S *p`. The member's
+		declared type is shared with the struct definition, so qualify a
+		copy: the definition itself must stay writable for other instances.
+		*/
+		let memberType = memberInfo.type;
+		if (targetType.isConst?.() === true) {
+			memberType = this.constQualifiedType(memberType);
+		}
+		node.dataType = memberType;	// Reserve 'volatile' if necessary
 		node.memberInfo = memberInfo;
 		
 		// 设置节点属性，便于代码生成阶段使用
@@ -11048,6 +11130,58 @@ export class SemanticAnalyzer extends ASTVisitor {
 			case 'veccpy':
 				this.checkVecCpy(node);
 				break;
+
+			/*
+			`memcpy` is a builtin, so it does not go through the ordinary
+			function-call argument check. Its first operand is written through
+			and its second is only read: check the two directions here, or a
+			`const` destination would still be accepted.
+			*/
+			case 'memcpy': {
+				const expected = ['void*', 'const void*', 'unsigned'];
+				if (node.arguments.length !== expected.length) {
+					this.addError(
+						`Function 'memcpy' expects ${expected.length} arguments, but ${node.arguments.length} were provided`,
+						node.location);
+					break;
+				}
+				for (let index = 0; index < 2; index += 1) {
+					let arg = node.arguments[index];
+					/*
+					A string literal is a `string_t` value until a pointer type
+					asks for its character storage. `memcpy` copies cells, so
+					materialise the literal as a read-only char array just as a
+					`const char*` parameter would.
+					*/
+					if (index === 1 && arg?.type === 'StringLiteral') {
+						const want = this.getTypeInfo('const char*');
+						const reference = this.coerceStringLiteralToCharPointer(arg, want, node);
+						node.arguments[index] = reference;
+						this.visit(reference, { givenType: want, givenTypeUnsure: true });
+						arg = reference;
+					}
+					const argType = this.getExpressionType(arg);
+					/*
+					`memcpy` is a raw cell copy: its helper family already
+					chooses the private, near or shared chain per operand, so
+					an address-space difference is not a reason to refuse it.
+					`void*` accepts any pointer/array; the const direction is
+					still checked (a const source may be read, a const
+					destination may not be written).
+					*/
+					const expectedType = this.getTypeInfo(expected[index]);
+					const pointerLike = !!argType
+						&& (argType.kind === 'pointer' || argType.kind === 'array');
+					if (argType && (!pointerLike
+						|| !this.isConstConversionSafe(expectedType, argType))) {
+						this.addError(
+							`Argument ${index + 1} of 'memcpy' expects '${expected[index]}', but got '${argType}'`,
+							arg.location,
+							{ code: 'E_SEMANTIC_ARGUMENT_TYPE' });
+					}
+				}
+				break;
+			}
 				
 			default:
 				// I don't actually know what this is for...
@@ -11099,7 +11233,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 		this.visit(node.alternate);
 		const consequentType = this.getExpressionType(node.consequent);
 		const alternateType = this.getExpressionType(node.alternate);
-		if (!this.isTypeCompatible(consequentType, alternateType)) {
+		/*
+		`isTypeCompatible` is directional, so try both ways: `int *` and
+		`const int *` are a valid conditional pair, and the result has to be
+		the const side. Keeping just `consequentType` made `cond ? intPtr :
+		constPtr` leave the read-only view behind and reject the reverse order.
+		*/
+		const commonType = this.conditionalCommonType(consequentType, alternateType);
+		if (!commonType) {
 			this.addError(`Conditional expression must return the same type`, node.consequent.location);
 		}
 		/*
@@ -11113,7 +11254,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			node.setAttribute('isRuntimeHandle', true);
 			node.dataType = this.conditionalArrayType(consequentType, alternateType);
 		} else {
-			node.dataType = consequentType;
+			node.dataType = commonType ?? consequentType;
 		}
 	}
 
@@ -11687,6 +11828,74 @@ export class SemanticAnalyzer extends ASTVisitor {
 		return this.typeToString(sourceType) == this.typeToString(targetType);
 	}
 
+	/**
+	 * Whether converting `source` to `target` keeps every pointed-to `const`.
+	 *
+	 * C's qualification rule is directional and per level:
+	 *
+	 *   int*        -> const int*          allowed (const is added)
+	 *   const int*  -> int*                refused (const would be lost)
+	 *   int**       -> int* const*         allowed (first pointee adds const)
+	 *   int**       -> const int**         refused (second level adds const)
+	 *   const int** -> int**               refused (second level loses const)
+	 *
+	 * The pointer OBJECT's own qualifiers are not part of this check: a
+	 * `int *const` value can be copied into an `int *` variable. Only the
+	 * pointee chain is compared, starting at the first pointee. C (unlike
+	 * C++ multi-level conversion) allows adding a qualifier only at that
+	 * first pointee level; deeper levels must match exactly.
+	 *
+	 * @param {TypeInfo?} target
+	 * @param {TypeInfo?} source
+	 * @returns {boolean}
+	 */
+	isConstConversionSafe(target, source) {
+		const pointerLike = type =>
+			!!type && type.isTypeInfo === true
+			&& (type.kind === 'pointer' || type.kind === 'array')
+			&& !!type.pointerTo;
+		if (!pointerLike(target) || !pointerLike(source)) return true;
+
+		let targetLevel = target;
+		let sourceLevel = source;
+		let level = 0;
+		let targetInheritedConst = false;
+		let sourceInheritedConst = false;
+		while (pointerLike(targetLevel) && pointerLike(sourceLevel)) {
+			const targetParent = targetLevel;
+			const sourceParent = sourceLevel;
+			targetLevel = targetLevel.pointerTo;
+			sourceLevel = sourceLevel.pointerTo;
+			level += 1;
+
+			/*
+			An array's `const` qualifies its ELEMENTS, so carry it down to the
+			next level. A pointer's `const` qualifies the pointer object only;
+			it must not leak into the pointee.
+			*/
+			const targetConst = targetInheritedConst
+				|| (targetParent.kind === 'array'
+					&& (targetParent.qualifiers ?? []).includes('const'))
+				|| (targetLevel?.qualifiers ?? []).includes('const');
+			const sourceConst = sourceInheritedConst
+				|| (sourceParent.kind === 'array'
+					&& (sourceParent.qualifiers ?? []).includes('const'))
+				|| (sourceLevel?.qualifiers ?? []).includes('const');
+
+			if (level === 1) {
+				// The first pointee may gain const, but may never lose it.
+				if (sourceConst && !targetConst) return false;
+			} else if (targetConst !== sourceConst) {
+				// Deeper levels are part of the pointer's own type: exact.
+				return false;
+			}
+
+			targetInheritedConst = targetLevel?.kind === 'array' ? targetConst : false;
+			sourceInheritedConst = sourceLevel?.kind === 'array' ? sourceConst : false;
+		}
+		return true;
+	}
+
     // 修改类型兼容性检查以支持指针和结构体
 	/**
 	 * 
@@ -11723,13 +11932,26 @@ export class SemanticAnalyzer extends ASTVisitor {
 		*/
 		if (!targetType || !sourceType) return false;
 
+		/*
+		`const` inside a pointed-to type is not a property of the value being
+		copied: dropping it would hand the callee a writable view of read-only
+		storage. Check the whole pointer chain before the top-level qualifier
+		normalisation below, which only exists for value-level qualifiers.
+		*/
+		if (!this.isConstConversionSafe(targetType, sourceType)) return false;
+
 		targetType = targetType.duplicate();
 		sourceType = sourceType.duplicate();
         
 		// Remove auto and volatile qualifier for both sides:
 		const ignoredQualifiers = ['auto', 'volatile', 'static', 'persistent', 'extern', 'near', 'restrict'];
+		/*
+		Only the TOP-LEVEL const is a value-level qualifier: `const int x`
+		can be copied into an `int`, and a `const` pointer object can be
+		copied by value. Pointee constness was already checked above.
+		*/
 		sourceType.qualifiers = sourceType.qualifiers.filter(
-			item => (!ignoredQualifiers.includes(item) && (sourceType.isStrictPointerImpl() || item !== 'const')) );	// 'const' of source does not matter
+			item => (!ignoredQualifiers.includes(item) && (sourceType.isStrictPointerImpl() || item !== 'const')) );
 		targetType.qualifiers = targetType.qualifiers.filter(
 			item => (!ignoredQualifiers.includes(item) && item !== 'const'));
 

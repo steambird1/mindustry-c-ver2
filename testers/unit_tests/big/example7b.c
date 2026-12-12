@@ -98,7 +98,7 @@ bool isApproaching(int x, int y, float r) {
 // Returning of direction: 1 - vault to core, 0 - core to vault
 void considerOperation(item_t *selection, int *direction) {
     const bool balancing = (volatile bool)sensor(switch2, @enabled);
-    near item_t *it = deployObjects;
+    const near item_t *it = deployObjects;
     int i;
     // Small number means that core has more
     int minImbal = inf, maxImbal = -inf;

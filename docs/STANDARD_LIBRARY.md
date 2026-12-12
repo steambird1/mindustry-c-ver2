@@ -138,7 +138,7 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 
 | 签名 | 说明 |
 |---|---|
-| `void memcpy(void *dst, void *src, unsigned size)` | 复制 `size` 个内存单元（内建）。near/far 指针会自动选择对应的循环。 |
+| `void memcpy(void *dst, const void *src, unsigned size)` | 复制 `size` 个内存单元（内建）。near/far 指针会自动选择对应的循环。 |
 | `void *memsp(device bank, int address)` | 进入编译器配置的**扁平内存空间**：`address = 0` 是 `bank` 的第一个可用槽（slot 4），越过块尾后继续到后面的配置块。只接受配置过的 memory block。 |
 | `void *memsp_near(device cell, int pos)` | 指向**单个已链接建筑**的原始槽位 `pos`。它返回 near 指针：`p[i]`/`p++` 只做 `pos + i`，不会跨块。 |
 

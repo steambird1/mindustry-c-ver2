@@ -1516,7 +1516,7 @@ export class BasicRet extends VariableRet {
 		const generator = this.glob?.generator ?? null;
 		const table = generator?.semantic?.addressUseTable ?? null;
 		const uses = table?.get(symbol.getAssemblySymbol?.() ?? symbol.name) ?? null;
-		if (!uses || uses.other !== 0) return false;
+		if (!uses || uses.other !== 0 || uses.aggregate !== 0) return false;
 		if (uses.builtin > 0 && uses.pointers.size === 0) return true;
 		if (uses.pointers.size === 0) return false;
 		/*
@@ -2239,6 +2239,30 @@ export class MemoryRefRet extends VariableRet {
 	get() {
 		const glob = this.glob;
 		const width = this.width;
+		/*
+		A struct/union in memory IS its address: reading it must hand back
+		that address, never the words stored there. `(*p).m` asks this Ret
+		for the aggregate and then steps to a member; a `referenceRead` of
+		two words first made the struct's leading members masquerade as a
+		pointer, so the member was read from the wrong place.
+		*/
+		if (this.type && (this.type.kind === 'struct' || this.type.kind === 'union')) {
+			if (this.fixedLocation) {
+				// A compile-time constant address has to be materialized first.
+				const target = glob.tmp(this.type, 'pointer');
+				const result = new RefPointerRet(glob,
+					[this.instructions,
+						this.fixedLocation.getAssignmentInstruction(target)],
+					target, this.type, true, null, false);
+				result.setAttribute('isNearPointer', this.isNear === true);
+				return result;
+			}
+			const result = new RefPointerRet(glob, this.instructions, this.name,
+				this.type, this.temporary, this.buildingAlias ?? null,
+				this.blockIsBuilding === true);
+			result.setAttribute('isNearPointer', this.isNear === true);
+			return result;
+		}
 		if (isSharedPointerType(this.type)) {
 			/*
 			The slot stores a portable stable id. Read the two cells first,
