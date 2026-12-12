@@ -20,8 +20,8 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 374 passed, 0 failed (309 shape assertions, 1682 pragma-invariance runs) |
-| `node ../tools/negative.mjs` | 166 passed, 0 failed |
+| `node ../tools/check.mjs` | 376 passed, 0 failed (309 shape assertions, 1692 pragma-invariance runs) |
+| `node ../tools/negative.mjs` | 168 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
 | `node ../tools/layout.mjs` | 8 passed, 0 failed |
@@ -2577,6 +2577,28 @@ helper body is built once for the array, so it has to walk the right chain.
   instructions. Fixed shared arrays (`shared int a[16]`) are unaffected; only
   the open/handle form is rejected. `shared_array_handle_storage.c` covers it.
 
+### 7.57.6 Shared `auto` members, recursively
+
+`auto` makes a struct a pattern: an instance decides each member's
+representation. A shared instance always means "shared pointer" for every
+`auto` member, but the first pass only found a symbol whose OWN type was the
+template.
+
+- `sharedSpecializeType` walks the object type: arrays recurse into their
+  element, structs/unions into their members. A nested template struct is
+  replaced by its shared variant, and the containing struct keeps the new
+  member type. Pointers are left alone: their target address space belongs to
+  the pointer type, not to the containing object.
+- `shared struct Node arr[2]` and a non-template `Outer { Inner inner; }`
+  (where `Inner` is the template) now resolve instead of failing with
+  "an 'auto' pointer member ... has no decided address space yet". t362 and
+  t363 cover the array and nested cases.
+- Function-pointer signatures that name a template struct are still refused
+  (`shared_auto_function_pointer.c`): a pointer carries only a line number.
+  An `auto` parameter is still refused under `#pragma overload(none)`
+  (`auto_parameter_without_overload.c`); the overload path itself is
+  unchanged.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the
@@ -3019,5 +3041,5 @@ is now "readable + known length", and writeability is a separate question.
   crossing `(int)p` / int -> shared pointer round trip.
 - Still deferred: shared variants of `__memcpy` and array handles over shared
   storage.
-- Full runners after this change: check 374, negative 166, nomem 18,
+- Full runners after this change: check 376, negative 168, nomem 18,
   loadorder 15 + 2 exempt, layout 8, runall 267/275 (same eight known gaps).

@@ -5969,12 +5969,17 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 * @param {string[]} reps one per template member: 'name' or 'memory'
 	 * @returns {TypeInfo}
 	 */
-	structVariantOf(type, reps) {
-		const signature = reps.join('|');
-		this.structVariants = this.structVariants ?? new Map();
-		const key = `${type.name}|${signature}`;
-		const existing = this.structVariants.get(key);
-		if (existing) return existing;
+	/**
+	 * Duplicate a struct/union type together with its members.
+	 *
+	 * `TypeInfo.duplicate()` shares the `members` array, so a variant must copy
+	 * each member before changing a member type -- otherwise the pattern (and
+	 * every other variant) sees the change.
+	 *
+	 * @param {TypeInfo} type
+	 * @returns {TypeInfo}
+	 */
+	duplicateStructType(type) {
 		const copy = type.duplicate();
 		copy.members = (type.members ?? []).map(m => {
 			const cm = new MemberInfo(m.name, m.type?.duplicate?.() ?? m.type, m.offset, m.bitField);
@@ -5989,6 +5994,16 @@ export class SemanticAnalyzer extends ASTVisitor {
 		});
 		copy.bitfieldStorages = (type.bitfieldStorages ?? []).map(s =>
 			copy.members.find(m => m.name === s.name) ?? s);
+		return copy;
+	}
+
+	structVariantOf(type, reps) {
+		const signature = reps.join('|');
+		this.structVariants = this.structVariants ?? new Map();
+		const key = `${type.name}|${signature}`;
+		const existing = this.structVariants.get(key);
+		if (existing) return existing;
+		const copy = this.duplicateStructType(type);
 		const names = type.templateMembers ?? [];
 		names.forEach((memberName, i) => {
 			const m = copy.members.find(x => x.name === memberName);
@@ -6023,6 +6038,58 @@ export class SemanticAnalyzer extends ASTVisitor {
 		copy.variantSignature = signature;
 		this.structVariants.set(key, copy);
 		return copy;
+	}
+
+	/**
+	 * Resolve every template struct reachable from a SHARED object's type.
+	 *
+	 * `visitSharedScopes` used to look only at a symbol whose own type was a
+	 * template. A shared array of a template struct, or a non-template struct
+	 * with a template member, kept its `auto` members undecided and was
+	 * rejected. This walks the type graph: arrays recurse into their element,
+	 * structs/unions into their members. A template becomes a variant whose
+	 * pointer members all point at shared memory. Pointers themselves are left
+	 * alone -- their target's address space is part of the pointer type, not
+	 * of the containing object.
+	 *
+	 * @param {TypeInfo} type
+	 * @param {Set<TypeInfo>} [seen]
+	 * @returns {TypeInfo}
+	 */
+	sharedSpecializeType(type, seen = new Set()) {
+		if (!type || type.isTypeInfo !== true || seen.has(type)) return type;
+		seen.add(type);
+		if (type.kind === 'array') {
+			const element = this.sharedSpecializeType(type.pointerTo, seen);
+			if (element === type.pointerTo) return type;
+			const copy = type.duplicate();
+			copy.pointerTo = element;
+			return copy;
+		}
+		if (type.kind === 'pointer') return type;
+		if (type.kind !== 'struct' && type.kind !== 'union') return type;
+		const canonical = this.canonicalStructType(type);
+		if (!canonical) return type;
+		let base = type;
+		if (canonical.isTemplate === true) {
+			const names = canonical.templateMembers ?? [];
+			base = this.structVariantOf(canonical, names.map(() => 'shared'));
+			if ((type.qualifiers ?? []).length) {
+				base = base.duplicate();
+				base.qualifiers = [...new Set([
+					...(base.qualifiers ?? []), ...(type.qualifiers ?? [])
+				])];
+			}
+		}
+		let copy = null;
+		for (const member of base.members ?? []) {
+			const next = this.sharedSpecializeType(member.type, seen);
+			if (next === member.type) continue;
+			if (!copy) copy = this.duplicateStructType(base);
+			const target = copy.members.find(m => m.name === member.name);
+			if (target) target.type = next;
+		}
+		return copy ?? base;
 	}
 
 	/** The representation a struct member is given by this assignment. */
@@ -6151,11 +6218,19 @@ export class SemanticAnalyzer extends ASTVisitor {
 		const visitSharedScopes = scope => {
 			scope?.symbols?.forEach(symbol => {
 				if (symbol.isSharedStorage !== true) return;
-				const type = this.canonicalStructType(symbol.myType?.() ?? null);
-				if (!type?.isTemplate) return;
-				const names = type.templateMembers ?? [];
-				if (!names.length) return;
-				applyVariant(symbol, symbol.name, names.map(() => 'shared'), type);
+				const declared = symbol.myType?.() ?? null;
+				const variant = this.sharedSpecializeType(declared);
+				if (!variant || variant === declared) return;
+				if (symbol.type && typeof symbol.type === 'object' && symbol.type.type) {
+					symbol.type.type = variant;
+				} else {
+					symbol.type = variant;
+				}
+				symbol.structVariant = variant;
+				if (['struct', 'union'].includes(variant.kind)) {
+					symbol.templateRepSignature = (variant.variantSignature ?? 'shared');
+					this.refreshMemberFlags(ast, symbol.name, variant);
+				}
 				applied.add(symbol.name);
 			});
 			scope?.children?.forEach(visitSharedScopes);
