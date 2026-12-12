@@ -2030,6 +2030,15 @@ export class MemoryManager {
 	 */
 	outputMemcpyFunction(funcReg, name = '__memcpy', srcKind = 'ordinary', tgtKind = 'ordinary') {
 		const srcNear = srcKind === 'near', tgtNear = tgtKind === 'near';
+		/*
+		The last-cell condition below is a one-token fix, but ordinary/ordinary
+		copies have emitted the old form for a long time and their output is
+		kept byte-identical. A copy that touches shared memory is new, and both
+		halves use the fixed boundary so a mixed copy cannot skip a cell on
+		either chain.
+		*/
+		const fixedBoundary = srcKind === 'shared' || tgtKind === 'shared';
+		const boundaryCondition = fixedBoundary ? 'lessThanEq' : 'lessThan';
 		const body = new Instruction();
 		const loopBack = InstructionBuilder.jump('{memcpy_loop}', 'always');
 		const endTest = InstructionBuilder.jump('{memcpy_end}', 'lessThanEq', '__remain', 0);
@@ -2061,7 +2070,7 @@ export class MemoryManager {
 		that is what a `memsp_near` source/destination must not do.
 		*/
 		if (!srcNear) {
-			const srcDone = InstructionBuilder.jump('{memcpy_src_ok}', 'lessThanEq',
+			const srcDone = InstructionBuilder.jump('{memcpy_src_ok}', boundaryCondition,
 				'__srcpos', '__srcmax');
 			body.concat(InstructionBuilder.read('__srcmax', '__srcblock', 2));
 			body.concat(InstructionBuilder.op('sub', '__srcmax', '__srcmax', 1));
@@ -2082,7 +2091,7 @@ export class MemoryManager {
 			body.concat(new InstructionReferrer(srcDone, 'memcpy_src_ok'));
 		}
 		if (!tgtNear) {
-			const tgtDone = InstructionBuilder.jump('{memcpy_tgt_ok}', 'lessThanEq',
+			const tgtDone = InstructionBuilder.jump('{memcpy_tgt_ok}', boundaryCondition,
 				'__tgtpos', '__tgtmax');
 			body.concat(InstructionBuilder.read('__tgtmax', '__tgtblock', 2));
 			body.concat(InstructionBuilder.op('sub', '__tgtmax', '__tgtmax', 1));

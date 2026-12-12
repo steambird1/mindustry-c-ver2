@@ -2550,9 +2550,10 @@ the copy either landed in the wrong building or resolved to `null`.
   image).
 - The boundary test exposed a one-cell gap in the old walker condition: after
   the copy loop incremented `pos`, it wrapped when `pos == capacity - 1`, so
-  the last cell of every block was skipped. The condition is now `<=` (the
-  last valid position still fits; only `pos == capacity` wraps). No test
-  asserted the old instruction text, and t358/t360 pin the fixed edge.
+  the last cell of every block was skipped. A copy that touches shared memory
+  now uses `<=` (the last valid position still fits; only `pos == capacity`
+  wraps). Ordinary/ordinary copies keep the old `lessThan` form byte for byte;
+  t358/t360 pin the fixed edge on the new paths.
 - t358 checks a shared/shared copy that uses bank2 15 and continues at bank3 4;
   t359 checks a straddling struct through both mixed and shared helpers; t360
   checks a shared source and a private destination crossing two chains at once.
