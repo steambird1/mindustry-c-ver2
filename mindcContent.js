@@ -213,6 +213,20 @@ export class ContentIdTable {
 	}
 
 	/**
+	 * Every category a name belongs to.
+	 *
+	 * A normal content name is unique, but `#pragma id(...)` may declare the
+	 * same name in two categories. The caller can then see that the name is
+	 * ambiguous instead of silently picking the first table.
+	 *
+	 * @param {string} name
+	 * @returns {string[]}
+	 */
+	categoriesOf(name) {
+		return CONTENT_CATEGORIES.filter(cat => this.idOf(cat, name) !== undefined);
+	}
+
+	/**
 	 * @param {string} name
 	 * @returns {string?} the category the name belongs to
 	 */

@@ -343,6 +343,7 @@ int enc[4] = array("encoded", {1, 2, 3, 4});
 - memory 布局的 struct 数组初始化按成员布局写入：位域成员打包进共享存储 cell，`byname` 指针成员只写目标名字，省略成员补零；标量成员外多余的 `{}` 会被展开。
 - `content_t` 元素是**句柄**，不是数字：memory 单元和 encoded 表都只能保存数值影子，因此不能放 `content_t`。没有显式 `array(...)` 时，`content_t` 数组自动使用 `embedded_divided`；显式 `traditional`/`encoded`、以及 `volatile`/`shared` 强制 memory 的声明会被拒绝。初始化列表在 embedded 数组中保留句柄本身。
 - `item_t` / `liquid_t` / `unit_t` / `block_t` 元素是数字 id，可以正常放进 memory 和 encoded 数组；它们与 `content_t` 的赋值、cast、参数、返回值、比较和数组元素访问都会自动转换。
+- 具体的 id 类型带类别：`item_t` 只能接 item 内容，`block_t` 只能接 block 内容。已知的 `@name` 在检查阶段携带自己的类别（`@copper` 是 item，`@router` 是 block），所以 `block_t b = @copper;`、`block_t f() { return @copper; }`、`block_t a[1] = {@copper};` 都会被拒绝。`content_t` 是没有固定类别的动态句柄（`lookup`、`sensor` 的返回值就是它），仍可转换成任意具体类型；显式 cast（如 `(block_t)@copper`）仍是程序员负责的逃生口。
 
 ### 7.3 开放数组与句柄
 
@@ -571,6 +572,19 @@ remote int *p = remote(processor1, qq);      // 指针本身在对端
 `#pragma id` 的任何覆盖都会让 `lookup` 表不再保证和目标内容一致，因此编译器会关闭基于 lookup 的数组选择；跨处理器时尤其要注意。
 
 `#pragma optimize(switch_table)` 的默认启发式：至少 8 个 case、v150+、`range <= 256` 且 `range <= 2*cases+8`；更多细节见 `docs/OPEN_WORK.md` §7.13/§7.14。
+
+`switch` 的判别值可以是一般的整数类型，也可以是 `item_t` / `liquid_t` / `unit_t` / `block_t`（它们就是内容 id）。case 里的内容常量会按数字上下文转成 id：
+
+```c
+block_t b = @thorium_reactor;
+switch (b) {
+    case @thorium_reactor: ...   // 81
+    case @router: ...            // 50
+    case (int)@conveyor: ...     // 41
+}
+```
+
+判别值类别已知时，case 也必须属于同一类别；`block_t` 的 switch 里写 `case @copper` 会被拒绝，因为 item 和 block 的 id 分母不同。`content_t` 本身是句柄，不能直接作为判别值：写 `switch ((int)c)`，或改用具体内容类型。
 
 ---
 

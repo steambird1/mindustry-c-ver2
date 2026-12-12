@@ -13,8 +13,8 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **386 passed, 0 failed**（310 shape assertions, 1732 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
-| `node ..\tools\negative.mjs` | `negative/` | **183 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
+| `node ..\tools\check.mjs` | `check/` | **388 passed, 0 failed**（310 shape assertions, 1742 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\negative.mjs` | `negative/` | **191 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **15 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
 | `node ..\tools\layout.mjs` | `layout/` | **8 passed, 0 failed** | 编译两个程序，比对共享内存 manifest 的指纹；也可 `--check a.c b.c` |
@@ -82,13 +82,13 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 ## 目录地图
 
-`testers/unit_tests/` 下共 **894 个 `.c`，全部有 runner**（386 + 16 + 183 + 18 + 275 + 8 + 8 = 894；最后两项是 `layout/` 和 `layout/peers/`）：
+`testers/unit_tests/` 下共 **904 个 `.c`，全部有 runner**（388 + 16 + 191 + 18 + 275 + 8 + 8 = 904；最后两项是 `layout/` 和 `layout/peers/`）：
 
 | 目录 | 文件数 | 谁来跑 |
 |---|---|---|
-| `check/` | 386 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
+| `check/` | 388 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
 | `t/` | 98 | `runall.mjs`（早期按主题分的用例，`2dc683e` 起纳入） |
-| `negative/` | 183 | `negative.mjs` |
+| `negative/` | 191 | `negative.mjs` |
 | `suite/` | 50 | `runall.mjs` |
 | `mem/` | 25 | `runall.mjs` |
 | `tests/` | 25 | `runall.mjs`（另有手工的 `batch.mjs [baseline]`） |
@@ -317,6 +317,8 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 | `t371` | **content_t 数组**：默认/显式 embedded 初始化列表、数组参数 handle、`static`、以及 `item_t`/`block_t` 的数值数组；输出 `81 50 1 81 50 1 81 81 7 0 81 81` |
 | `t372` | **预处理器 `#ifndef ... #else`**：定义/未定义两种分支、与 `#ifdef` 对照；输出 `1 3 5` |
 | `t373` | **`mindc.h` 在编译器模式下为空**：`#include <mindc.h>` 不声明编辑器别名、不影响内置内容名；输出 `81` |
+| `t374` | **内容类型 switch**：`block_t`/`item_t`/`liquid_t`/`unit_t` 判别值、`@thorium_reactor` 多词名、`(int)@conveyor` cast case、`default`、运行时 `lookup` id；输出 `1 2 3 0 10 11 19 20 21 29 30 31 39 1` |
+| `t375` | **内容 switch 与 `#pragma id`**：case 常量跟随覆盖后的 id（`@thorium_reactor`=75、自定义 `@my_block`=300）；输出 `75 300 1 2 0` |
 
 设计背景见 `docs/PLAN_array_layout.md`。
 
@@ -351,6 +353,14 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 五条 `switch_*` negative 用例（§7.10）断言：重复 case、非常量 case、重复 default、
 float discriminant，以及 switch 内没有外层 loop 的 `continue`。
+
+内容类型收紧（§7.70）另有一组 negative：`content_assign_category_refused.c`
+（`block_t = item` / `item_t = block`）、`content_argument_category_refused.c`、
+`content_return_category_refused.c`、`content_initializer_category_refused.c`
+（数组元素与 struct 成员）、`content_compare_category_refused.c`，以及
+`switch_content_handle_refused.c`（`content_t` 判别值）、
+`switch_case_category_refused.c`（block switch 里的 item case）和
+`switch_case_unknown_content_refused.c`（未知内容常量）。
 
 `negative/` 目前没有 `KNOWN-GAP`。
 

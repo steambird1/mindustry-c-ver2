@@ -3294,7 +3294,7 @@ export class SemanticAnalyzer extends ASTVisitor {
                         && (this.sliceOfArrayExpression(declarator.initializer, initType)
                             || this.isSliceConditional(declarator.initializer)))) {
                     this.addError(
-                        `Cannot initialize '${this.typeToString(finalType)}' with '${this.typeToString(initType)}'`,
+                        `Cannot initialize '${this.diagnosticTypeName(finalType)}' with '${this.diagnosticTypeName(initType)}'`,
                         declarator.initializer.location
                     );
 				}
@@ -3722,6 +3722,21 @@ export class SemanticAnalyzer extends ASTVisitor {
 		if (!alternate) return consequent;
 		if (consequent.name === 'null_t') return alternate;
 		if (alternate.name === 'null_t') return consequent;
+		/*
+		Two known `@name` handles of DIFFERENT categories make a dynamic
+		`content_t`, not an item handle that happens to remember the first
+		branch. Keeping the first branch's annotation would let
+		`cond ? @copper : @router` pass an item-category check even when it
+		selected a block.
+		*/
+		if (consequent.name === 'content_t' && alternate.name === 'content_t') {
+			const consequentCategory = this.contentCategoryOfType(consequent);
+			const alternateCategory = this.contentCategoryOfType(alternate);
+			if (consequentCategory && alternateCategory
+				&& consequentCategory !== alternateCategory) {
+				return this.typeTable.get('content_t');
+			}
+		}
 		if (this.isTypeCompatible(consequent, alternate)) return consequent;
 		if (this.isTypeCompatible(alternate, consequent)) return alternate;
 		return null;
@@ -5336,24 +5351,31 @@ export class SemanticAnalyzer extends ASTVisitor {
 				return;
 			}
 			/*
-			if (objectList.includes(node.name)) {
-				node.dataType = this.typeTable.get('item_t');
-			} else if (liquidList.includes(node.name)) {
-				node.dataType = this.typeTable.get('liquid_t');
-			} else if (unitList.includes(node.name)) {
-				node.dataType = this.typeTable.get('unit_t');
-			} else {
-				node.dataType = this.typeTable.get('content_t');
-			}
+			A known content name carries the category the content table gives
+			it. The REPRESENTATION stays `content_t` (a handle): the generator
+			still has to turn it into an id when the destination is
+			`item_t`/`block_t`/... . Only the type CHECKER uses the category,
+			so `block_t b = @copper;` is refused while
+			`block_t b = @router;` and `content_t c = @copper;` stay valid.
 			*/
+			const categories = this.contentTable
+				? this.contentTable.categoriesOf(node.name) : [];
+			if (categories.length === 1) {
+				node.dataType = this.contentTypeWithCategory(categories[0]);
+				node.setAttribute('contentCategory', categories[0]);
+				return;
+			}
 			node.dataType = this.typeTable.get('content_t');
 			/*
 			A `@name` nobody declared and no table knows is still a content
 			constant, but the compiler cannot tell WHICH one, so mark the node:
 			an implicit conversion to `item_t` & friends is refused (an explicit
-			cast is still allowed, it simply cannot be folded away).
+			cast is still allowed, it simply cannot be folded away). The same
+			applies to a name `#pragma id` put in more than one category: the
+			compiler cannot pick one without guessing.
 			*/
-			if (this.contentTable && this.contentTable.isOpaque(node.name)) {
+			if (this.contentTable && (this.contentTable.isOpaque(node.name)
+				|| categories.length > 1)) {
 				node.setAttribute('opaqueContent', true);
 				/*
 				Mark the TYPE as well, so every compatibility check (assignment,
@@ -5367,6 +5389,9 @@ export class SemanticAnalyzer extends ASTVisitor {
 				// the marker on this type only
 				marked.annotations = new AttributeClass();
 				marked.annotations.setAttribute('opaqueContent', true);
+				if (categories.length > 1) {
+					marked.annotations.setAttribute('ambiguousContent', true);
+				}
 				node.dataType = marked;
 			}
 			return;
@@ -8069,7 +8094,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				}
 			} else {
 				this.addError(
-                `Cannot assign '${rightType}' to '${leftType}'`,
+                `Cannot assign '${this.diagnosticTypeName(rightType)}' to '${this.diagnosticTypeName(leftType)}'`,
                 node.location
 				);
 			}
@@ -11011,7 +11036,7 @@ export class SemanticAnalyzer extends ASTVisitor {
                 || this.isFlatArrayCompatible(expectedType, argType);
             if (argType && expectedType && !compatible) {
                 this.addError(
-                    `Argument ${index + 1} of '${node.callee.name}' expects '${expectedType}', but got '${argType}'`,
+                    `Argument ${index + 1} of '${node.callee.name}' expects '${this.diagnosticTypeName(expectedType)}', but got '${this.diagnosticTypeName(argType)}'`,
                     arg.location,
                     {
                         code: 'E_SEMANTIC_ARGUMENT_TYPE',
@@ -11364,17 +11389,36 @@ export class SemanticAnalyzer extends ASTVisitor {
     visitSwitchStatement(node) {
         this.visit(node.discriminant);
         const discType = this.getExpressionType(node.discriminant);
+        /*
+        `item_t`/`liquid_t`/`unit_t`/`block_t` ARE numbers (the numeric shadow
+        of a content handle), so they are valid switch values. `content_t`
+        itself is still a handle: switching on it needs an explicit `(int)`
+        cast or a specific content type.
+        */
+        const discCategory = this.contentCategoryOfType(discType);
+        const specificContent = !!discCategory && discType?.name !== 'content_t';
         const integerLike = discType && (this.isIntegerType(discType.name)
-            || discType.name === 'char' || discType.name === 'bool');
+            || discType.name === 'char' || discType.name === 'bool'
+            || specificContent);
         if (!integerLike) {
-            this.addError(`A switch needs an integer value, but '${discType?.name ?? 'unknown'}' is not one`,
-                node.discriminant?.location ?? node.location);
+            if (discType?.name === 'content_t') {
+                this.addError(
+                    `A switch on a 'content_t' handle needs a number: cast it to `
+                    + `'int', or use 'item_t'/'liquid_t'/'unit_t'/'block_t'`,
+                    node.discriminant?.location ?? node.location);
+            } else {
+                this.addError(`A switch needs an integer value, but '${discType?.name ?? 'unknown'}' is not one`,
+                    node.discriminant?.location ?? node.location);
+            }
         }
 
         /*
         Case values are checked here, on the flat body list. `default` is a
         marker with no test. A `const int` variable is NOT a C integer constant
         expression, so the evaluator deliberately rejects identifiers.
+        A known content constant (`@router`) is accepted: in this numeric
+        context it is converted to its id, exactly like an assignment to a
+        specific content type.
         */
         const seen = new Set();
         let hasDefault = false;
@@ -11385,10 +11429,36 @@ export class SemanticAnalyzer extends ASTVisitor {
                 hasDefault = true;
                 continue;
             }
-            const value = this.constantCaseValue(stmt.test);
-            if (value === undefined) {
-                this.addError(`A case label must be a compile-time integer constant`,
+            const contentName = this.contentConstantNameOfExpression(stmt.test);
+            const contentCategory = contentName
+                ? this.contentCategoryOfConstantName(contentName) : null;
+            if (specificContent && contentCategory && contentCategory !== discCategory) {
+                this.addError(
+                    `Case label '${contentName}' is a '${contentCategory}_t' content, `
+                    + `but the switch value is '${discCategory}_t'`,
                     stmt.test.location ?? stmt.location ?? node.location);
+                continue;
+            }
+            const value = this.constantCaseValue(stmt.test, {
+                allowContent: true,
+                category: specificContent ? discCategory : null
+            });
+            if (value === undefined) {
+                let message = 'A case label must be a compile-time integer constant';
+                if (contentName) {
+                    const categories = this.contentTable
+                        ? this.contentTable.categoriesOf(contentName) : [];
+                    if (categories.length === 0) {
+                        message = `'${contentName}' is not a known content constant`;
+                    } else if (categories.length > 1) {
+                        message = `The content constant '${contentName}' is ambiguous: `
+                            + `it is declared in more than one category`;
+                    } else {
+                        message = `The content constant '${contentName}' has no known id; `
+                            + `declare it with #pragma id(...)`;
+                    }
+                }
+                this.addError(message, stmt.test.location ?? stmt.location ?? node.location);
                 continue;
             }
             /* An ATTRIBUTE, so `cloneAST` keeps it when a function is inlined. */
@@ -11417,24 +11487,78 @@ export class SemanticAnalyzer extends ASTVisitor {
     }
 
     /**
-     * Value of a C integer constant expression, or `undefined`.
+     * The `@name` a case label ultimately names, looking through casts.
+     *
+     * `(int)@router` and `(block_t)@router` still say "the content called
+     * @router"; only the spelling of the numeric value changes.
+     *
      * @param {any} node
+     * @returns {string?}
+     */
+    contentConstantNameOfExpression(node) {
+        if (!node) return null;
+        if (node.type === 'CastExpression') {
+            return this.contentConstantNameOfExpression(node.expression);
+        }
+        if (node.type === 'Identifier' && typeof node.name === 'string'
+            && node.name[0] === '@') {
+            return node.name;
+        }
+        return null;
+    }
+
+    /**
+     * The id of a content constant, or undefined when it cannot be known here.
+     *
+     * @param {string} name
+     * @param {string?} category When the switch value has a specific content
+     *        type, only that category is acceptable.
      * @returns {number|undefined}
      */
-    constantCaseValue(node) {
+    contentConstantId(name, category = null) {
+        const table = this.contentTable;
+        if (!table) return undefined;
+        const categories = table.categoriesOf(name);
+        if (categories.length === 0) return undefined;
+        const chosen = category ?? (categories.length === 1 ? categories[0] : null);
+        if (!chosen || !categories.includes(chosen)) return undefined;
+        const id = table.idOf(chosen, name);
+        return (id === null || id === undefined) ? undefined : id;
+    }
+
+    /**
+     * Value of a C integer constant expression, or `undefined`.
+     *
+     * `options.allowContent` is only set for switch case labels: a content
+     * constant is a handle everywhere else, but on the right of a numeric
+     * switch it means its numeric id.
+     *
+     * @param {any} node
+     * @param {{allowContent?: boolean, category?: string|null}} [options]
+     * @returns {number|undefined}
+     */
+    constantCaseValue(node, options = {}) {
         if (!node) return undefined;
+        const allowContent = options.allowContent === true;
+        const category = options.category ?? null;
         switch (node.type) {
             case 'NumericLiteral':
                 return Number.isFinite(Number(node.value)) ? Number(node.value) : undefined;
             case 'CharacterLiteral':
                 return (node.value ?? '').codePointAt(0) ?? 0;
+            case 'CastExpression':
+                if (!allowContent) return undefined;
+                return this.constantCaseValue(node.expression, options);
             case 'Identifier': {
+                if (allowContent && typeof node.name === 'string' && node.name[0] === '@') {
+                    return this.contentConstantId(node.name, category);
+                }
                 const symbol = this.currentScope.lookup(node.name);
                 return symbol?.isEnumConstant === true
                     ? Number(symbol.constantValue) : undefined;
             }
             case 'UnaryExpression': {
-                const v = this.constantCaseValue(node.argument);
+                const v = this.constantCaseValue(node.argument, options);
                 if (v === undefined) return undefined;
                 switch (node.operator) {
                     case '+': return v;
@@ -11445,8 +11569,8 @@ export class SemanticAnalyzer extends ASTVisitor {
                 }
             }
             case 'BinaryExpression': {
-                const a = this.constantCaseValue(node.left);
-                const b = this.constantCaseValue(node.right);
+                const a = this.constantCaseValue(node.left, options);
+                const b = this.constantCaseValue(node.right, options);
                 if (a === undefined || b === undefined) return undefined;
                 switch (node.operator) {
                     case '+': return a + b;
@@ -11534,21 +11658,28 @@ export class SemanticAnalyzer extends ASTVisitor {
 					node.argument = this.coerceStringLiteralToCharPointer(
 						node.argument, returnTypeInfo, node, returnsCharPointer);
 				}
+				node.dataType = this.getTypeInfo(returnType);
+				/*
+				Visit FIRST: `getExpressionType()` on an unvisited `@name`
+				cannot see the category annotation, so a return of
+				`block_t f() { return @copper; }` used to pass the check as
+				"content_t" and only fail later.
+				*/
+				this.visit(node.argument, {
+					givenType: node.dataType
+				});
                 const argType = this.getExpressionType(node.argument);
                 
                 if (returnType !== 'void' && argType && !this.isTypeCompatible(returnType, argType)) {
                     this.addError(
-                        `Return type mismatch: expected '${returnType}', but got '${argType}'`,
+                        `Return type mismatch: expected '${returnType}', but got '${this.diagnosticTypeName(argType)}'`,
                         node.argument.location
                     );
                 }
-
-				node.dataType = this.getTypeInfo(returnType);
-            }
-
-            this.visit(node.argument, {
-				givenType: node.dataType
-			});
+            } else {
+				/* Not in a function: still visit the expression for diagnostics. */
+				this.visit(node.argument);
+			}
             
         } else if (this.currentFunction && this.currentFunction.type.returnType !== 'void') {
             this.addError(`Function must return a value`, node.location);
@@ -11695,6 +11826,42 @@ export class SemanticAnalyzer extends ASTVisitor {
 		return zero;
 	}
 
+	/**
+	 * Initializer elements do not go through `isTypeCompatible`, so a
+	 * wrong-category content would otherwise slip in here while the same
+	 * value in a plain assignment/argument is refused.
+	 *
+	 * Only SPECIFIC content targets are checked. A `content_t` target takes
+	 * any handle, and ordinary numeric targets are left to the existing
+	 * initializer rules.
+	 *
+	 * @param {TypeInfo?} givenType
+	 * @param {ASTNode?} child
+	 * @param {any} location
+	 * @returns {void}
+	 */
+	checkContentInitializerCategory(givenType, child, location) {
+		if (!child) return;
+		const targetCategory = this.contentCategoryOfType(givenType);
+		if (!targetCategory) return;
+		const sourceType = child.dataType ?? this.getExpressionType(child);
+		if (!sourceType) return;
+		const opaque = sourceType.annotations?.getAttribute?.('opaqueContent') === true
+			|| sourceType.getAttribute?.('opaqueContent') === true;
+		if (opaque) {
+			this.addError(
+				`Cannot initialize a '${targetCategory}_t' with an unknown content`,
+				location);
+			return;
+		}
+		const sourceCategory = this.contentCategoryOfType(sourceType);
+		if (sourceCategory && sourceCategory !== targetCategory) {
+			this.addError(
+				`Cannot initialize a '${targetCategory}_t' with '${sourceCategory}_t'`,
+				location);
+		}
+	}
+
 	visitInitializerList(node, param) {
 		if (param?.givenType) {
 			this.applyInitializerDesignators(node, param.givenType, param.compoundLiteral === true);
@@ -11712,6 +11879,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				};
 			}
 			this.visit(child, further);
+			this.checkContentInitializerCategory(further?.givenType, child, child.location ?? node.location);
 			node.dataType.size += child.dataType ? child.dataType.size : 0;
 			index++;
 		});
@@ -11972,6 +12140,78 @@ export class SemanticAnalyzer extends ASTVisitor {
 		return true;
 	}
 
+	/**
+	 * A `content_t` type that also says WHICH kind of content it is.
+	 *
+	 * The representation is deliberately still `content_t`: a known
+	 * `@name` is a handle, and the generator has to convert it to an id when
+	 * the destination is `item_t`/`block_t`/... . The annotation exists only
+	 * so compatibility checks can refuse an item for a `block_t`.
+	 *
+	 * @param {string} category
+	 * @returns {TypeInfo?}
+	 */
+	contentTypeWithCategory(category) {
+		const base = this.typeTable.get('content_t');
+		if (!base) return null;
+		const typed = base.duplicate();
+		typed.annotations = new AttributeClass();
+		typed.annotations.setAttribute('contentCategory', category);
+		return typed;
+	}
+
+	/**
+	 * The content category a type carries, if any.
+	 *
+	 * Specific content types name their category directly. `content_t` only
+	 * has one when it came from a known `@name` and carries the annotation.
+	 *
+	 * @param {TypeInfo?} type
+	 * @returns {string?}
+	 */
+	contentCategoryOfType(type) {
+		if (!type || !type.isTypeInfo) return null;
+		const byName = {
+			item_t: 'item', liquid_t: 'liquid', unit_t: 'unit', block_t: 'block'
+		};
+		if (byName[type.name]) return byName[type.name];
+		return type.annotations?.getAttribute?.('contentCategory') ?? null;
+	}
+
+	/**
+	 * Category of a content constant NAME, or null when the tables cannot
+	 * pick exactly one. `@thorium_reactor` is normalised by ContentIdTable,
+	 * so both source spellings agree.
+	 *
+	 * @param {string} name
+	 * @returns {string?}
+	 */
+	contentCategoryOfConstantName(name) {
+		const table = this.contentTable;
+		if (!table) return null;
+		const categories = table.categoriesOf(name);
+		return categories.length === 1 ? categories[0] : null;
+	}
+
+	/**
+	 * A type name for DIAGNOSTICS.
+	 *
+	 * `@copper` really is a `content_t` handle, so `isSameType()` must keep
+	 * seeing `content_t`; but an error that says "with content_t" hides the
+	 * useful fact that it is an ITEM handle. Only the message text uses the
+	 * category name.
+	 *
+	 * @param {TypeInfo|string?} type
+	 * @returns {string}
+	 */
+	diagnosticTypeName(type) {
+		if (typeof type === 'string') return type;
+		if (!type) return 'unknown';
+		const category = this.contentCategoryOfType(type);
+		if (type.name === 'content_t' && category) return `${category}_t`;
+		return this.typeToString(type);
+	}
+
     // 修改类型兼容性检查以支持指针和结构体
 	/**
 	 * 
@@ -12076,6 +12316,19 @@ export class SemanticAnalyzer extends ASTVisitor {
 				const opaque = sourceType.annotations?.getAttribute?.('opaqueContent') === true
 					|| sourceType.getAttribute?.('opaqueContent') === true;
 				if (opaque && targetType.name !== 'content_t') return false;
+				/*
+				`item_t` is not a generic "content number": it is the numeric
+				shadow of an ITEM, and each category has its own id space.
+				A known category on EITHER side therefore pins the other one.
+				An unannotated `content_t` (a dynamic handle from `lookup`,
+				`sensor`, or a cast) stays convertible: only the programmer
+				can know what it holds.
+				*/
+				const targetCategory = this.contentCategoryOfType(targetType);
+				const sourceCategory = this.contentCategoryOfType(sourceType);
+				if (targetCategory && sourceCategory && targetCategory !== sourceCategory) {
+					return false;
+				}
 				return true;
 			}
 			// Clear names for checker

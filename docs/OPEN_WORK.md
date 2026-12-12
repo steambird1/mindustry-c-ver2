@@ -3156,3 +3156,53 @@ Tests: `check/t369_content_type_conversions.c`,
 `content_array_encoded_refused.c`, `content_array_memory_refused.c`,
 `content_array_volatile_refused.c`, `content_array_vla_refused.c` and
 `content_array_recursive_refused.c`.
+
+### 7.70 Content categories in assignment and `switch`
+
+**Done.** A known `@name` now carries the category the content table gives it
+(item / liquid / unit / block), and `switch` treats the specific content types
+as the numbers they already are.
+
+The representation did NOT change: a known `@name` is still typed
+`content_t` (a handle), so `item_t i = @copper;` still goes through the normal
+`content_t -> item_t` conversion and emits the id. The category is an
+annotation on that `content_t` TYPE, used only by compatibility checks. This
+is deliberate: naming `@copper` directly `item_t` would make the initializer
+look like "already the target type" and the generator would store the handle
+in a numeric slot.
+
+- `visitIdentifier()` annotates `@copper` with `contentCategory: item`,
+  `@router` with `block`, and so on. A name unknown to every table keeps the
+  existing `opaqueContent` marker; a name `#pragma id` put in more than one
+  category is treated as ambiguous rather than guessed.
+- `isTypeCompatible()` now compares categories when both sides have one:
+  `item_t` and `block_t` are different number spaces, so they do not convert
+  implicitly. `content_t` without a category stays the dynamic handle and
+  remains convertible to any specific type (that is what `lookup()` and
+  `sensor()` produce). Explicit casts remain the escape hatch.
+- The same rule therefore covers initialisation, assignment, function
+  arguments, return values, `==` / `!=`, conditional expressions and array
+  copies. Initializer LISTS bypass `isTypeCompatible`, so
+  `visitInitializerList()` checks the category explicitly for array elements
+  and struct members.
+- Diagnostics name the concrete category (`item_t`) instead of only saying
+  `content_t`; `diagnosticTypeName()` is message-only and `isSameType()` still
+  sees the real `content_t`.
+- `switch` accepts `block_t` / `item_t` / `liquid_t` / `unit_t` as a
+  discriminant. A case label that is a content constant is converted to its id
+  in that same numeric context (`case @thorium_reactor:` is `case 81:`), casts
+  such as `(int)@conveyor` are looked through, and `#pragma id` overrides are
+  honoured. A category mismatch is refused:
+  `block_t b; case @copper:` would use the item id space. `content_t` itself is
+  still rejected as a discriminant with a message pointing at `(int)` or a
+  specific type, because ids are per-category and a handle can hold any kind.
+
+Tests: `check/t374_content_switch.c` (block/item/liquid/unit discriminants,
+underscored names, cast case, runtime numeric id) and
+`check/t375_content_switch_pragma.c` (`#pragma id` override); negatives
+`content_assign_category_refused.c`, `content_argument_category_refused.c`,
+`content_return_category_refused.c`,
+`content_initializer_category_refused.c`,
+`content_compare_category_refused.c`,
+`switch_content_handle_refused.c`, `switch_case_category_refused.c` and
+`switch_case_unknown_content_refused.c`.
