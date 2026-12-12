@@ -13,8 +13,8 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **378 passed, 0 failed**（310 shape assertions, 1694 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
-| `node ..\tools\negative.mjs` | `negative/` | **168 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
+| `node ..\tools\check.mjs` | `check/` | **381 passed, 0 failed**（310 shape assertions, 1708 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\negative.mjs` | `negative/` | **178 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **15 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
 | `node ..\tools\layout.mjs` | `layout/` | **8 passed, 0 failed** | 编译两个程序，比对共享内存 manifest 的指纹；也可 `--check a.c b.c` |
@@ -82,13 +82,13 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 ## 目录地图
 
-`testers/unit_tests/` 下共 **871 个 `.c`，全部有 runner**（378 + 16 + 168 + 18 + 275 + 8 + 8 = 871；最后两项是 `layout/` 和 `layout/peers/`）：
+`testers/unit_tests/` 下共 **884 个 `.c`，全部有 runner**（381 + 16 + 178 + 18 + 275 + 8 + 8 = 884；最后两项是 `layout/` 和 `layout/peers/`）：
 
 | 目录 | 文件数 | 谁来跑 |
 |---|---|---|
-| `check/` | 378 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
+| `check/` | 381 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
 | `t/` | 98 | `runall.mjs`（早期按主题分的用例，`2dc683e` 起纳入） |
-| `negative/` | 165 | `negative.mjs` |
+| `negative/` | 178 | `negative.mjs` |
 | `suite/` | 50 | `runall.mjs` |
 | `mem/` | 25 | `runall.mjs` |
 | `tests/` | 25 | `runall.mjs`（另有手工的 `batch.mjs [baseline]`） |
@@ -112,7 +112,7 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 ## check/ 的编号约定
 
-`check/` 用 `tNN_主题.c` 命名，**编号 1–365 已用满，没有空号**，下一个用例是 `t366`。
+`check/` 用 `tNN_主题.c` 命名，**编号 1–368 已用满，没有空号**，下一个用例是 `t369`。
 另有 13 个不带编号的（`m1`–`m3`、`n1`–`n2`、`rw1`–`rw2`、`seq1`、`memsp2`–`memsp3`），
 它们早于编号制，保留原名。
 

@@ -20,8 +20,8 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 378 passed, 0 failed (310 shape assertions, 1694 pragma-invariance runs) |
-| `node ../tools/negative.mjs` | 168 passed, 0 failed |
+| `node ../tools/check.mjs` | 381 passed, 0 failed (310 shape assertions, 1708 pragma-invariance runs) |
+| `node ../tools/negative.mjs` | 178 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
 | `node ../tools/layout.mjs` | 8 passed, 0 failed |
@@ -113,6 +113,9 @@ open. What remains is the known gaps recorded in §6 and `testers/INFO.md`.
 | shared pointer stable ids (§7.56) | **done**; `shared` address space, program-level stable ids, stable-id pointer slots, shared struct members, and reusable mapping helpers, tests t268/t277/t278/t290 | §7.56 |
 | shared chain + two-processor handoff (§7.56) | **done**; stable neighbour registers, peer round-trip test t269, metadata test t270 | §7.56 |
 | qualifier/type matrix (§7.57) | **done**; shared scalar/array decay, aggregate pointer members, and aggregate array elements keep their fixed-storage building, including dynamic indices | §7.57 |
+| shared layout manifest / ABI (§7.57.3) | **done**; `Compiler.compile().layout`, stable-id/order/size hash, `#pragma shared_layout`, `#pragma checkShared`, `testers/tools/layout.mjs`, tests t356/t357 and l01–l08 | §7.57.3 |
+| shared `memcpy` / handles / `auto` (§7.57.4–§7.57.7) | **done**; mixed address-space copy helpers, shared handle walker, recursive `auto`; tests t358–t364 | §7.57.4–§7.57.7 |
+| struct deref copy, pointer members, const (§7.68) | **done**; `*q = *p`, `(*p).m`, pointer-member init/assignment, const pointee conversions and members; tests t366–t368 + negatives | §7.68 |
 | unified byname name packets (§7.58) | **partial**; register structs (flat or nested, including device/string_t), ordinary/shared pointer members and `byname` pointer members use name packets, arrays still rejected | §7.58 |
 | C99 VLA (§7.59) | **partial**; parameter and recursive function-scope VLAs, `[*]` prototype parameters, function-scope VLA typedefs, multidimensional runtime strides, runtime stack allocation, runtime `sizeof`/`lenof`; block/loop VLAs and inner `[*]` remain out of scope | §7.59 |
 | slice views (§7.60) | **done**; `g[i]` for memory, embedded and encoded, `slice(x,start[,end])` intrinsic, handle reslicing, direct subscripts, read-only propagation; `&a[i]`/`a+i` remain memory-only; tests t298/t299 and t327–t329 + negatives | §7.60, §7.66 |
@@ -3056,7 +3059,52 @@ is now "readable + known length", and writeability is a separate question.
   and uses the shared walker. Previously both used the private chain: the
   address was computed as 0 and the cast landed in bank2. t355 covers a
   crossing `(int)p` / int -> shared pointer round trip.
-- Still deferred: shared variants of `__memcpy` and array handles over shared
-  storage.
-- Full runners after this change: check 378, negative 168, nomem 18,
+- Shared `memcpy` and array handles over shared storage are implemented (see
+  §7.57.4 and §7.57.5); the struct dereference copy path is covered in §7.68.
+- Full runners after this change: check 381, negative 178, nomem 18,
   loadorder 15 + 2 exempt, layout 8, runall 267/275 (same eight known gaps).
+
+### 7.68 Struct dereference, pointer members and const correctness
+
+This batch closes three related holes that all showed up as a struct read
+from the wrong address.
+
+- `*p` / `(*p).m` on a struct or union pointer now denotes the aggregate AT
+  that address. The value layer returns the block/offset pair directly
+  (`RefPointerRet`), instead of falling through the width-2 test and reading
+  the struct's leading members as if they were a pointer. This is what makes
+  `*q = *p`, `s = *p`, `(*p).a` and `return *p` copy/read the struct contents.
+  A `return *p` from a register-valued struct now walks the pointer into the
+  `__return.<member>` slots. t366 covers direct copy, member access, a
+  by-pointer return and a union.
+- A normal pointer MEMBER of a struct is two cells (`_block` / `_pos`) in both
+  register and memory structs. Aggregate initialization and member assignment
+  now copy the pair; previously a register struct stored one word and left
+  both halves unset. A `byname` member still travels as one name register.
+  t368 covers register/memory init, assignment and a `byname` member.
+- `byname(&x)` asks for a register name while `&x` stored into a pointer
+  member needs a real block/position. When both happen to the same variable
+  the program now reports `is named by 'byname' but also has its real address
+  stored in a pointer member` instead of generating an unset block.
+  `negative/byname_and_pointer_member_address.c` covers it.
+- Const correctness:
+  - `isConstConversionSafe` compares the pointee chain: adding `const` at the
+    first pointee level is allowed; dropping it, or changing a deeper level,
+    is refused. This applies to initialization, assignment, arguments and
+    return values. Negatives cover all four directions, including deeper
+    levels and a const `memcpy` destination.
+  - Every member reached through a `const struct/union` object is const too
+    (scalar, pointer, array element and nested members), without altering the
+    writable definition for other instances.
+  - A `const T*` may initialize a `const void*` source operand of `memcpy`;
+    the checker only rejects a const DESTINATION. The builtin's two operands
+    are checked directionally, so `memcpy(dst, csrc, n)` works while
+    `memcpy(csrc, dst, n)` is refused.
+  - `?:` now keeps the side that accepts the other, so
+    `cond ? mutablePtr : constPtr` yields a const pointer in either order.
+  - Declaration qualifiers before a return type stay on the type
+    (`const char *literal()`), and `inline` may be interleaved with them.
+    The `example7b*` programs now spell `const near item_t *it`.
+- Tests: t366 (struct deref copy), t367 (const qualifiers), t368 (pointer
+  member initialization); negatives `const_*` and
+  `byname_and_pointer_member_address.c`.
