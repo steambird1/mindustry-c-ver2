@@ -20,7 +20,7 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 376 passed, 0 failed (309 shape assertions, 1692 pragma-invariance runs) |
+| `node ../tools/check.mjs` | 378 passed, 0 failed (310 shape assertions, 1694 pragma-invariance runs) |
 | `node ../tools/negative.mjs` | 168 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
@@ -2599,6 +2599,22 @@ template.
   (`auto_parameter_without_overload.c`); the overload path itself is
   unchanged.
 
+### 7.57.7 Two-cell slots and `noinit` coverage
+
+- A shared pointer slot is TWO cells (block half + position half). They can
+  straddle a block boundary and are written one after the other, so a reader
+  that looks without synchronisation can see a torn pair. The language does
+  not make the pair atomic; the program has to use a handshake. t364 publishes
+  a pointer through a slot at bank2 15 + bank3 4, raises a volatile flag after
+  both cells are written, and the consumer waits for it. The consumer's links
+  are reversed, so the stable id is also resolved against the other order.
+  There is deliberately no test that tears on purpose: tearing is a program
+  error, not a behaviour to pin.
+- `= noinit` already excludes an array from constant folding
+  (`Optimizer.isFoldableArray`) and an encoded array is only a candidate for a
+  `const` initializer. t365 runs `#pragma optimize(array)` over a noinit array
+  and pins that the layout is not `encoded`; no new rule was needed.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the
@@ -3041,5 +3057,5 @@ is now "readable + known length", and writeability is a separate question.
   crossing `(int)p` / int -> shared pointer round trip.
 - Still deferred: shared variants of `__memcpy` and array handles over shared
   storage.
-- Full runners after this change: check 376, negative 168, nomem 18,
+- Full runners after this change: check 378, negative 168, nomem 18,
   loadorder 15 + 2 exempt, layout 8, runall 267/275 (same eight known gaps).
