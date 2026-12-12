@@ -20,6 +20,7 @@ import {
 	Instruction, InstructionBuilder, InstructionReferrer, InstructionReferrerException,
 	SingleInstruction, EmptyInstruction
 } from "./mindcInstruction.js";
+import { buildSharedLayout } from "./mindcSharedLayout.js";
 
 /* Kept importable from here, so the two halves stay one thing to import. */
 export {
@@ -1243,6 +1244,12 @@ export class MemoryManager {
 		const hasMemory = this.memoryBlocks.length > 0;
 		this.variableReference = new Map();
 		this.validateConfiguration();
+		/*
+		Every shared allocation is recorded in declaration order. The layout
+		manifest is built from this trace: it is the only place that knows both
+		the stable id of the landing block and the cell the object starts at.
+		*/
+		this.sharedAllocations = [];
 		const privateIndex = this.memoryBlocks.findIndex(block => block.role !== 'shared');
 		const sharedIndex = this.memoryBlocks.findIndex(block => block.role === 'shared');
 		/*
@@ -1316,7 +1323,7 @@ export class MemoryManager {
 		return this.memoryBlocks[this.currentState().block].size - this.currentState().position;
 	}
 	
-	assign(name, size, role = 'private') {
+	assign(name, size, role = 'private', initialized = true) {
 		if (this.memoryBlocks.length === 0) {
 			throw new MemoryAllocationException(name, size);
 		}
@@ -1326,7 +1333,35 @@ export class MemoryManager {
 		}
 		const pos = state.duplicate();
 		state.forwarding(size);
+		if (role === 'shared') {
+			const block = this.memoryBlocks[pos.block];
+			this.sharedAllocations.push({
+				name: String(name ?? ''),
+				stableId: block?.stableId ?? 0,
+				position: pos.position,
+				size,
+				initialized: initialized !== false
+			});
+		}
 		return pos;
+	}
+
+	/**
+	 * The cross-program ABI this program just produced. Only the shared half
+	 * is portable: private blocks, stack frames and temporaries belong to this
+	 * processor alone.
+	 *
+	 * @returns {{version: number, reserve: number,
+	 *   blocks: {stableId: number, size: number}[],
+	 *   objects: {name: string, stableId: number, offset: number, size: number}[],
+	 *   hash: string}}
+	 */
+	sharedLayout() {
+		return buildSharedLayout({
+			blocks: this.memoryBlocks,
+			allocations: this.sharedAllocations,
+			reservedSize: this.reservedSize
+		});
 	}
 	
 	forwarding(size) {

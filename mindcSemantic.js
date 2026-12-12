@@ -2914,7 +2914,16 @@ export class SemanticAnalyzer extends ASTVisitor {
             const qualifiers = node.type.getAttribute('qualifiers') || [];
             varSymbol.isConst = finalType.isConst();
             varSymbol.isVolatile = finalType.isVolatile();
-			varSymbol.isExtern = finalType.isExtern();
+			varSymbol.isExtern = finalType.isExtern() || varType.isExtern()
+				|| storageClass === 'extern';
+			/*
+			Whether this program WRITES the object at startup. A shared
+			object is initialized by its owner; a `shared extern` without an
+			initializer is the non-owner's declaration and must leave the
+			cells alone. The layout manifest records this so the pairing tool
+			can report two programs that both claim the same shared object.
+			*/
+			varSymbol.hasInitializer = !!declarator.initializer;
 
 			/*
 			`= noinit` says "do not emit any startup initialization". It is a

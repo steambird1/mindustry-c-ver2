@@ -17,8 +17,11 @@ AST 节点对象）。放在主线程意味着：
 ----
   主线程 -> worker : { id: number, code: string,
                        memory: [{name, size, role?: 'shared'|'private', stableId?: number}] }
-  worker -> 主线程 : { id, ok, success, code, fatalError, errors, warnings }
+  worker -> 主线程 : { id, ok, success, code, layout, fatalError, errors, warnings }
                    | { id, ok: false, error, stack }
+
+`layout` 是本次编译产出的共享内存 ABI（见 `mindcSharedLayout.js`）：纯数据，
+可以结构化克隆，用于在两个程序之间比对布局，而不是运行时指令。
 
 `Compiler` 的返回值里含 Instruction / SymbolEntry 等带循环引用的对象，无法
 结构化克隆，所以 errors / warnings 在 Worker 内先净化成纯数据。诊断的
@@ -136,6 +139,7 @@ self.onmessage = async event => {
 			ok: true,
 			success: !!result.success,
 			code: result.code ?? '',
+			layout: result.layout ?? null,
 			fatalError: result.fatalError ?? null,
 			errors: sanitizeDiagnostics(result.errors),
 			warnings: sanitizeDiagnostics(result.warnings)

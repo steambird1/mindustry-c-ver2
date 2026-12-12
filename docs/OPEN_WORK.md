@@ -20,10 +20,11 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 368 passed, 0 failed (299 shape assertions, 1652 pragma-invariance runs) |
-| `node ../tools/negative.mjs` | 164 passed, 0 failed |
+| `node ../tools/check.mjs` | 370 passed, 0 failed (303 shape assertions, 1662 pragma-invariance runs) |
+| `node ../tools/negative.mjs` | 165 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
-| `node ../tools/loadorder.mjs` | 14 passed, 0 failed, 2 exempt |
+| `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
+| `node ../tools/layout.mjs` | 8 passed, 0 failed |
 | `node ../tools/runall.mjs` | 267/275 — the 8 misses are reported as known gaps, not failures |
 
 The two invariants any new work has to keep:
@@ -2481,6 +2482,45 @@ check that no internal compiler error is reported.
   same qualified pointee. t345 covers `struct P p; shared struct P s;` with
   both objects' addresses taken.
 
+### 7.57.3 Cross-program shared layout: manifest, fingerprint and checks
+
+Two processors compile independently, so nothing in one compilation can prove
+that the other placed the same shared objects on the same cells. The contract
+is now a value instead of a convention.
+
+- `Compiler.compile()` returns `layout`: the ABI-relevant half of the memory
+  manager's allocation trace (`mindcSharedLayout.js`). It lists the shared
+  blocks in declaration order (`stableId`, `size`) and every shared object in
+  allocation order (`name`, `stableId`, `offset`, `size`, `initialized`).
+  `hash` is a 16-hex FNV-1a pair over a canonical serialization.
+- The hash is deliberately insensitive to block/object NAMES, private blocks
+  and objects, `@links` order, and the target version. It is sensitive to
+  shared block declaration order (bases accumulate in that order), stable ids,
+  block sizes, and object order/offset/size. `testers/tools/layout.mjs` covers
+  match, object order, block size, stable id, straddling objects, missing
+  objects and block declaration order.
+- `shared extern` marks the non-owner. It still reserves the same offset, but
+  the manifest records `initialized: false`, and the pairing tool warns when
+  both programs initialize the same shared object. `initialized` is excluded
+  from the hash: an owner and a non-owner must have the same layout.
+- `#pragma shared_layout("hash")` pins the fingerprint in the source. A stale
+  hash is `E_SHARED_LAYOUT` at compile time, with the actual and expected
+  hashes in the message. t356 pins a good hash; the negative suite covers a
+  stale one.
+- `#pragma checkShared` emits a startup check that reads slot 2 of every
+  configured shared block and stops with `__error` if the linked block is
+  smaller than the compiled size. This catches a device that is smaller than
+  the build configuration; the build-time manifest catches two programs whose
+  configurations disagree. t357 covers the positive path.
+- Build-time verifier: `node testers/tools/layout.mjs --check a.c b.c` compiles
+  two real programs against the first one's memory configuration, reports
+  manifest problems and prints both hashes. It is the tool a build script
+  should run before deploying a producer/consumer pair.
+- The address-through-pointer cache `X.__pointer` stays in PRIVATE memory for
+  a shared aggregate. It holds this processor's local link id, and putting it
+  in the shared cursor would make the ABI depend on whether a program took the
+  address of the object. t345 now pins `sdata.__pointer` in a private block.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the
@@ -2923,5 +2963,5 @@ is now "readable + known length", and writeability is a separate question.
   crossing `(int)p` / int -> shared pointer round trip.
 - Still deferred: shared variants of `__memcpy` and array handles over shared
   storage.
-- Full runners after this change: check 368, negative 164, nomem 18,
-  loadorder 14 + 2 exempt, runall 267/275 (same eight known gaps).
+- Full runners after this change: check 370, negative 165, nomem 18,
+  loadorder 15 + 2 exempt, layout 8, runall 267/275 (same eight known gaps).

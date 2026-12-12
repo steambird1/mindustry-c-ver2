@@ -15,8 +15,8 @@ struct Node {
     int x;
 };
 
-shared int data[4];                  // bank2 4..7 (+ pointer slot 8..9)
-shared int fill[5];                  // bank2 10..14
+shared int data[4];                  // bank2 4..7
+shared int fill[7];                  // bank2 8..14
 shared struct Node node;             // bank2 15 + bank3 4..5
 shared struct Node *q = &node;
 

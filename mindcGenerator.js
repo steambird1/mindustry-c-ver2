@@ -117,6 +117,7 @@ export class CodeGenerator extends ASTVisitor {
         this.outputCode = new Instruction();
 		this.memory = new MemoryManager(compiler.memoryInfo);
 		const optimizeOption = compiler?.extraConfig?.getAttribute('optimizeOption') ?? {};
+		this.checkShared = optimizeOption.checkShared === true;
 		this.functionManagement = new FunctionRegisterer(this.memory,
 			optimizeOption.stackCheck, optimizeOption.stackUnderflow,
 			optimizeOption.sharedIdMode ?? 'auto');
@@ -152,6 +153,31 @@ export class CodeGenerator extends ASTVisitor {
 		this.guaranteeTemporarySymbolReg = true;
 	}
     
+	/**
+	 * `#pragma checkShared`: every configured shared block has to exist and be
+	 * at least as large as the layout this program was compiled against. The
+	 * build-time manifest compares the CONFIGURATIONS; this reads the actual
+	 * capacity slot at startup, so a smaller linked bank is caught before the
+	 * first shared read.
+	 *
+	 * @returns {Instruction}
+	 */
+	outputSharedMemoryCheck() {
+		const result = new Instruction();
+		const shared = this.memory.memoryBlocks.filter(block => block.role === 'shared');
+		shared.forEach((block, index) => {
+			result.concat(InstructionBuilder.read('__sharedcap', block.name, 2));
+			const fits = InstructionBuilder.jump(`{shared_ok_${index}}`,
+				'greaterThanEq', '__sharedcap', String(block.size));
+			result.concat(fits);
+			result.concat(InstructionBuilder.set('__error',
+				'"shared memory is smaller than the compiled layout"'));
+			result.concat(InstructionBuilder.stop());
+			result.concat(new InstructionReferrer(fits, `shared_ok_${index}`));
+		});
+		return result;
+	}
+
 	/**
 	 * 
 	 * @param {ASTNode} ast Root program node of the program
@@ -202,6 +228,7 @@ export class CodeGenerator extends ASTVisitor {
 			if (!noMemory) {
 				result.concat(buildings.outputLinkInitializer());
 				result.concat(this.memory.outputLinkInitializer());	
+				if (this.checkShared) result.concat(this.outputSharedMemoryCheck());
 			}
 			/*
 			`memsp_near` needs the link INDEX of a building. For one that is
@@ -847,12 +874,16 @@ export class CodeGenerator extends ASTVisitor {
 
 		const sharedStorage = isSharedStorageType(symbol.myType());
 		const allocationRole = sharedStorage ? 'shared' : 'private';
-		const allocator = (size, requireNear, name, role = allocationRole) => {
+		const sharedInitialized = allocationRole !== 'shared' || (
+			symbol.isNoInit !== true
+			&& (symbol.isExtern !== true || symbol.hasInitializer === true));
+		const allocator = (size, requireNear, name, role = allocationRole,
+			initialized = sharedInitialized) => {
 			let allocated = false;
 			let location = null;
 			if (role === 'shared') {
 				try {
-					location = this.memory.assign(name, size, 'shared');
+					location = this.memory.assign(name, size, 'shared', initialized);
 					allocated = true;
 				} catch (e) {
 					allocated = false;
@@ -944,8 +975,19 @@ export class CodeGenerator extends ASTVisitor {
 		}
 		symbol.memoryLocation = result.position;
 		if (symbol.requireExtraMemory()) {
+			/*
+			`.__pointer` is the access-through-pointer address cache: a
+			program-local pair holding THIS processor's link id. For a shared
+			object it must not be allocated in the shared cursor -- that would
+			shift every later shared object, so whether a program takes
+			`&data[i]` would silently change the cross-program ABI, and a local
+			link id would be written into shared memory. Keep it in private
+			scratch instead.
+			*/
+			const additionalRole = allocationRole === 'shared' ? 'private' : allocationRole;
 			// Additional space: `X.__pointer` holds the address of the data
-			const additional = allocator(2, true, `${symbol.getAssemblySymbol()}.__pointer`);
+			const additional = allocator(2, true, `${symbol.getAssemblySymbol()}.__pointer`,
+				additionalRole);
 			if (!additional.success) {
 				this.addError(`Cannot assign essential additional memory for symbol ${symbol.describe()}`);
 				symbol.memoryAllocationFailed = true;

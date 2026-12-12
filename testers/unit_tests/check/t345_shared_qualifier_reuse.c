@@ -6,7 +6,14 @@ reused the private variant and was silently allocated in a private block.
 */
 /* EMIT: set g:\.pstraddling_block bank1_id */
 /* EMIT: set g:\.sdata_block bank2_id */
-/* EMIT: set g:\.sdata\.__pointer_block bank2_id */
+/*
+The access-through-pointer cache holds THIS processor's link id, so it stays
+in private memory even for a shared aggregate. Putting it in the shared cursor
+would also make the cross-program layout depend on whether a program took the
+address of the object.
+*/
+/* EMIT: set g:\.sdata\.__pointer_block bank1b_id */
+/* EMIT-NOT: set g:\.sdata\.__pointer_block bank2_id */
 /* EMIT-NOT: set g:\.sdata_block bank1 */
 // MEMORY: bank1=16:private, bank1b=16:private, bank2=16:shared:1, bank3=16:shared:2
 auto device message1;

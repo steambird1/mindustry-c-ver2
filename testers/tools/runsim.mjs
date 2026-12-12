@@ -90,7 +90,7 @@ export const DEFAULT_MEMORY_BLOCKS = [
  * @param {string} source
  * @returns {{name: string, size: number, role: string, stableId: number|null}[]?}
  */
-function parseMemoryAnnotation(source) {
+export function parseMemoryAnnotation(source) {
 	const match = String(source).match(/\/\/\s*MEMORY:\s*([^\n]*)/);
 	if (!match) return null;
 	const blocks = [];

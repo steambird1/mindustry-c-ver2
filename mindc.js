@@ -568,6 +568,34 @@ export class Compiler {
 						*/
 						const handler = info.substring(info.indexOf('(') + 1, info.lastIndexOf(')')).trim();
 						optimizerConfig.checkRemote = handler === '' ? false : handler;
+					} else if (info.startsWith("shared_layout(")) {
+						/*
+						#pragma shared_layout("hash")
+						A build-time assertion on the cross-program ABI. The hash is
+						what `mindcSharedLayout.js` prints for this program; every
+						program that shares the segment should carry the same one.
+						*/
+						const body = info.substring(info.indexOf('(') + 1, info.lastIndexOf(')'));
+						const expected = String(body).trim().replace(/^["']|["']$/g, '');
+						if (!/^[0-9a-fA-F]{16}$/.test(expected)) {
+							throw new InternalGenerationFailure(
+								`#pragma shared_layout expects the 16-digit layout hash, `
+								+ `but got '${body.trim()}'`);
+						}
+						optimizerConfig.sharedLayoutExpected = expected.toLowerCase();
+					} else if (info.startsWith("checkShared")) {
+						/*
+						#pragma checkShared -- emit a startup check that every
+						configured shared block really has the capacity the program
+						was compiled against. A smaller linked memory bank would
+						otherwise silently truncate the layout.
+						*/
+						const rest = info.substring("checkShared".length).trim();
+						if (rest !== '' && rest !== '()') {
+							throw new InternalGenerationFailure(
+								`#pragma checkShared takes no arguments, but got '${rest}'`);
+						}
+						optimizerConfig.checkShared = true;
 					} else if (info.startsWith("id(")) {
 						/*
 						#pragma id(item, @myitem:300)   -- give `@myitem` the id 300
@@ -651,9 +679,34 @@ export class Compiler {
 			*/
 			const finalCode = targetCode.errors.length === 0
 				? optimizeMlog(targetCode.result) : targetCode.result;
+			/*
+			The shared-memory ABI is a compile RESULT, not a source convention:
+			two programs are compatible exactly when their manifests agree. Only
+			expose it for a successful build -- a partial allocation is not a
+			layout anyone should rely on.
+			*/
+			let layout = targetCode.errors.length === 0
+				? this.codeGenerator.memory.sharedLayout() : null;
+			/*
+			`#pragma shared_layout("hash")` is the source-level form of the
+			same check: the program pins the ABI it was written against, and a
+			later declaration that moves a shared object fails to compile
+			instead of silently reading the wrong cells.
+			*/
+			const expectedLayout = this.extraConfig.getAttribute('optimizeOption')
+				?.sharedLayoutExpected ?? null;
+			if (layout && expectedLayout && layout.hash !== expectedLayout) {
+				this.codeGenerator.addError(
+					`Shared layout is ${layout.hash}, but #pragma shared_layout `
+					+ `expects ${expectedLayout}: a shared block or object moved.`,
+					null, { code: 'E_SHARED_LAYOUT' });
+				layout = null;
+			}
+			const success = targetCode.errors.length === 0 && layout !== null;
             return {
-                success: targetCode.errors.length == 0,
+                success,
                 code: finalCode.output().join('\n'),
+                layout,
                 errors: this.getAllErrors(),
                 warnings: this.getAllWarnings()
             };
