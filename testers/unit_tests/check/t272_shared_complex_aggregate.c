@@ -5,14 +5,14 @@ path. Large struct arrays are covered separately; this case is one complete
 aggregate.
 */
 /* EXPECT: 7 5 4 */
-/* EMIT: set g:\.f:main\.b:1\.p_block bank1 */
-/* EMIT: set g:\.f:main\.b:1\.q_block bank1 */
+/* EMIT: set g:\.f:main\.b:1\.p_block bank2 */
+/* EMIT: set g:\.f:main\.b:1\.q_block bank2 */
 /* EMIT-NOT: getlink __curb */
 auto device message1;
 struct Big { int a[8]; int x; };
 union U { int a; float b; };
-Big data;
-U u;
+shared Big data;
+shared U u;
 
 void main() {
     shared Big *p = &data;

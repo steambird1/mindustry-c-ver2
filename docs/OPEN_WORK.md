@@ -11,7 +11,7 @@ three claims in the plan that did not survive checking, all corrected in place a
 marked below.
 
 Everything here was measured against `94f5737`, re-checked at `f391690`, and the status
-rows below were refreshed at `245c163` �?every suite was re-run then, and the defects in
+rows below were refreshed at `e79416a` �?every suite was re-run then, and the defects in
 §3.3–�?.6 were each re-measured against `2dc683e` (before this work's phases) to confirm
 none of them was caused by a phase. Line numbers drift; symbol names do not, so each item
 cites both and the symbol is the thing to grep for.
@@ -20,10 +20,11 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 304 passed, 0 failed (235 shape assertions, 1346 pragma-invariance runs) |
-| `node ../tools/negative.mjs` | 112 passed, 0 failed |
-| `node ../tools/nomem.mjs` | 16 passed, 0 failed |
-| `node ../tools/loadorder.mjs` | 14 passed, 0 failed, 2 exempt |
+| `node ../tools/check.mjs` | 381 passed, 0 failed (310 shape assertions, 1708 pragma-invariance runs) |
+| `node ../tools/negative.mjs` | 178 passed, 0 failed |
+| `node ../tools/nomem.mjs` | 18 passed, 0 failed |
+| `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
+| `node ../tools/layout.mjs` | 8 passed, 0 failed |
 | `node ../tools/runall.mjs` | 267/275 — the 8 misses are reported as known gaps, not failures |
 
 The two invariants any new work has to keep:
@@ -112,6 +113,9 @@ open. What remains is the known gaps recorded in §6 and `testers/INFO.md`.
 | shared pointer stable ids (§7.56) | **done**; `shared` address space, program-level stable ids, stable-id pointer slots, shared struct members, and reusable mapping helpers, tests t268/t277/t278/t290 | §7.56 |
 | shared chain + two-processor handoff (§7.56) | **done**; stable neighbour registers, peer round-trip test t269, metadata test t270 | §7.56 |
 | qualifier/type matrix (§7.57) | **done**; shared scalar/array decay, aggregate pointer members, and aggregate array elements keep their fixed-storage building, including dynamic indices | §7.57 |
+| shared layout manifest / ABI (§7.57.3) | **done**; `Compiler.compile().layout`, stable-id/order/size hash, `#pragma shared_layout`, `#pragma checkShared`, `testers/tools/layout.mjs`, tests t356/t357 and l01–l08 | §7.57.3 |
+| shared `memcpy` / handles / `auto` (§7.57.4–§7.57.7) | **done**; mixed address-space copy helpers, shared handle walker, recursive `auto`; tests t358–t364 | §7.57.4–§7.57.7 |
+| struct deref copy, pointer members, const (§7.68) | **done**; `*q = *p`, `(*p).m`, pointer-member init/assignment, const pointee conversions and members; tests t366–t368 + negatives | §7.68 |
 | unified byname name packets (§7.58) | **partial**; register structs (flat or nested, including device/string_t), ordinary/shared pointer members and `byname` pointer members use name packets, arrays still rejected | §7.58 |
 | C99 VLA (§7.59) | **partial**; parameter and recursive function-scope VLAs, `[*]` prototype parameters, function-scope VLA typedefs, multidimensional runtime strides, runtime stack allocation, runtime `sizeof`/`lenof`; block/loop VLAs and inner `[*]` remain out of scope | §7.59 |
 | slice views (§7.60) | **done**; `g[i]` for memory, embedded and encoded, `slice(x,start[,end])` intrinsic, handle reslicing, direct subscripts, read-only propagation; `&a[i]`/`a+i` remain memory-only; tests t298/t299 and t327–t329 + negatives | §7.60, §7.66 |
@@ -2360,6 +2364,261 @@ initializer or assignment (`E_SHARED_POINTER_LOCAL_TARGET`), naming the local
 array; `negative/shared_pointer_local_array_element*.c` cover both paths and
 check that no internal compiler error is reported.
 
+### 7.57.1 Memory block roles, shared storage and address spaces
+
+- A configured memory block now has a `role`: `private` (the default) or
+  `shared`. Only shared blocks receive a program-level `stableId`; private
+  blocks have none. `MemoryManager` validates duplicate names, invalid sizes,
+  duplicate/invalid stable ids, and a stable id on a private block.
+- Allocation has two cursors. Stack frames, temporaries, private globals and
+  ordinary objects use the private cursor; `shared` objects use the shared
+  cursor. A private allocation never spills into a shared block, and a shared
+  object never lands in a private one.
+- Object-level `shared` selects the shared cursor: `shared int data[4]`,
+  `shared struct S s`, and `shared int *shared slot` (the pointer object
+  itself). `shared T *p` only marks the pointee; `p` stays private. Local
+  shared objects and shared parameters are refused. `int *shared p` is refused
+  when the pointee is ordinary: its stored value would not be portable.
+- A shared pointer is still building-backed in registers and a stable id in
+  memory. The new `buildingToLocalId`, `localIdToStableId` and
+  `stableIdToLocalId` helpers cover the remaining address-space mappings.
+- Ordinary pointers convert to shared pointers implicitly; the reverse needs
+  an explicit cast. `shared` never converts to/from `byname`, `remote` or
+  `near`, even with a cast. `isTypeCompatible` only applies the rule when one
+  side is actually shared, so existing name/near/remote behaviour is unchanged.
+- `(shared T*)memsp(bank, literal)` is folded at compile time: the landing
+  block and slot are already known, so the result keeps the building directly
+  and serialization later writes its stable id. A private landing block is a
+  compile error; a run-time address is refused because its landing block is
+  unknown; `memsp_near` is refused as a near/shared conflict.
+- `copyObject`/`writeThrough`/`readThrough` handle a building-backed two-word
+  slot directly. The old width-2 path always ran the slot address through the
+  block chain, which called `getlink` on a building object.
+- Tests: t268/t269/t271/t272/t277/t278/t288–t291 were migrated to explicit
+  shared objects and shared slots; t330 covers both cast directions, t331
+  covers `memsp` folding, t332 covers private/shared allocation separation.
+  Negative tests cover a private landing, a dynamic `memsp`, `memsp_near`,
+  shared→ordinary without a cast, shared↔name, and a shared slot with an
+  ordinary target.
+
+### 7.57.2 Shared-storage validation, visibility and `= noinit`
+
+- `MemoryRefRet.address()` now carries the fixed building for a shared
+  scalar/pointer slot too. `&sharedScalar` was previously refused as a
+  run-time address because the fixed-location branch dropped the alias; t333
+  covers the direct pointer and the shared slot.
+- Pointer storage inside a shared object is validated recursively:
+  struct/union members and array elements must point at shared memory.
+  Ordinary pointers, `byname`/`byvaluename`/`near`/`remote` pointers,
+  function pointers and `device` handles are rejected. t334/t335 cover the
+  valid aggregate and pointer typedef; negatives cover each invalid shape.
+- `shared` on a struct member or on an object typedef is rejected: a member
+  has no storage of its own and a typedef has no object to place. The message
+  points at the containing object.
+- Shared accesses are now observable to the optimizer, like `remote`: a
+  non-volatile shared write survives even when this program never reads it,
+  and a dereference through a private `shared T *p` is not folded or hoisted.
+  t336 pins the direct and pointer writes. Atomicity/ordering remains the
+  developer's responsibility; a shared pointer slot is two cells and can tear
+  without a handshake.
+- `= noinit` is a special declarator initializer, not an expression:
+  `int buf[64] = noinit;` skips zeroing, initializer lists and lifetime tags.
+  Register arrays are included (the element writes are skipped). `const`,
+  `extern`, function pointers and constant array layouts reject it. The
+  optimizer treats a `noinit` object's value as unknown. t337/t338 and three
+  negatives cover it.
+- Invalid memory configurations are now normal diagnostics with
+  `E_MEMORY_CONFIGURATION` instead of an exception escaping `new Compiler`;
+  the worker and the test harness read them from the result object. Three
+  negatives cover a private block with a stable id, duplicate stable ids and
+  duplicate block names.
+- `memsp` is now a single-block address: the literal/runtime offset is
+  relative to the starting block and no longer walks into the next one.
+  A literal past the block is a compile-time error; a run-time address that
+  leaves the block is undefined. A pointer initialized/assigned from `memsp`
+  is marked single-block, so `p[i]` only adds to the offset. t310/t311/t319
+  were migrated and t339 pins the no-walk code shape.
+- Private and shared blocks now have independent runtime chains (slots 0/1
+  link only same-role neighbours) and independent base addresses (slot 3 is
+  role-relative). A private stack frame cannot spill into shared memory any
+  more; the test harness adds a second private block so recursion-heavy
+  cases keep their previous stack budget. `(int)p` is role-relative and
+  `valueToPointer` starts at the first block of the target type's role.
+  t340 pins the two bases and a private int->pointer round-trip.
+- An `auto` pointer member now also settles its address space: a shared
+  instance forces the member to be a shared pointer, while a private instance
+  keeps the name/memory choice. The struct-template variant key gains
+  `shared`, the pattern's pointee is duplicated before the qualifier is
+  added, and member expressions are re-typed after specialization so codegen
+  writes a stable id rather than a local link id. t341 covers one struct used
+  in both roles; the negative pins a shared instance pointed at private data.
+- Shared blocks now write program-level stable ids into slots 0/1 instead of
+  local link ids; both processors produce the same metadata for the same
+  configuration. Private slots keep local ids. t342 pins the two-neighbour
+  metadata.
+- Startup zeroing now clears an aggregate's DATA cells, walking across a
+  block boundary when needed, instead of writing through the extra
+  `.__pointer` slot that `memoryRef()` names for an address-taken aggregate.
+  The address initializer therefore survives the reset. A shared pointer to an
+  object that straddles two blocks now starts at the first block's building
+  (resolved with `getlink` from the live pair) and follows the shared chain;
+  the former KNOWN-GAP `shared_pointer_straddling_object.c` became the
+  positive t349, and `negative/shared_pointer_private_straddling_object.c`
+  covers the private target that must still be refused.
+- Address-taken aggregates now use their DATA cells as the object address. For
+  an allocated object (global/static/compound literal) that is the live
+  `X_block` / `X_pos` pair, which the startup code already writes; a local
+  object still uses `X.__pointer` because the frame lays its storage out
+  there. `StructRefRet.address()` also records the object so a shared-pointer
+  conversion can still reject an object that straddles blocks instead of
+  treating its block register as a run-time address. t346 pins a private
+  straddling aggregate and a shared single-block one, poisoning both
+  `.__pointer` slots before reading the data back. t343 still pins the
+  zeroing shape.
+- Shared pointer arithmetic across blocks is implemented (§7.67). An ordinary
+  pointer to a straddling aggregate walks the private block chain; a shared
+  pointer to one walks the shared stable-id chain, and a private target is
+  still refused.
+- A shared struct object no longer loses its `shared` qualifier when the same
+  struct type was used privately first. Memory variants are keyed by the
+  struct name AND its qualifiers, and pointer retargeting only matches the
+  same qualified pointee. t345 covers `struct P p; shared struct P s;` with
+  both objects' addresses taken.
+
+### 7.57.3 Cross-program shared layout: manifest, fingerprint and checks
+
+Two processors compile independently, so nothing in one compilation can prove
+that the other placed the same shared objects on the same cells. The contract
+is now a value instead of a convention.
+
+- `Compiler.compile()` returns `layout`: the ABI-relevant half of the memory
+  manager's allocation trace (`mindcSharedLayout.js`). It lists the shared
+  blocks in declaration order (`stableId`, `size`) and every shared object in
+  allocation order (`name`, `stableId`, `offset`, `size`, `initialized`).
+  `hash` is a 16-hex FNV-1a pair over a canonical serialization.
+- The hash is deliberately insensitive to block/object NAMES, private blocks
+  and objects, `@links` order, and the target version. It is sensitive to
+  shared block declaration order (bases accumulate in that order), stable ids,
+  block sizes, and object order/offset/size. `testers/tools/layout.mjs` covers
+  match, object order, block size, stable id, straddling objects, missing
+  objects and block declaration order.
+- `shared extern` marks the non-owner. It still reserves the same offset, but
+  the manifest records `initialized: false`, and the pairing tool warns when
+  both programs initialize the same shared object. `initialized` is excluded
+  from the hash: an owner and a non-owner must have the same layout.
+- `#pragma shared_layout("hash")` pins the fingerprint in the source. A stale
+  hash is `E_SHARED_LAYOUT` at compile time, with the actual and expected
+  hashes in the message. t356 pins a good hash; the negative suite covers a
+  stale one.
+- `#pragma checkShared` emits a startup check that reads slot 2 of every
+  configured shared block and stops with `__error` if the linked block is
+  smaller than the compiled size. This catches a device that is smaller than
+  the build configuration; the build-time manifest catches two programs whose
+  configurations disagree. t357 covers the positive path.
+- Build-time verifier: `node testers/tools/layout.mjs --check a.c b.c` compiles
+  two real programs against the first one's memory configuration, reports
+  manifest problems and prints both hashes. It is the tool a build script
+  should run before deploying a producer/consumer pair.
+- The address-through-pointer cache `X.__pointer` stays in PRIVATE memory for
+  a shared aggregate. It holds this processor's local link id, and putting it
+  in the shared cursor would make the ABI depend on whether a program took the
+  address of the object. t345 now pins `sdata.__pointer` in a private block.
+
+### 7.57.4 `memcpy` across address spaces
+
+`memcpy` used to assume both operands lived on the ordinary link chain: the
+helper began with `getlink` and, at a block boundary, followed slot 1 with
+another `getlink`. A shared operand stores a program-level stable id there, so
+the copy either landed in the wrong building or resolved to `null`.
+
+- The helper family is now parameterized by how each side reaches its next
+  block: `ordinary` (`getlink` on slot 1), `shared` (map the stable id back to
+  a building, trap with `"shared pointer out of range"` when it is absent), or
+  `near` (no chain at all). Names are `__memcpy`, `__memcpyNearFar`,
+  `__memcpySharedShared`, ...; the pre-existing ordinary/near names are
+  unchanged.
+- Shared operands pass STABLE ids. A building-backed shared pointer is
+  serialized at the call site: a statically known building becomes a constant
+  id, a run-time building uses `buildingToStableId`; a shared pointer already
+  stored in memory already holds the id. A shared OBJECT (`shared struct`,
+  `shared int[]`) stores a local link id in `_block`, so it is converted with
+  `localIdToStableId` first.
+- Mixed copies work in both directions. `s1 = src` where `s1` is shared and
+  `src` private-private uses `__memcpyFarShared`; `p2 = s1` uses
+  `__memcpySharedFar`; the shared half and the private half may cross their
+  own block boundaries independently.
+- Struct assignment reaches the same helpers when both sides are
+  memory-implemented; the t352 pointer-member path still steps each member
+  through the shared walker instead (a register source has no contiguous
+  image).
+- The boundary test exposed a one-cell gap in the old walker condition: after
+  the copy loop incremented `pos`, it wrapped when `pos == capacity - 1`, so
+  the last cell of every block was skipped. A copy that touches shared memory
+  now uses `<=` (the last valid position still fits; only `pos == capacity`
+  wraps). Ordinary/ordinary copies keep the old `lessThan` form byte for byte;
+  t358/t360 pin the fixed edge on the new paths.
+- t358 checks a shared/shared copy that uses bank2 15 and continues at bank3 4;
+  t359 checks a straddling struct through both mixed and shared helpers; t360
+  checks a shared source and a private destination crossing two chains at once.
+
+### 7.57.5 Array handles over shared arrays
+
+An array with no address of its own travels as a HANDLE: one packed register
+holding the get/set helper entry points, a length and a slice offset. The
+helper body is built once for the array, so it has to walk the right chain.
+
+- Same-program handles over a shared array now use `__sharedPointerForward`
+  instead of `__pointerForward`. A fixed shared array's `_block` is a local
+  link id, so the helper resolves it to a building with `getlink` first; the
+  walker then follows the stable-id chain for the next block.
+- Previously the ordinary walker read slot 1 (a stable id) and resolved it with
+  `getlink` against the local link order. That happened to work in the natural
+  order and failed under `LINK-ORDER: reverse`, where stable id 2 is the first
+  linked block. t361 slices across bank2 15 into bank3 with reversed links.
+- A handle stored in shared memory is refused:
+  `shared int h[];` has width 1, and its helper entry points are line numbers
+  local to one program. Another processor would jump to unrelated
+  instructions. Fixed shared arrays (`shared int a[16]`) are unaffected; only
+  the open/handle form is rejected. `shared_array_handle_storage.c` covers it.
+
+### 7.57.6 Shared `auto` members, recursively
+
+`auto` makes a struct a pattern: an instance decides each member's
+representation. A shared instance always means "shared pointer" for every
+`auto` member, but the first pass only found a symbol whose OWN type was the
+template.
+
+- `sharedSpecializeType` walks the object type: arrays recurse into their
+  element, structs/unions into their members. A nested template struct is
+  replaced by its shared variant, and the containing struct keeps the new
+  member type. Pointers are left alone: their target address space belongs to
+  the pointer type, not to the containing object.
+- `shared struct Node arr[2]` and a non-template `Outer { Inner inner; }`
+  (where `Inner` is the template) now resolve instead of failing with
+  "an 'auto' pointer member ... has no decided address space yet". t362 and
+  t363 cover the array and nested cases.
+- Function-pointer signatures that name a template struct are still refused
+  (`shared_auto_function_pointer.c`): a pointer carries only a line number.
+  An `auto` parameter is still refused under `#pragma overload(none)`
+  (`auto_parameter_without_overload.c`); the overload path itself is
+  unchanged.
+
+### 7.57.7 Two-cell slots and `noinit` coverage
+
+- A shared pointer slot is TWO cells (block half + position half). They can
+  straddle a block boundary and are written one after the other, so a reader
+  that looks without synchronisation can see a torn pair. The language does
+  not make the pair atomic; the program has to use a handshake. t364 publishes
+  a pointer through a slot at bank2 15 + bank3 4, raises a volatile flag after
+  both cells are written, and the consumer waits for it. The consumer's links
+  are reversed, so the stable id is also resolved against the other order.
+  There is deliberately no test that tears on purpose: tearing is a program
+  error, not a behaviour to pin.
+- `= noinit` already excludes an array from constant folding
+  (`Optimizer.isFoldableArray`) and an encoded array is only a candidate for a
+  `const` initializer. t365 runs `#pragma optimize(array)` over a noinit array
+  and pins that the layout is not `encoded`; no new rule was needed.
+
 ### 7.58 `byname` is the user-facing name packet
 
 - `byname` stays one language concept. The representation is chosen from the
@@ -2744,3 +3003,108 @@ is now "readable + known length", and writeability is a separate question.
   `slice_of_lookup` (the encoded/lookup distinction).
   `negative/slice_of_encoded.c` is gone: its fact is now a positive.
 - Full runners after this change: check 342, negative 136, nomem 18.
+
+### 7.67 Shared pointer arithmetic across blocks
+
+- Shared blocks keep program-level stable ids in chain slots 0/1, while
+  ordinary pointers keep local link ids there. A shared pointer that is read
+  back from a slot (or points into a fixed array that straddles blocks) has no
+  static building alias, so `__pointerForward` would `getlink` a stable id and
+  walk into this processor's private chain. Two dedicated walkers now handle
+  that case: `__sharedPointerForward` and `__sharedPointerBackward`.
+- Each walker reads capacity from slot 2, the next/previous stable id from
+  slots 1/0, maps the id back to a building with an inline `select` chain, and
+  lands at `reservedSize`. Running off either end writes
+  `"shared pointer out of range"` to `__error` and stops.
+- A numeric `_block` (a fixed shared array, or an integer cast) is normalised
+  with `getlink` at the walker entry; a building is copied directly. The
+  result is building-backed. `PointerRet.offset`, pointer +/- integer and
+  `++`/`--` route shared targets through the walkers.
+- Static single-block objects keep their fast path: a shared object with a
+  `buildingAlias` (or a `memsp` value, or a `near` pointer) only adjusts its
+  offset and never touches the chain. Shared step results are deliberately not
+  marked `isNearPointer`, so a later step cannot mistake the shared chain for
+  a single-block promise.
+- Two-word values at a block boundary: `readThrough` / `writeThrough`,
+  `referenceRead` / `referenceWrite`, `MemoryRefRet` and `MemPointerRet` now
+  know whether the SLOT lives in shared storage. A shared slot peeks its
+  second cell through the shared walker; a statically known single-block slot
+  keeps the direct two-read/two-write form. The same address-space knowledge
+  is propagated through `resolveMemberExpression`, direct dereference and
+  `copyStructMembersToPointer`.
+- A shared aggregate that straddles blocks is now a valid pointer target: its
+  live pair's numeric block id is resolved to the first building with
+  `getlink`, and member access follows the shared chain. A private straddling
+  target is still refused (`E_SHARED_POINTER_DYNAMIC_TARGET`), so another
+  processor cannot reach private storage.
+- Cases: t347 (forward/backward stepping and serialization after crossing),
+  t348 (two-word member across bank2 15 / bank3 4), t349 (straddling shared
+  aggregate; former negative), t350 (`p++` / `p--` across the boundary),
+  t351 (shared pointer parameter, stepping and slot serialization), t352
+  (member-wise struct copy across the boundary), t353 (two processors with
+  different `@links` orders), t354 (one processor with reversed links) and
+  t355 (`(int)sharedPtr` / int -> shared pointer across a boundary).
+  Negative: `shared_pointer_private_straddling_object.c`.
+- The simulator can now give each processor its own block order:
+  `// LINK-ORDER: reverse` (main only) or `// LINK-ORDER: processorA=reverse`
+  (a named peer). t353 runs the peer with bank3 before bank2 while the main
+  keeps declaration order, so the peer's `bank3_id` differs from the stable
+  id; the main must still resolve the shared slot to bank3. t354 runs one
+  processor with the same reversed block order, pinning the single-program
+  path. Before this, `runProcessors` gave every program the same links, so a
+  stable-id/local-id mix-up could pass a peer test.
+- Integer addresses now follow the same two rules. `pointerToValue` reads
+  slot 3 directly when the block half is a building (`(int)sharedPtr`), and
+  `valueToPointer` starts an int -> shared pointer at the first shared block
+  and uses the shared walker. Previously both used the private chain: the
+  address was computed as 0 and the cast landed in bank2. t355 covers a
+  crossing `(int)p` / int -> shared pointer round trip.
+- Shared `memcpy` and array handles over shared storage are implemented (see
+  §7.57.4 and §7.57.5); the struct dereference copy path is covered in §7.68.
+- Full runners after this change: check 381, negative 178, nomem 18,
+  loadorder 15 + 2 exempt, layout 8, runall 267/275 (same eight known gaps).
+
+### 7.68 Struct dereference, pointer members and const correctness
+
+This batch closes three related holes that all showed up as a struct read
+from the wrong address.
+
+- `*p` / `(*p).m` on a struct or union pointer now denotes the aggregate AT
+  that address. The value layer returns the block/offset pair directly
+  (`RefPointerRet`), instead of falling through the width-2 test and reading
+  the struct's leading members as if they were a pointer. This is what makes
+  `*q = *p`, `s = *p`, `(*p).a` and `return *p` copy/read the struct contents.
+  A `return *p` from a register-valued struct now walks the pointer into the
+  `__return.<member>` slots. t366 covers direct copy, member access, a
+  by-pointer return and a union.
+- A normal pointer MEMBER of a struct is two cells (`_block` / `_pos`) in both
+  register and memory structs. Aggregate initialization and member assignment
+  now copy the pair; previously a register struct stored one word and left
+  both halves unset. A `byname` member still travels as one name register.
+  t368 covers register/memory init, assignment and a `byname` member.
+- `byname(&x)` asks for a register name while `&x` stored into a pointer
+  member needs a real block/position. When both happen to the same variable
+  the program now reports `is named by 'byname' but also has its real address
+  stored in a pointer member` instead of generating an unset block.
+  `negative/byname_and_pointer_member_address.c` covers it.
+- Const correctness:
+  - `isConstConversionSafe` compares the pointee chain: adding `const` at the
+    first pointee level is allowed; dropping it, or changing a deeper level,
+    is refused. This applies to initialization, assignment, arguments and
+    return values. Negatives cover all four directions, including deeper
+    levels and a const `memcpy` destination.
+  - Every member reached through a `const struct/union` object is const too
+    (scalar, pointer, array element and nested members), without altering the
+    writable definition for other instances.
+  - A `const T*` may initialize a `const void*` source operand of `memcpy`;
+    the checker only rejects a const DESTINATION. The builtin's two operands
+    are checked directionally, so `memcpy(dst, csrc, n)` works while
+    `memcpy(csrc, dst, n)` is refused.
+  - `?:` now keeps the side that accepts the other, so
+    `cond ? mutablePtr : constPtr` yields a const pointer in either order.
+  - Declaration qualifiers before a return type stay on the type
+    (`const char *literal()`), and `inline` may be interleaved with them.
+    The `example7b*` programs now spell `const near item_t *it`.
+- Tests: t366 (struct deref copy), t367 (const qualifiers), t368 (pointer
+  member initialization); negatives `const_*` and
+  `byname_and_pointer_member_address.c`.

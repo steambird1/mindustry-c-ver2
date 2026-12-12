@@ -4,10 +4,10 @@ put 42 into the shared array, and publish its address through the shared
 pointer slot as a stable id + offset.
 */
 auto device message1;
-volatile int main_ready = 0;
-volatile int peer_done = 0;
-int shared_data[4];
-shared int *volatile shared_slot;
+shared volatile int main_ready = 0;
+shared volatile int peer_done = 0;
+shared int shared_data[4];
+shared int *shared volatile shared_slot;
 
 void main() {
     while (!main_ready) wait(0);

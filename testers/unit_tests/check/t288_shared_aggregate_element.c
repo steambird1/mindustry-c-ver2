@@ -3,12 +3,12 @@ A shared pointer to an aggregate array element keeps the fixed-storage
 building. `&big_array[1]` must not fall back to the array's numeric link id.
 */
 /* EXPECT: 7 5 */
-/* EMIT: set [^ ]*p_block bank1 */
+/* EMIT: set [^ ]*p_block bank2 */
 /* EMIT-NOT: getlink __curb */
 auto device message1;
 
 struct Big { int a[8]; int x; };
-Big data[2];
+shared Big data[2];
 
 void main() {
     shared Big *p = &data[1];

@@ -28,7 +28,7 @@ import { SymbolEntry, Scope, TypeInfo, MemberInfo, SemanticAnalyzer } from "./mi
 
 import { Optimizer } from "./mindcOptimizer.js";
 
-import { Instruction, SingleInstruction, InstructionBuilder, MemoryBlock, MemoryBlockInfo } from "./mindcGeneratorBase.js";
+import { Instruction, SingleInstruction, InstructionBuilder, MemoryBlock, MemoryBlockInfo, validateMemoryConfiguration } from "./mindcGeneratorBase.js";
 import { ContentIdTable } from "./mindcContent.js";
 
 import { CodeGenerator } from "./mindcGenerator.js";
@@ -352,13 +352,34 @@ export class Compiler {
         this.parser = new Parser(this.lexer, parserConfig);
         this.semanticAnalyzer = new SemanticAnalyzer(this);
         this.optimizer = new Optimizer(this);
-        this.codeGenerator = new CodeGenerator(this);
+		/*
+		Validate the memory configuration BEFORE constructing the generator:
+		the MemoryManager constructor used to throw out of the Compiler
+		constructor, which the compile pipeline could not turn into a normal
+		diagnostic. Keep the errors and return them from compile().
+		*/
+		this.memoryConfigurationErrors = validateMemoryConfiguration(this.memoryInfo ?? []);
+		this.codeGenerator = this.memoryConfigurationErrors.length === 0
+			? new CodeGenerator(this) : null;
 		this.extensions = extensions;
 
     }
     
     async compile() {
         try {
+			/*
+			An invalid memory configuration is a compile error, not an
+			uncaught exception from `new Compiler`. The worker and the CLI both
+			read this through the normal result object.
+			*/
+			if (this.memoryConfigurationErrors?.length) {
+				return {
+					success: false,
+					code: "",
+					errors: this.memoryConfigurationErrors,
+					warnings: []
+				};
+			}
             // 编译管道
             const tokens = await this.lexer.tokenize();
 
@@ -547,6 +568,34 @@ export class Compiler {
 						*/
 						const handler = info.substring(info.indexOf('(') + 1, info.lastIndexOf(')')).trim();
 						optimizerConfig.checkRemote = handler === '' ? false : handler;
+					} else if (info.startsWith("shared_layout(")) {
+						/*
+						#pragma shared_layout("hash")
+						A build-time assertion on the cross-program ABI. The hash is
+						what `mindcSharedLayout.js` prints for this program; every
+						program that shares the segment should carry the same one.
+						*/
+						const body = info.substring(info.indexOf('(') + 1, info.lastIndexOf(')'));
+						const expected = String(body).trim().replace(/^["']|["']$/g, '');
+						if (!/^[0-9a-fA-F]{16}$/.test(expected)) {
+							throw new InternalGenerationFailure(
+								`#pragma shared_layout expects the 16-digit layout hash, `
+								+ `but got '${body.trim()}'`);
+						}
+						optimizerConfig.sharedLayoutExpected = expected.toLowerCase();
+					} else if (info.startsWith("checkShared")) {
+						/*
+						#pragma checkShared -- emit a startup check that every
+						configured shared block really has the capacity the program
+						was compiled against. A smaller linked memory bank would
+						otherwise silently truncate the layout.
+						*/
+						const rest = info.substring("checkShared".length).trim();
+						if (rest !== '' && rest !== '()') {
+							throw new InternalGenerationFailure(
+								`#pragma checkShared takes no arguments, but got '${rest}'`);
+						}
+						optimizerConfig.checkShared = true;
 					} else if (info.startsWith("id(")) {
 						/*
 						#pragma id(item, @myitem:300)   -- give `@myitem` the id 300
@@ -630,9 +679,34 @@ export class Compiler {
 			*/
 			const finalCode = targetCode.errors.length === 0
 				? optimizeMlog(targetCode.result) : targetCode.result;
+			/*
+			The shared-memory ABI is a compile RESULT, not a source convention:
+			two programs are compatible exactly when their manifests agree. Only
+			expose it for a successful build -- a partial allocation is not a
+			layout anyone should rely on.
+			*/
+			let layout = targetCode.errors.length === 0
+				? this.codeGenerator.memory.sharedLayout() : null;
+			/*
+			`#pragma shared_layout("hash")` is the source-level form of the
+			same check: the program pins the ABI it was written against, and a
+			later declaration that moves a shared object fails to compile
+			instead of silently reading the wrong cells.
+			*/
+			const expectedLayout = this.extraConfig.getAttribute('optimizeOption')
+				?.sharedLayoutExpected ?? null;
+			if (layout && expectedLayout && layout.hash !== expectedLayout) {
+				this.codeGenerator.addError(
+					`Shared layout is ${layout.hash}, but #pragma shared_layout `
+					+ `expects ${expectedLayout}: a shared block or object moved.`,
+					null, { code: 'E_SHARED_LAYOUT' });
+				layout = null;
+			}
+			const success = targetCode.errors.length === 0 && layout !== null;
             return {
-                success: targetCode.errors.length == 0,
+                success,
                 code: finalCode.output().join('\n'),
+                layout,
                 errors: this.getAllErrors(),
                 warnings: this.getAllWarnings()
             };

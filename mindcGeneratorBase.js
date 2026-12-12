@@ -20,6 +20,7 @@ import {
 	Instruction, InstructionBuilder, InstructionReferrer, InstructionReferrerException,
 	SingleInstruction, EmptyInstruction
 } from "./mindcInstruction.js";
+import { buildSharedLayout } from "./mindcSharedLayout.js";
 
 /* Kept importable from here, so the two halves stay one thing to import. */
 export {
@@ -205,7 +206,19 @@ export class FunctionRegisterer {
 			memoryObject.outputPointerBackwardFunction(this, '__stackframe_backward', '__stackframe_', true, stackUnderflow);
 			memoryObject.outputNearFitFunction(this, '__nearFit', '__ptr', true, stackCheck);
 		}
-		const blockCount = memoryObject.memoryBlocks.length;
+		/*
+		Shared pointers travel through a different chain: the slots hold
+		program-level stable ids rather than local link ids. Register the
+		walkers up front (they are removable, so an unused one costs nothing)
+		before any body can call them.
+		*/
+		if (memoryObject.memoryBlocks.some(block => block.role === 'shared')) {
+			memoryObject.outputSharedPointerForwardFunction(this,
+				'__sharedPointerForward', '__ptr', true);
+			memoryObject.outputSharedPointerBackwardFunction(this,
+				'__sharedPointerBackward', '__ptr', true);
+		}
+		const blockCount = memoryObject.memoryBlocks.filter(block => block.role === 'shared').length;
 		const helperMode = sharedIdMode === 'on'
 			|| (sharedIdMode !== 'off' && blockCount >= 4);
 		if (helperMode && blockCount > 0) {
@@ -250,7 +263,8 @@ export class FunctionRegisterer {
 	 * @param {MemoryManager} memoryObject
 	 */
 	outputSharedIdFunctions(memoryObject) {
-		const blocks = memoryObject.memoryBlocks ?? [];
+		const blocks = (memoryObject.memoryBlocks ?? [])
+			.filter(block => block.role === 'shared');
 		if (blocks.length === 0) return;
 		const toBuilding = new Instruction([
 			InstructionBuilder.set('__shared_building', 'null')
@@ -952,26 +966,58 @@ export class MemoryAllocationException extends Error {
 }
 
 export class MemoryBlock {
-	constructor(name, size) {
+	/**
+	 * @param {string} name
+	 * @param {number} size
+	 * @param {{role?: 'shared'|'private', stableId?: number|null}} [options]
+	 */
+	constructor(name, size, options = {}) {
 		this.name = name;
 		this.size = size;
+		/*
+		A block is PRIVATE unless it is explicitly marked shared. Only a shared
+		block can be the target of a `shared` pointer; keeping the default
+		private is what stops a shared pointer from silently reaching stack or
+		private globals.
+		*/
+		this.role = options.role === 'shared' ? 'shared' : 'private';
+		this.stableId = Number.isInteger(options.stableId) && options.stableId > 0
+			? options.stableId : null;
 		this.occupation = new Array(size);
+	}
+
+	get isShared() {
+		return this.role === 'shared';
 	}
 }
 
 export const MEMORY_RESERVE_SIZE = 4;
 
 export class MemoryBlockInfo {
-	constructor(block, position, full, parent = null) {
+	constructor(block, position, full, parent = null, role = 'private') {
 		this.block = block;
 		this.position = position;
 		this.full = full;
 		this.parent = parent;
+		this.role = role;
 		this.reservedSize = MEMORY_RESERVE_SIZE;
 	}
 
 	duplicate() {
-		return new MemoryBlockInfo(this.block, this.position, this.full, this.parent);
+		return new MemoryBlockInfo(this.block, this.position, this.full, this.parent, this.role);
+	}
+
+	/**
+	 * The next block this cursor may use. Private and shared regions do not
+	 * spill into each other: a stack frame must never be allocated in a shared
+	 * block, and a shared object must never land in a private one.
+	 */
+	nextBlockOfRole() {
+		const blocks = this.parent?.memoryBlocks ?? [];
+		for (let index = this.block + 1; index < blocks.length; index++) {
+			if ((blocks[index].role ?? 'private') === this.role) return index;
+		}
+		return -1;
 	}
 
 	// This function now only ESTIMATES (given the internal reservations!)
@@ -998,6 +1044,7 @@ export class MemoryBlockInfo {
 		if (this.parent) {
 			const block = this.parent.memoryBlocks[this.block];
 			if (!block) return false;
+			if ((block.role ?? 'private') !== this.role) return false;
 			return (this.currentRemain() > 0) && (!block.occupation[this.position]);
 		}
 		else return true;
@@ -1005,11 +1052,11 @@ export class MemoryBlockInfo {
 
 	skipToNextPage() {
 		if (this.parent) {
-			// `>=` also covers "there is no block at all", which must end the walk
-			if (this.block >= this.parent.memoryBlocks.length - 1) {
+			const next = this.nextBlockOfRole();
+			if (next < 0) {
 				this.full = true;
 			} else {
-				this.block++;
+				this.block = next;
 				this.position = this.reservedSize;
 			}
 		} else {
@@ -1107,6 +1154,71 @@ export class BuildingLinker {
 	}
 }
 
+/**
+ * Validate a memory-block configuration without throwing.
+ *
+ * The Compiler calls this before constructing the generator, so an invalid
+ * configuration is reported as a normal compile error (with a code) instead
+ * of escaping the constructor as an uncaught exception. The function still
+ * normalises `role` and `occupation`, because the rest of the compiler relies
+ * on those fields being present.
+ *
+ * @param {MemoryBlock[]} memoryBlocks
+ * @returns {{message: string, code: string}[]}
+ */
+export function validateMemoryConfiguration(memoryBlocks) {
+	const errors = [];
+	const names = new Set();
+	const stableIds = new Set();
+	for (const block of memoryBlocks ?? []) {
+		block.role = block.role === 'shared' ? 'shared' : 'private';
+		if (block.stableId !== null && block.stableId !== undefined
+			&& (!Number.isInteger(block.stableId) || block.stableId <= 0)) {
+			errors.push({
+				message: `Memory block '${block.name}' has an invalid stable id `
+					+ `'${block.stableId}': expected a positive integer`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+		}
+		if (!Number.isInteger(block.size) || block.size <= 0) {
+			errors.push({
+				message: `Memory block '${block.name}' has an invalid size `
+					+ `'${block.size}': expected a positive integer`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+			block.occupation = [];
+		} else if (!block.occupation || block.occupation.length !== block.size) {
+			block.occupation = new Array(block.size);
+		}
+		if (names.has(block.name)) {
+			errors.push({
+				message: `Duplicate memory block name '${block.name}': every `
+					+ `configured block needs its own name`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+		}
+		names.add(block.name);
+		if (block.role !== 'shared' && block.stableId) {
+			errors.push({
+				message: `Memory block '${block.name}' is private but has a `
+					+ `stable id; only shared blocks can be addressed by shared pointers`,
+				code: 'E_MEMORY_CONFIGURATION'
+			});
+		}
+		if (block.role === 'shared' && block.stableId) {
+			if (stableIds.has(block.stableId)) {
+				errors.push({
+					message: `Duplicate stable id ${block.stableId} on memory `
+						+ `block '${block.name}': shared blocks must have distinct ids`,
+					code: 'E_MEMORY_CONFIGURATION'
+				});
+			}
+			stableIds.add(block.stableId);
+		}
+	}
+	return errors;
+}
+
 export class MemoryManager {
 	// Memory block structure: { name: ..., size: ... }
 	/*
@@ -1130,18 +1242,63 @@ export class MemoryManager {
 		to succeed on a block that does not exist).
 		*/
 		const hasMemory = this.memoryBlocks.length > 0;
-		this.memoryPositionStack = [new MemoryBlockInfo(0, this.reservedSize, !hasMemory, this)];
 		this.variableReference = new Map();
+		this.validateConfiguration();
+		/*
+		Every shared allocation is recorded in declaration order. The layout
+		manifest is built from this trace: it is the only place that knows both
+		the stable id of the landing block and the cell the object starts at.
+		*/
+		this.sharedAllocations = [];
+		const privateIndex = this.memoryBlocks.findIndex(block => block.role !== 'shared');
+		const sharedIndex = this.memoryBlocks.findIndex(block => block.role === 'shared');
+		/*
+		The private cursor drives globals, stack frames and temporaries. The
+		shared cursor drives objects explicitly placed in shared memory. They
+		are separate so neither region can silently borrow the other's space.
+		*/
+		this.memoryPositionStack = [new MemoryBlockInfo(
+			privateIndex < 0 ? 0 : privateIndex,
+			this.reservedSize,
+			!hasMemory || privateIndex < 0,
+			this,
+			'private')];
+		this.sharedState = sharedIndex < 0 ? null : new MemoryBlockInfo(
+			sharedIndex, this.reservedSize, false, this, 'shared');
+		/*
+		A program-level logical id: it is independent of the runtime `@links`
+		order, so it can be stored in shared memory. Only shared blocks get one;
+		a private block has no portable identity at all.
+		*/
+		let nextStableId = 1;
 		this.memoryBlocks.forEach((single, index) => {
-			/*
-			A program-level logical id: it is independent of the runtime
-			`@links` order, so it can be stored in shared memory.
-			*/
-			if (!single.stableId) single.stableId = index + 1;
+			if (single.role === 'shared') {
+				if (!single.stableId) single.stableId = nextStableId;
+				nextStableId = Math.max(nextStableId, single.stableId + 1);
+			} else {
+				single.stableId = null;
+			}
 			for (let i = 0; i < 4; i++) {
 				single.occupation[i] = '__internal_reserve';
 			}
 		});
+	}
+
+	/**
+	 * Reject a configuration the compiler cannot represent, instead of
+	 * silently mapping a shared pointer to the wrong block.
+	 *
+	 * Kept as a throwing method for callers that construct a MemoryManager
+	 * directly; the Compiler validates first so the error becomes a normal
+	 * diagnostic instead of a constructor exception.
+	 */
+	validateConfiguration() {
+		const errors = validateMemoryConfiguration(this.memoryBlocks);
+		if (errors.length) {
+			const error = new Error(errors[0].message);
+			error.code = errors[0].code;
+			throw error;
+		}
 	}
 	
 	// Services
@@ -1166,16 +1323,45 @@ export class MemoryManager {
 		return this.memoryBlocks[this.currentState().block].size - this.currentState().position;
 	}
 	
-	assign(name, size) {
+	assign(name, size, role = 'private', initialized = true) {
 		if (this.memoryBlocks.length === 0) {
 			throw new MemoryAllocationException(name, size);
 		}
-		if (this.currentState().full) {
+		const state = role === 'shared' ? this.sharedState : this.currentState();
+		if (!state || state.full) {
 			throw new MemoryAllocationException(name, 0);
 		}
-		const pos = this.currentState().duplicate();
-		this.forwarding(size);
+		const pos = state.duplicate();
+		state.forwarding(size);
+		if (role === 'shared') {
+			const block = this.memoryBlocks[pos.block];
+			this.sharedAllocations.push({
+				name: String(name ?? ''),
+				stableId: block?.stableId ?? 0,
+				position: pos.position,
+				size,
+				initialized: initialized !== false
+			});
+		}
 		return pos;
+	}
+
+	/**
+	 * The cross-program ABI this program just produced. Only the shared half
+	 * is portable: private blocks, stack frames and temporaries belong to this
+	 * processor alone.
+	 *
+	 * @returns {{version: number, reserve: number,
+	 *   blocks: {stableId: number, size: number}[],
+	 *   objects: {name: string, stableId: number, offset: number, size: number}[],
+	 *   hash: string}}
+	 */
+	sharedLayout() {
+		return buildSharedLayout({
+			blocks: this.memoryBlocks,
+			allocations: this.sharedAllocations,
+			reservedSize: this.reservedSize
+		});
 	}
 	
 	forwarding(size) {
@@ -1207,38 +1393,94 @@ export class MemoryManager {
 	}
 	
 	outputLinkInitializer() {
-		let result = new Instruction();
-		let baseAddress = 0;
+		const result = new Instruction();
+		const blocks = this.memoryBlocks;
+		const roleOf = block => (block?.role === 'shared' ? 'shared' : 'private');
+		/*
+		Private and shared blocks form two independent chains. A private
+		pointer must never step into a shared block (and vice versa), and each
+		role has its own base-address sequence so `(int)p` does not depend on
+		the other role's layout.
+		*/
+		const previousOfRole = [];
+		const nextOfRole = [];
+		const baseOfRole = [];
+		let privateBase = 0;
+		let sharedBase = 0;
+		for (let i = 0; i < blocks.length; i++) {
+			const role = roleOf(blocks[i]);
+			let previous = -1;
+			for (let j = i - 1; j >= 0; j--) {
+				if (roleOf(blocks[j]) === role) { previous = j; break; }
+			}
+			let next = -1;
+			for (let j = i + 1; j < blocks.length; j++) {
+				if (roleOf(blocks[j]) === role) { next = j; break; }
+			}
+			previousOfRole[i] = previous;
+			nextOfRole[i] = next;
+			baseOfRole[i] = role === 'shared' ? sharedBase : privateBase;
+			const usable = Math.max(0, Number(blocks[i].size) - this.reservedSize);
+			if (role === 'shared') sharedBase += usable;
+			else privateBase += usable;
+		}
+		/*
+		Stable-id neighbours are ordered by stable id, not declaration order:
+		a private block may sit between two shared ones, and a shared pointer
+		must never step into it. They stay in registers, so the four reserved
+		cells keep their existing meaning.
+		*/
+		const shared = blocks
+			.filter(block => block.role === 'shared')
+			.sort((a, b) => (a.stableId ?? 0) - (b.stableId ?? 0));
+		const sharedIndex = new Map(shared.map((block, index) => [block, index]));
 		result.concat(InstructionBuilder.set('null_block', 'null'));
 		result.concat(InstructionBuilder.set('null_pos', 'null'));
-		for (let i = 0; i < this.memoryBlocks.length; i++) {
+		for (let i = 0; i < blocks.length; i++) {
+			const isShared = blocks[i].role === 'shared';
+			const previous = previousOfRole[i];
+			const next = nextOfRole[i];
+			const order = sharedIndex.get(blocks[i]);
+			/*
+			Private slots 0/1 hold this processor's local link ids, and only
+			link private neighbours. Shared slots hold the program-level STABLE
+			ids: both processors share the same physical cell, so local link
+			ids would overwrite each other when their @links order differs.
+			Shared pointers are single-block, so nothing walks this chain yet;
+			a future shared walk can map the stable id back to a building.
+			*/
+			const previousValue = isShared
+				? String(order === undefined || order === 0 ? 0 : shared[order - 1].stableId)
+				: (previous < 0 ? '-1' : `${blocks[previous].name}_id`);
+			const nextValue = isShared
+				? String(order === undefined || order === shared.length - 1
+					? 0 : shared[order + 1].stableId)
+				: (next < 0 ? '-1' : `${blocks[next].name}_id`);
 			result.concat(new Instruction({
-				content: 'write ' + (i === 0 ? '-1' : `${this.memoryBlocks[i-1].name}_id`) + ' ' + this.memoryBlocks[i].name + ' 0',
+				content: 'write ' + previousValue + ' ' + blocks[i].name + ' 0',
 				referrer: []
 			}));
 			result.concat(new Instruction({
-				content: 'write ' + (i === this.memoryBlocks.length - 1 ? '-1' : `${this.memoryBlocks[i+1].name}_id`) + ' ' + this.memoryBlocks[i].name + ' 1',
+				content: 'write ' + nextValue + ' ' + blocks[i].name + ' 1',
 				referrer: []
 			}));
 			result.concat(new Instruction({
-				content: 'write ' + this.memoryBlocks[i].size + ' ' + this.memoryBlocks[i].name + ' 2',
+				content: 'write ' + blocks[i].size + ' ' + blocks[i].name + ' 2',
 				referrer: []
 			}));
 			result.concat(new Instruction({
-				content: 'write ' + baseAddress + ' ' + this.memoryBlocks[i].name + ' 3',
+				content: 'write ' + baseOfRole[i] + ' ' + blocks[i].name + ' 3',
 				referrer: []
 			}));
 			/*
-			Stable-id neighbours for shared pointers. Keeping these in
-			registers avoids changing the four reserved cells of every block;
-			local pointer walking keeps using slots 0/1.
+			Stable-id neighbours for shared pointers. A private block has no
+			stable id, so both neighbours are 0 there.
 			*/
 			result.concat(InstructionBuilder.set(`__mc_prevstable_${i}`,
-				String(i === 0 ? 0 : this.memoryBlocks[i - 1].stableId)));
+				String(order === undefined || order === 0 ? 0 : shared[order - 1].stableId)));
 			result.concat(InstructionBuilder.set(`__mc_nextstable_${i}`,
-				String(i === this.memoryBlocks.length - 1 ? 0
-					: this.memoryBlocks[i + 1].stableId)));
-			baseAddress += this.memoryBlocks[i].size - this.reservedSize;
+				String(order === undefined || order === shared.length - 1
+					? 0 : shared[order + 1].stableId)));
 		}
 		return result;
 	}
@@ -1330,12 +1572,14 @@ export class MemoryManager {
 	 *        string            -- call that function, then leave the walker
 	 * @returns {void}
 	 */
-	outputPointerForwardCall(step, variable, funcReg, doReset = false, doSet = true, isNear = false) {
+	outputPointerForwardCall(step, variable, funcReg, doReset = false, doSet = true, isNear = false,
+		startBlockIndex = 0) {
 		if (doReset) isNear = false;
 		let process = new Instruction();
 		if (doReset) {
+			const start = this.memoryBlocks[startBlockIndex] ?? this.memoryBlocks[0];
 			process.concat(InstructionBuilder.set(variable + '_pos', this.reservedSize));
-			process.concat(InstructionBuilder.set(variable + '_block', `${this.memoryBlocks[0].name}_id`));
+			process.concat(InstructionBuilder.set(variable + '_block', `${start.name}_id`));
 		} else if (Number(step) === 0) {
 			/*
 			Stepping by nothing is nothing. This has to come before the `isNear`
@@ -1371,6 +1615,16 @@ export class MemoryManager {
 
 	outputSymbolForwardCall(step, symbol, funcReg, doReset = false, doSet = true, doCopy = true) {
 		const translation = symbol.accessThroughPointer ? `${symbol.getAssemblySymbol()}.__pointer` : `${symbol.getAssemblySymbol()}`;
+		/*
+		A shared slot lives in the shared address space, so its second word
+		must be reached through the shared chain. A shared object's own
+		`_block` is a numeric link id (the slot address), hence
+		`blockIsBuilding = false`.
+		*/
+		if (!doReset && symbol.isSharedStorage === true && symbol.isNearPointer !== true) {
+			return this.outputSharedPointerStepCall(step, translation, funcReg,
+				doSet, doCopy, false, false, false);
+		}
 		if (doReset || !symbol.isNearPointer) {
 			return this.outputPointerForwardCall(step, translation, funcReg, doReset, doSet);
 		}
@@ -1420,6 +1674,153 @@ export class MemoryManager {
 			InstructionBuilder.jump('{0}', 'always', null, null, [RET]),					// 8
 			...cross, ...guard, ...land, ...underflow
 		]), null, [], true, false, removable);
+	}
+
+	/**
+	 * The stable-id-to-building table, as a `select` chain.
+	 *
+	 * Shared blocks store their neighbour as a program-level STABLE id, not a
+	 * local link id, so the walk cannot `getlink` it. The table maps the id
+	 * back to this processor's building; keeping it inline makes the walker
+	 * self-contained (it does not depend on the optional shared-id helpers).
+	 *
+	 * @param {string} idOperand
+	 * @param {string} target Set to `null` when the id is unknown.
+	 * @returns {Instruction}
+	 */
+	sharedStableIdToBuilding(idOperand, target) {
+		const shared = this.memoryBlocks
+			.filter(block => block.role === 'shared')
+			.sort((a, b) => (a.stableId ?? 0) - (b.stableId ?? 0));
+		const result = new Instruction([InstructionBuilder.set(target, 'null')]);
+		for (const block of shared) {
+			result.concat(InstructionBuilder.select(target, 'equal', idOperand,
+				String(block.stableId ?? 0), block.name, target));
+		}
+		return result;
+	}
+
+	/**
+	 * Advance a SHARED pointer by `__step` cells, walking the shared chain.
+	 *
+	 * Shared blocks keep stable ids in slots 0/1, so `__pointerForward` (which
+	 * `getlink`s slot 1) would walk into this processor's private chain. This
+	 * walker reads the stable id, maps it back to a building with a `select`
+	 * chain, and lands at `reservedSize` of that building.
+	 *
+	 * The entry value of `${target}block` must be a BUILDING. A numeric
+	 * address (an integer cast, a fixed array's `_block`) is normalised with
+	 * `getlink` by the caller.
+	 *
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {string} name
+	 * @param {string} target
+	 * @param {boolean} removable
+	 * @returns {void}
+	 */
+	outputSharedPointerForwardFunction(funcReg, name = '__sharedPointerForward', target = '__ptr', removable = true) {
+		const overflow = overflowHandlerOf({ message: 'shared pointer out of range' });
+		const table = this.sharedStableIdToBuilding('__shared_nextid', `${target}block`);
+		/*
+		A label can be the target of more than one jump, and a named referrer
+		only rewrites the single instruction it was built with. Collect every
+		jump to a label and emit one referrer that patches all of them.
+		*/
+		const labels = new Map();
+		const jump = (labelName, condition, a = null, b = null) => {
+			const instruction = InstructionBuilder.jump(`{${labelName}}`, condition, a, b);
+			if (!labels.has(labelName)) labels.set(labelName, []);
+			labels.get(labelName).push(instruction);
+			return instruction;
+		};
+		const mark = labelName => new InstructionReferrer({
+			raw_replace: (variable, value) => {
+				for (const instruction of labels.get(labelName) ?? []) {
+					instruction.raw_replace(variable, value);
+				}
+			}
+		}, labelName);
+		const loopBack = jump('shared_fwd_loop', 'always');
+		const body = new Instruction([
+			InstructionBuilder.jump('{0}', 'greaterThanEq', '__mxstep', 0, [2]),
+			InstructionBuilder.end(),
+			mark('shared_fwd_loop'),
+			jump('shared_fwd_return', 'lessThanEq', '__step', 0),
+			InstructionBuilder.read('__block', `${target}block`, 2),
+			InstructionBuilder.op('sub', '__mxstep', '__block', `${target}pos`),
+			jump('shared_fwd_fit', 'lessThan', '__step', '__mxstep'),
+			/* The step does not fit in this block: consume the tail and hop. */
+			InstructionBuilder.op('sub', '__step', '__step', '__mxstep'),
+			InstructionBuilder.read('__shared_nextid', `${target}block`, 1),
+			jump('shared_fwd_overflow', 'lessThanEq', '__shared_nextid', 0)
+		]);
+		body.concat(table);
+		body.concat(InstructionBuilder.set(`${target}pos`, this.reservedSize));
+		body.concat(loopBack);
+		body.concat(mark('shared_fwd_fit'));
+		body.concat(InstructionBuilder.op('add', `${target}pos`, `${target}pos`, '__step'));
+		body.concat(InstructionBuilder.set('__step', 0));
+		body.concat(jump('shared_fwd_return', 'always'));
+		body.concat(mark('shared_fwd_overflow'));
+		body.concat(overflow);
+		body.concat(mark('shared_fwd_return'));
+		funcReg.addFunction(name, body, null, [], true, false, removable);
+	}
+
+	/**
+	 * Retreat a SHARED pointer by `__step` cells, walking the shared chain
+	 * backwards. See `outputSharedPointerForwardFunction` for the encoding.
+	 *
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {string} name
+	 * @param {string} target
+	 * @param {boolean} removable
+	 * @returns {void}
+	 */
+	outputSharedPointerBackwardFunction(funcReg, name = '__sharedPointerBackward', target = '__ptr', removable = true) {
+		const overflow = overflowHandlerOf({ message: 'shared pointer out of range' });
+		const labels = new Map();
+		const jump = (labelName, condition, a = null, b = null) => {
+			const instruction = InstructionBuilder.jump(`{${labelName}}`, condition, a, b);
+			if (!labels.has(labelName)) labels.set(labelName, []);
+			labels.get(labelName).push(instruction);
+			return instruction;
+		};
+		const mark = labelName => new InstructionReferrer({
+			raw_replace: (variable, value) => {
+				for (const instruction of labels.get(labelName) ?? []) {
+					instruction.raw_replace(variable, value);
+				}
+			}
+		}, labelName);
+		const loopBack = jump('shared_bwd_loop', 'always');
+		const cross = new Instruction([
+			/* The step does not fit before this position: consume what is used. */
+			InstructionBuilder.op('sub', '__step', '__step', '__mxstep'),
+			InstructionBuilder.read('__shared_previd', `${target}block`, 0),
+			jump('shared_bwd_overflow', 'lessThanEq', '__shared_previd', 0)
+		]);
+		cross.concat(this.sharedStableIdToBuilding('__shared_previd', `${target}block`));
+		cross.concat(InstructionBuilder.read(`${target}pos`, `${target}block`, 2));
+		cross.concat(loopBack);
+		const body = new Instruction([
+			InstructionBuilder.jump('{0}', 'greaterThanEq', '__mxstep', 0, [2]),
+			InstructionBuilder.end(),
+			mark('shared_bwd_loop'),
+			jump('shared_bwd_return', 'lessThanEq', '__step', 0),
+			InstructionBuilder.op('sub', '__mxstep', `${target}pos`, this.reservedSize),
+			jump('shared_bwd_cross', 'greaterThan', '__step', '__mxstep'),
+			/* The step fits in this block. */
+			InstructionBuilder.op('sub', `${target}pos`, `${target}pos`, '__step'),
+			InstructionBuilder.set('__step', 0),
+			jump('shared_bwd_return', 'always'),
+			mark('shared_bwd_cross')
+		]);
+		body.concat(cross);
+		body.concat(mark('shared_bwd_overflow'));
+		body.concat(overflow);
+		body.concat(mark('shared_bwd_return'));
+		funcReg.addFunction(name, body, null, [], true, false, removable);
 	}
 
 
@@ -1508,6 +1909,85 @@ export class MemoryManager {
 		return caller;
 	}
 
+	/**
+	 * Step a SHARED pointer, walking the shared chain when the whole step does
+	 * not fit in the current block.
+	 *
+	 * The register pair may be building-backed (`_block` is the building) or
+	 * numeric (`_block` is a local link id, as a fixed array keeps it). The
+	 * walker itself always sees a building: a numeric id is normalised with
+	 * `getlink` on entry. Its result is a building either way.
+	 *
+	 * `near` pointers are single-block by construction (`memsp`), so they are
+	 * a plain offset addition and never touch the chain.
+	 *
+	 * @param {string|number} step
+	 * @param {string} variable
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {boolean} doSet Write the result back into `variable`
+	 * @param {boolean} doCopy Leave the result in `__ptrblock` / `__ptrpos`
+	 * @param {boolean} blockIsBuilding `variable_block` is a building, not an id
+	 * @param {boolean} backward
+	 * @param {boolean} isNear
+	 * @returns {Instruction}
+	 */
+	outputSharedPointerStepCall(step, variable, funcReg, doSet = true, doCopy = true,
+		blockIsBuilding = true, backward = false, isNear = false) {
+		if (isNear) {
+			if (Number(step) === 0) {
+				if (doSet) return new Instruction();
+				return new Instruction([
+					InstructionBuilder.set('__ptrblock', `${variable}_block`),
+					InstructionBuilder.set('__ptrpos', `${variable}_pos`)
+				]);
+			}
+			const op = backward ? 'sub' : 'add';
+			if (doSet) {
+				const result = new Instruction([
+					InstructionBuilder.op(op, `${variable}_pos`, `${variable}_pos`, step)
+				]);
+				if (doCopy) {
+					result.concat(InstructionBuilder.set('__ptrblock', `${variable}_block`));
+					result.concat(InstructionBuilder.set('__ptrpos', `${variable}_pos`));
+				}
+				return result;
+			}
+			return new Instruction([
+				InstructionBuilder.set('__ptrblock', `${variable}_block`),
+				InstructionBuilder.op(op, '__ptrpos', `${variable}_pos`, step)
+			]);
+		}
+		const process = new Instruction();
+		if (blockIsBuilding) {
+			process.concat(InstructionBuilder.set('__ptrblock', `${variable}_block`));
+		} else {
+			process.concat(InstructionBuilder.getlink('__ptrblock', `${variable}_block`));
+		}
+		process.concat(InstructionBuilder.set('__ptrpos', `${variable}_pos`));
+		process.concat(InstructionBuilder.set('__step', step));
+		const helper = backward ? '__sharedPointerBackward' : '__sharedPointerForward';
+		process.concat(funcReg.getFunctionCall(helper, new Map([
+			['__ptrpos', '__ptrpos'], ['__ptrblock', '__ptrblock'], ['__step', '__step']
+		]), this));
+		if (doSet) {
+			process.concat(InstructionBuilder.set(`${variable}_pos`, '__ptrpos'));
+			process.concat(InstructionBuilder.set(`${variable}_block`, '__ptrblock'));
+		}
+		return process;
+	}
+
+	outputSharedPointerForwardCall(step, variable, funcReg, doSet = true, doCopy = true,
+		blockIsBuilding = true, isNear = false) {
+		return this.outputSharedPointerStepCall(step, variable, funcReg, doSet, doCopy,
+			blockIsBuilding, false, isNear);
+	}
+
+	outputSharedPointerBackwardCall(step, variable, funcReg, doSet = true, doCopy = true,
+		blockIsBuilding = true, isNear = false) {
+		return this.outputSharedPointerStepCall(step, variable, funcReg, doSet, doCopy,
+			blockIsBuilding, true, isNear);
+	}
+
 	outputPointerValueFunction(funcReg) {
 		funcReg.addFunction('__pointerValue', new Instruction([
 			InstructionBuilder.reads('__builtin_return', '__ptrblock', 3),
@@ -1527,15 +2007,56 @@ export class MemoryManager {
 	}
 
 	/**
-	 * 
-	 * @param {FunctionRegisterer} funcReg 
+	 * Emit one `__memcpy` helper.
+	 *
+	 * The copy loop itself is the same for every address space; only "how to
+	 * reach the next block" differs:
+	 *
+	 *   ordinary -- slot 1 is a LOCAL link id, follow it with `getlink`;
+	 *   shared   -- slot 1 is a program-level STABLE id, map it back to this
+	 *               processor's building with the shared select chain, and
+	 *               trap (instead of walking off the end) when it is absent;
+	 *   near     -- there is no chain at all: the pointer stays in one
+	 *               building and the copy is a plain `pos + 1`.
+	 *
+	 * Entry operands follow the same rule: ordinary/near helpers are given a
+	 * local id (the caller serialised a building), shared helpers are given a
+	 * stable id. That matches how a shared pointer is stored in memory.
+	 *
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {string} name
+	 * @param {'ordinary'|'near'|'shared'} [srcKind='ordinary']
+	 * @param {'ordinary'|'near'|'shared'} [tgtKind='ordinary']
 	 */
-	outputMemcpyFunction(funcReg, name = '__memcpy', srcNear = false, tgtNear = false) {
+	outputMemcpyFunction(funcReg, name = '__memcpy', srcKind = 'ordinary', tgtKind = 'ordinary') {
+		const srcNear = srcKind === 'near', tgtNear = tgtKind === 'near';
+		/*
+		The last-cell condition below is a one-token fix, but ordinary/ordinary
+		copies have emitted the old form for a long time and their output is
+		kept byte-identical. A copy that touches shared memory is new, and both
+		halves use the fixed boundary so a mixed copy cannot skip a cell on
+		either chain.
+		*/
+		const fixedBoundary = srcKind === 'shared' || tgtKind === 'shared';
+		const boundaryCondition = fixedBoundary ? 'lessThanEq' : 'lessThan';
 		const body = new Instruction();
 		const loopBack = InstructionBuilder.jump('{memcpy_loop}', 'always');
 		const endTest = InstructionBuilder.jump('{memcpy_end}', 'lessThanEq', '__remain', 0);
-		body.concat(InstructionBuilder.getlink('__srcblock', '__srcblock'));
-		body.concat(InstructionBuilder.getlink('__tgtblock', '__tgtblock'));
+		/*
+		A shared operand arrives as a stable id and has to become a building
+		before it can be read. A numeric entry for the other two kinds is a
+		local link id (`getlink` turns it into the building). `near` still
+		normalises its entry: its pointer value is serialised to a local id as
+		well, even though it never follows a chain afterwards.
+		*/
+		const entry = (block, kind) => kind === 'shared'
+			? new Instruction([
+				InstructionBuilder.set(`${block}_stable`, block),
+				this.sharedStableIdToBuilding(`${block}_stable`, block)
+			])
+			: InstructionBuilder.getlink(block, block);
+		body.concat(entry('__srcblock', srcKind));
+		body.concat(entry('__tgtblock', tgtKind));
 		body.concat(new InstructionReferrer(loopBack, 'memcpy_loop'));
 		body.concat(endTest);
 		body.concat(InstructionBuilder.read('__tmp', '__srcblock', '__srcpos'));
@@ -1549,24 +2070,44 @@ export class MemoryManager {
 		that is what a `memsp_near` source/destination must not do.
 		*/
 		if (!srcNear) {
-			const srcDone = InstructionBuilder.jump('{memcpy_src_ok}', 'lessThan',
+			const srcDone = InstructionBuilder.jump('{memcpy_src_ok}', boundaryCondition,
 				'__srcpos', '__srcmax');
 			body.concat(InstructionBuilder.read('__srcmax', '__srcblock', 2));
 			body.concat(InstructionBuilder.op('sub', '__srcmax', '__srcmax', 1));
 			body.concat(srcDone);
 			body.concat(InstructionBuilder.read('__curb', '__srcblock', 1));
-			body.concat(InstructionBuilder.getlink('__srcblock', '__curb'));
+			if (srcKind === 'shared') {
+				const hasNext = InstructionBuilder.jump('{memcpy_src_next}', 'greaterThan',
+					'__curb', 0);
+				body.concat(hasNext);
+				body.concat(InstructionBuilder.set('__error', '"shared pointer out of range"'));
+				body.concat(InstructionBuilder.stop());
+				body.concat(new InstructionReferrer(hasNext, 'memcpy_src_next'));
+				body.concat(this.sharedStableIdToBuilding('__curb', '__srcblock'));
+			} else {
+				body.concat(InstructionBuilder.getlink('__srcblock', '__curb'));
+			}
 			body.concat(InstructionBuilder.set('__srcpos', this.reservedSize));
 			body.concat(new InstructionReferrer(srcDone, 'memcpy_src_ok'));
 		}
 		if (!tgtNear) {
-			const tgtDone = InstructionBuilder.jump('{memcpy_tgt_ok}', 'lessThan',
+			const tgtDone = InstructionBuilder.jump('{memcpy_tgt_ok}', boundaryCondition,
 				'__tgtpos', '__tgtmax');
 			body.concat(InstructionBuilder.read('__tgtmax', '__tgtblock', 2));
 			body.concat(InstructionBuilder.op('sub', '__tgtmax', '__tgtmax', 1));
 			body.concat(tgtDone);
 			body.concat(InstructionBuilder.read('__curb', '__tgtblock', 1));
-			body.concat(InstructionBuilder.getlink('__tgtblock', '__curb'));
+			if (tgtKind === 'shared') {
+				const hasNext = InstructionBuilder.jump('{memcpy_tgt_next}', 'greaterThan',
+					'__curb', 0);
+				body.concat(hasNext);
+				body.concat(InstructionBuilder.set('__error', '"shared pointer out of range"'));
+				body.concat(InstructionBuilder.stop());
+				body.concat(new InstructionReferrer(hasNext, 'memcpy_tgt_next'));
+				body.concat(this.sharedStableIdToBuilding('__curb', '__tgtblock'));
+			} else {
+				body.concat(InstructionBuilder.getlink('__tgtblock', '__curb'));
+			}
 			body.concat(InstructionBuilder.set('__tgtpos', this.reservedSize));
 			body.concat(new InstructionReferrer(tgtDone, 'memcpy_tgt_ok'));
 		}
@@ -1577,34 +2118,54 @@ export class MemoryManager {
 	}
 
 	/**
-	 * 
-	 * @param {{block: string, pos: string}} target
-	 * @param {{block: string, pos: string}} source
-	 * @param {any} size 
-	 * @param {FunctionRegisterer} funcReg 
-	 * @param {boolean} [srcNear=false]
-	 * @param {boolean} [tgtNear=false]
+	 * The helper name for one pair of address spaces. The ordinary/near names
+	 * are kept exactly as they were (`__memcpyNearFar`, ...) so existing output
+	 * does not change.
+	 *
+	 * @param {'ordinary'|'near'|'shared'} srcKind
+	 * @param {'ordinary'|'near'|'shared'} tgtKind
+	 * @returns {string}
+	 */
+	memcpyHelperName(srcKind, tgtKind) {
+		const suffix = kind => kind === 'near' ? 'Near'
+			: (kind === 'shared' ? 'Shared' : 'Far');
+		if (srcKind === tgtKind && srcKind === 'ordinary') return '__memcpy';
+		return `__memcpy${suffix(srcKind)}${suffix(tgtKind)}`;
+	}
+
+	/**
+	 *
+	 * @param {{block: string, pos: string, prefix?: Instruction}} target
+	 * @param {{block: string, pos: string, prefix?: Instruction}} source
+	 * @param {any} size
+	 * @param {FunctionRegisterer} funcReg
+	 * @param {'ordinary'|'near'|'shared'} [srcKind='ordinary']
+	 * @param {'ordinary'|'near'|'shared'} [tgtKind='ordinary']
 	 * @returns {Instruction}
 	 */
-	outputMemcpyCall(target, source, size, funcReg, srcNear = false, tgtNear = false) {
-		const name = srcNear && tgtNear ? '__memcpyNearNear'
-			: (srcNear ? '__memcpyNearFar' : (tgtNear ? '__memcpyFarNear' : '__memcpy'));
+	outputMemcpyCall(target, source, size, funcReg, srcKind = 'ordinary', tgtKind = 'ordinary') {
+		const name = this.memcpyHelperName(srcKind, tgtKind);
 		if (!funcReg.functionCollection.has(name)) {
-			this.outputMemcpyFunction(funcReg, name, srcNear, tgtNear);
+			this.outputMemcpyFunction(funcReg, name, srcKind, tgtKind);
 		}
 		/*
 		The `memcpy` builtin resolves its pointers (a building-backed one has
 		to hand over its `_id` register); internal copies such as struct
-		assignment still pass the register prefix itself.
+		assignment still pass the register prefix itself. A caller that has to
+		convert a block operand (a shared object's local id -> stable id) can
+		attach the conversion instructions as `prefix`.
 		*/
 		const operand = value => (typeof value === 'string')
 			? { block: `${value}_block`, pos: `${value}_pos` }
 			: value;
 		const src = operand(source), tgt = operand(target);
+		const prefix = new Instruction();
+		if (src.prefix) prefix.concat(src.prefix);
+		if (tgt.prefix) prefix.concat(tgt.prefix);
 		const caller = funcReg.getFunctionCall(name,
 			new Map([["__srcblock", src.block],
 				["__srcpos", src.pos], ["__tgtblock", tgt.block],
 				["__tgtpos", tgt.pos], ["__remain", size]]), this);
-		return caller;
+		return prefix.instructions.length ? new Instruction([prefix, caller]) : caller;
 	}
 }

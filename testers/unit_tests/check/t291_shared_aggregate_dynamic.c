@@ -4,7 +4,7 @@ element index is only known at run time, and when the pointer travels through
 a function return, a shared parameter and a shared memory slot.
 */
 /* EXPECT: 7 5 7 */
-/* EMIT: set __return_block bank1 */
+/* EMIT: set __return_block bank2 */
 /* EMIT-NOT: getlink __curb */
 #pragma noinline(get)
 #pragma noinline(put)
@@ -12,8 +12,8 @@ auto device message1;
 
 typedef struct { int a[4]; int x; } Big;
 
-Big data[2];
-shared Big *volatile slot;
+shared Big data[2];
+shared Big *shared volatile slot;
 
 shared Big *get(int i) {
     return &data[i];

@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 // at run time is `MemoryBlockInfo`, and it is a type name, so nothing here
 // reads a binding from `mindcGeneratorBase.js` while this module's body runs.
 import { MemoryBlockInfo } from "./mindcGeneratorBase.js";
-import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK } from "./mindcInfrastructure.js";
+import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType, isSharedPointerType } from "./mindcInfrastructure.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
 /*
@@ -592,6 +592,23 @@ export class TypeInfo {
 
 	isNear() {
 		return this.qualifiers.includes('near');
+	}
+
+	/**
+	 * Whether this type involves shared memory: either the object itself lives
+	 * in a shared block, or its pointee / array element does.
+	 *
+	 * The optimizer uses this to keep shared accesses observable, the same way
+	 * it already treats `volatile` and `remote` targets.
+	 *
+	 * @returns {boolean}
+	 */
+	isShared() {
+		if ((this.qualifiers ?? []).includes('shared')) return true;
+		if (this.kind === 'pointer' || this.kind === 'array') {
+			return (this.pointerTo?.qualifiers ?? []).includes('shared');
+		}
+		return false;
 	}
 
 	/**
@@ -1318,10 +1335,11 @@ export class SemanticAnalyzer extends ASTVisitor {
 			{ name: 'rand', returnType: 'float', parameters: ['float']},
 			{ name: 'memcpy', returnType: 'void', parameters: ['void*', 'const void*', 'unsigned']},
 			/*
-			`memsp(bank, addr)` enters the COMPILER's flat memory space at a
-			configured memory block: addr 0 is the first usable slot of that
-			block, and later addresses continue into the following configured
-			blocks. It is an ordinary (far) pointer.
+			`memsp(bank, addr)` enters a configured memory block: addr 0 is
+			the first usable slot of that block. It is a SINGLE-BLOCK address;
+			it does not continue into the following configured blocks. The
+			declared type stays `void*` so `(int)` and `(shared T*)` casts keep
+			working, but the value is treated as near for stepping.
 
 			`memsp_near(cell, pos)` is a pointer into ONE linked building at its
 			raw slot `pos`. It is a near pointer: stepping it only adds to the
@@ -1449,8 +1467,37 @@ export class SemanticAnalyzer extends ASTVisitor {
 				return;
 			}
 			
+			const typedefBaseQualifiers = typedefNode.type?.getAttribute?.('qualifiers') ?? [];
 			typedefNode.declarators.forEach(declarator => {
 				const aliasName = declarator.name;
+				/*
+				`shared` is a storage placement, not a type property. A typedef
+				whose OBJECT would be shared has no object to place; reject it
+				so `typedef shared int sint` cannot silently mean "always in a
+				shared block". A pointer whose POINTEE is shared
+				(`typedef shared int *p`) is a real type and stays allowed.
+				*/
+				const pointerQualifiers = [
+					...(typedefNode.type?.pointerQualifiers ?? []),
+					...(declarator.pointerQualifiers ?? [])
+				].flat();
+				const pointerDepth = (typedefNode.type?.pointerDepth ?? 0)
+					+ (declarator.pointerDepth ?? 0);
+				if (pointerQualifiers.includes('shared')) {
+					this.addError(`'${aliasName}' is a shared pointer alias: 'shared' after `
+						+ `'*' places the pointer object in a shared block, which a typedef `
+						+ `cannot decide; write it on the pointer declaration instead`,
+						declarator.location);
+					return;
+				}
+				if (pointerDepth === 0
+					&& typedefBaseQualifiers.includes('shared')) {
+					this.addError(`'${aliasName}' is a shared type alias: 'shared' places `
+						+ `an object in a shared block, so write it on the object declaration `
+						+ `instead of on the typedef`,
+						declarator.location);
+					return;
+				}
 				/*
 				A direct alias of an incomplete struct must BE that type object,
 				not a copy: the later definition fills the object.
@@ -1695,6 +1742,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 				}
                 if (memberType.incomplete === true) {
                     this.addError(`Member '${member.name}' has incomplete type '${memberType.toString()}'`,
+                        member.location);
+                    return;
+                }
+                /*
+                `shared` describes where an OBJECT lives. A member has no
+                storage of its own -- the containing object owns it -- so a
+                shared-qualified member is meaningless (and would silently
+                disagree with the object's role). A pointer member whose
+                POINTEE is shared (`shared int *p`) is different and stays
+                allowed: that describes the target, not the member's storage.
+                */
+                const sharedMemberObject = memberType.kind === 'pointer'
+                    ? (memberType.qualifiers ?? []).includes('shared')
+                    : isSharedStorageType(memberType);
+                if (sharedMemberObject) {
+                    this.addError(`'${member.name}' is a shared member: 'shared' places `
+                        + `an object in a shared block, so apply it to the containing `
+                        + `object instead of one of its members`,
                         member.location);
                     return;
                 }
@@ -2395,6 +2460,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (gotType.isNear()) {
 				paramSymbol.isNearPointer = true;
 			}
+			paramSymbol.isSharedStorage = isSharedStorageType(gotType);
+			paramSymbol.isSharedPointer = isSharedPointerType(gotType);
 			/*
 			`void f(struct pt *byname q)` -- the parameter itself carries the
 			member NAMES, so it must not be treated as a block/offset pair.
@@ -2541,6 +2608,48 @@ export class SemanticAnalyzer extends ASTVisitor {
         };
         visit(this.globalScope);
     }
+
+	/**
+	 * Whether the expression is (a cast of) `memsp(...)`. A `memsp` value is a
+	 * single-block address even though its declared type is `void*`: the
+	 * initializer/assignment has to make the target pointer single-block too.
+	 *
+	 * @param {ASTNode?} node
+	 * @returns {boolean}
+	 */
+	isSingleBlockMemsp(node) {
+		if (!node) return false;
+		if (node.type === 'CastExpression') return this.isSingleBlockMemsp(node.expression);
+		if (node.type === 'BuiltinCall' || node.type === 'FunctionCall') {
+			return node.functionName === 'memsp';
+		}
+		return false;
+	}
+
+	/**
+	 * Whether a type contains a const subobject. `noinit` suppresses all
+	 * startup initialization, so it cannot be used where C requires the value
+	 * to be initialized (a const object or a const member of an aggregate).
+	 *
+	 * A pointer's const POINTEE does not make the pointer object const, so the
+	 * recursion stops at a pointer level.
+	 *
+	 * @param {TypeInfo?} type
+	 * @param {Set<any>} [seen]
+	 * @returns {boolean}
+	 */
+	typeContainsConst(type, seen = new Set()) {
+		if (!type || type.isTypeInfo !== true || seen.has(type)) return false;
+		seen.add(type);
+		if ((type.qualifiers ?? []).includes('const')) return true;
+		if (type.kind === 'array') return this.typeContainsConst(type.pointerTo, seen);
+		if (type.kind === 'pointer') return false;
+		if (type.kind === 'struct' || type.kind === 'union') {
+			return (type.members ?? []).some(member =>
+				this.typeContainsConst(member.type, seen));
+		}
+		return false;
+	}
 
 	// Modified on 1 Dec, to be verified
 	// This function has manual changes!!!
@@ -2782,6 +2891,13 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (finalType.isVLA === true) {
 				varSymbol.isVLA = true;
 			}
+			/*
+			A shared object has to live in its block. Record that before the
+			optimizer runs: the name-pointer analysis must not try to keep it in
+			a register (a name cannot describe shared memory).
+			*/
+			varSymbol.isSharedStorage = isSharedStorageType(finalType);
+			varSymbol.isSharedPointer = isSharedPointerType(finalType);
 			if (finalType.isNear()) {
 				varSymbol.isNearPointer = true;
 			}
@@ -2813,7 +2929,47 @@ export class SemanticAnalyzer extends ASTVisitor {
             const qualifiers = node.type.getAttribute('qualifiers') || [];
             varSymbol.isConst = finalType.isConst();
             varSymbol.isVolatile = finalType.isVolatile();
-			varSymbol.isExtern = finalType.isExtern();
+			varSymbol.isExtern = finalType.isExtern() || varType.isExtern()
+				|| storageClass === 'extern';
+			/*
+			Whether this program WRITES the object at startup. A shared
+			object is initialized by its owner; a `shared extern` without an
+			initializer is the non-owner's declaration and must leave the
+			cells alone. The layout manifest records this so the pairing tool
+			can report two programs that both claim the same shared object.
+			*/
+			varSymbol.hasInitializer = !!declarator.initializer;
+
+			/*
+			`= noinit` says "do not emit any startup initialization". It is a
+			special initializer, not a type qualifier; validate the cases where
+			skipping the initialization would contradict the declaration.
+			*/
+			if (declarator.noInit === true) {
+				varSymbol.isNoInit = true;
+				const noInitLocation = declarator.noInitLocation ?? declarator.location;
+				if (finalType.isConst() || this.typeContainsConst(finalType)) {
+					this.addError(`'${declarator.name}' is const, so it cannot use `
+						+ `'= noinit': a const object has to be initialized`,
+						noInitLocation);
+				}
+				if (varSymbol.isExtern) {
+					this.addError(`'${declarator.name}' is extern and cannot also use `
+						+ `'= noinit': extern objects are already initialized by their owner`,
+						noInitLocation);
+				}
+				if (baseTypeName === 'auto device' || finalType.kind === 'function'
+					|| finalType.isFunctionPointer === true || finalType.functionTo) {
+					this.addError(`'${declarator.name}' cannot use '= noinit'`,
+						noInitLocation);
+				}
+				if (requestedImpl === 'encoded'
+					|| (requestedImpl && requestedImpl.startsWith('lookup'))) {
+					this.addError(`'${declarator.name}' uses a constant array representation `
+						+ `and has no startup initialization to skip`,
+						noInitLocation);
+				}
+			}
 			
 			// 检查是否为全局变量
             varSymbol.isGlobal = this.currentScope === this.globalScope;
@@ -3042,6 +3198,15 @@ export class SemanticAnalyzer extends ASTVisitor {
                     declarator.dataType = varSymbol.extractType();
                 }
                 /*
+                `memsp` is single-block even though its declared type is `void*`
+                (a flat-int cast must stay possible). Record the property on the
+                variable so later `p[i]` does not walk the chain.
+                */
+                if (declarator.initializer && finalType?.kind === 'pointer'
+                    && this.isSingleBlockMemsp(declarator.initializer)) {
+                    varSymbol.isNearPointer = true;
+                }
+                /*
                 `int s[] = r;`: settled here, because the length has to come from
                 what `s` is given, and that is not known until now.
                 */
@@ -3075,7 +3240,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                         */
                         const reps = (canonical.templateMembers ?? []).map(mn => {
                             const m = (want.members ?? []).find(x => x.name === mn);
-                            return (m?.namePointer === true) ? 'name' : 'memory';
+                            return (m?.namePointer === true) ? 'name'
+                                : ((m?.type?.pointerTo?.qualifiers ?? []).includes('shared')
+                                    ? 'shared' : 'memory');
                         });
                         const variant = this.structVariantOf(canonical, reps);
                         const vm = variant.members ?? [], wm = want.members ?? [];
@@ -5166,6 +5333,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 		*/
 		const castSourceType = this.getExpressionType(node.expression);
 		/*
+		A shared pointer is a portable memory address. A name/remote pointer is
+		not a memory address at all, and a near pointer is tied to one building,
+		so neither can be reinterpreted as shared (or the other way round).
+		*/
+		const castSourceSpace = pointerAddressSpaceOf(castSourceType);
+		const castTargetSpace = pointerAddressSpaceOf(node.dataType);
+		if (castSourceSpace && castTargetSpace && castSourceSpace !== castTargetSpace) {
+			const incompatible = ['name', 'remote', 'near'];
+			if ((castSourceSpace === 'shared' && incompatible.includes(castTargetSpace))
+				|| (castTargetSpace === 'shared' && incompatible.includes(castSourceSpace))) {
+				this.addError(`Cannot convert a '${castSourceSpace}' pointer to `
+					+ `'${castTargetSpace}': a shared pointer is a portable memory `
+					+ `address, while name/remote/near pointers are not`,
+					node.location);
+				return;
+			}
+		}
+		/*
 		A near pointer's offset is relative to ITS building, so there is no
 		flat address to hand out: `(int)` would read that building's slot 3
 		(user data) as a block base and invent a number. The far form
@@ -5677,7 +5862,9 @@ export class SemanticAnalyzer extends ASTVisitor {
 			/*
 			The representation has to agree: a member carrying a NAME and one
 			carrying an address are not the same thing, so a name variant does
-			not convert into a struct that expects an address.
+			not convert into a struct that expects an address. The same holds
+			for a shared pointer member and an ordinary one: their stored values
+			are a stable id and a local link id.
 			*/
 				/*
 			Checked later if `from` is still a pattern: its representation is
@@ -5685,9 +5872,22 @@ export class SemanticAnalyzer extends ASTVisitor {
 			after this check runs.
 			*/
 			if (!fromIsPattern
-				&& (m.namePointer === true) !== (t.namePointer === true)) return false;
+				&& ((m.namePointer === true) !== (t.namePointer === true)
+					|| this.memberAddressSpace(m) !== this.memberAddressSpace(t))) return false;
 			return this.isSameType(m.type, t.type);
 		});
+	}
+
+	/**
+	 * The address space of a pointer member: `shared` when its POINTEE
+	 * carries the qualifier, ordinary otherwise.
+	 *
+	 * @param {any} member
+	 * @returns {'shared'|'ordinary'}
+	 */
+	memberAddressSpace(member) {
+		return (member?.type?.pointerTo?.qualifiers ?? []).includes('shared')
+			? 'shared' : 'ordinary';
 	}
 
 	/**
@@ -5712,7 +5912,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 			const fm = actual.members ?? [], em = expected.members ?? [];
 			const agree = fm.length === em.length && fm.every((m, i) =>
 				m.name === em[i].name
-				&& (m.namePointer === true) === (em[i].namePointer === true));
+				&& (m.namePointer === true) === (em[i].namePointer === true)
+				&& this.memberAddressSpace(m) === this.memberAddressSpace(em[i]));
 			if (agree) continue;
 			this.addError(`'${entry.name}' does not convert into '${entry.expected}': its 'auto' `
 				+ `members settled on a different representation than that struct spells out`,
@@ -5805,12 +6006,17 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 * @param {string[]} reps one per template member: 'name' or 'memory'
 	 * @returns {TypeInfo}
 	 */
-	structVariantOf(type, reps) {
-		const signature = reps.join('|');
-		this.structVariants = this.structVariants ?? new Map();
-		const key = `${type.name}|${signature}`;
-		const existing = this.structVariants.get(key);
-		if (existing) return existing;
+	/**
+	 * Duplicate a struct/union type together with its members.
+	 *
+	 * `TypeInfo.duplicate()` shares the `members` array, so a variant must copy
+	 * each member before changing a member type -- otherwise the pattern (and
+	 * every other variant) sees the change.
+	 *
+	 * @param {TypeInfo} type
+	 * @returns {TypeInfo}
+	 */
+	duplicateStructType(type) {
 		const copy = type.duplicate();
 		copy.members = (type.members ?? []).map(m => {
 			const cm = new MemberInfo(m.name, m.type?.duplicate?.() ?? m.type, m.offset, m.bitField);
@@ -5825,6 +6031,16 @@ export class SemanticAnalyzer extends ASTVisitor {
 		});
 		copy.bitfieldStorages = (type.bitfieldStorages ?? []).map(s =>
 			copy.members.find(m => m.name === s.name) ?? s);
+		return copy;
+	}
+
+	structVariantOf(type, reps) {
+		const signature = reps.join('|');
+		this.structVariants = this.structVariants ?? new Map();
+		const key = `${type.name}|${signature}`;
+		const existing = this.structVariants.get(key);
+		if (existing) return existing;
+		const copy = this.duplicateStructType(type);
 		const names = type.templateMembers ?? [];
 		names.forEach((memberName, i) => {
 			const m = copy.members.find(x => x.name === memberName);
@@ -5837,6 +6053,23 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (m.type && Array.isArray(m.type.qualifiers)) {
 				m.type.qualifiers = m.type.qualifiers.filter(q => q !== 'auto');
 			}
+			/*
+			Address-space variant: the member points at shared memory, so the
+			POINTEE carries `shared`. The member itself stays one pointer
+			object; the containing object's storage decides where that lives.
+			*/
+			if (reps[i] === 'shared' && m.type?.kind === 'pointer' && m.type.pointerTo) {
+				/*
+				`TypeInfo.duplicate()` is shallow: `m.type` is a new pointer
+				object, but its `pointerTo` still points into the pattern.
+				Duplicate the pointee before marking it shared, or a private
+				variant of the same struct would inherit the qualifier.
+				*/
+				const pointee = m.type.pointerTo.duplicate();
+				pointee.qualifiers = [...new Set([...(pointee.qualifiers ?? []), 'shared'])]
+					.filter(q => q !== 'auto');
+				m.type.pointerTo = pointee;
+			}
 		});
 		copy.isTemplate = false;
 		copy.variantSignature = signature;
@@ -5844,9 +6077,70 @@ export class SemanticAnalyzer extends ASTVisitor {
 		return copy;
 	}
 
+	/**
+	 * Resolve every template struct reachable from a SHARED object's type.
+	 *
+	 * `visitSharedScopes` used to look only at a symbol whose own type was a
+	 * template. A shared array of a template struct, or a non-template struct
+	 * with a template member, kept its `auto` members undecided and was
+	 * rejected. This walks the type graph: arrays recurse into their element,
+	 * structs/unions into their members. A template becomes a variant whose
+	 * pointer members all point at shared memory. Pointers themselves are left
+	 * alone -- their target's address space is part of the pointer type, not
+	 * of the containing object.
+	 *
+	 * @param {TypeInfo} type
+	 * @param {Set<TypeInfo>} [seen]
+	 * @returns {TypeInfo}
+	 */
+	sharedSpecializeType(type, seen = new Set()) {
+		if (!type || type.isTypeInfo !== true || seen.has(type)) return type;
+		seen.add(type);
+		if (type.kind === 'array') {
+			const element = this.sharedSpecializeType(type.pointerTo, seen);
+			if (element === type.pointerTo) return type;
+			const copy = type.duplicate();
+			copy.pointerTo = element;
+			return copy;
+		}
+		if (type.kind === 'pointer') return type;
+		if (type.kind !== 'struct' && type.kind !== 'union') return type;
+		const canonical = this.canonicalStructType(type);
+		if (!canonical) return type;
+		let base = type;
+		if (canonical.isTemplate === true) {
+			const names = canonical.templateMembers ?? [];
+			base = this.structVariantOf(canonical, names.map(() => 'shared'));
+			if ((type.qualifiers ?? []).length) {
+				base = base.duplicate();
+				base.qualifiers = [...new Set([
+					...(base.qualifiers ?? []), ...(type.qualifiers ?? [])
+				])];
+			}
+		}
+		let copy = null;
+		for (const member of base.members ?? []) {
+			const next = this.sharedSpecializeType(member.type, seen);
+			if (next === member.type) continue;
+			if (!copy) copy = this.duplicateStructType(base);
+			const target = copy.members.find(m => m.name === member.name);
+			if (target) target.type = next;
+		}
+		return copy ?? base;
+	}
+
 	/** The representation a struct member is given by this assignment. */
 	representationOfMemberAssignment(right) {
 		if (!right) return null;
+		/*
+		A shared pointer assignment asks for a shared member: the pointee is a
+		portable memory address, not a name and not an ordinary local address.
+		*/
+		const assignedType = this.getExpressionType(right);
+		if (assignedType && assignedType.kind === 'pointer'
+			&& isSharedPointerType(assignedType)) {
+			return 'shared';
+		}
 		let got = null;
 		this.deepWalk(right, n => {
 			if (got) return;
@@ -5922,21 +6216,21 @@ export class SemanticAnalyzer extends ASTVisitor {
 			}
 			wanted.get(ownerName).set(memberName, rep);
 		}
-		for (const [ownerName, members] of wanted) {
-			const owner = ownerOf(ownerName);
-			if (!owner) continue;
-			const declared = owner.myType?.() ?? null;
-			const type = this.canonicalStructType(declared);
-			if (!type) continue;
-			const names = type.templateMembers ?? [];
-			const reps = names.map(n => members.get(n) ?? null);
-			if (reps.some(r => !r)) {
-				const which = names.filter((n, i) => !reps[i]).join(', ');
-				this.addError(`'${ownerName}' has an 'auto' member (${which}) whose representation `
-					+ `is never decided -- store either '&x' or 'byname(&x)' into it`, null);
-				continue;
+		const applyVariant = (owner, ownerName, reps, type) => {
+			/*
+			The cached variant is shared by every instance. Object-level
+			qualifiers (`shared`, `volatile`, ...) belong to THIS instance, so
+			copy them onto a private duplicate; otherwise a shared instance
+			would lose its storage role, and a later private instance would
+			inherit it.
+			*/
+			const previous = owner.myType?.() ?? null;
+			const objectQualifiers = previous?.qualifiers ?? [];
+			let variant = this.structVariantOf(type, reps);
+			if (objectQualifiers.length) {
+				variant = variant.duplicate();
+				variant.qualifiers = [...new Set([...(variant.qualifiers ?? []), ...objectQualifiers])];
 			}
-			const variant = this.structVariantOf(type, reps);
 			if (owner.type && typeof owner.type === 'object' && owner.type.type) {
 				owner.type.type = variant;
 			} else {
@@ -5951,6 +6245,50 @@ export class SemanticAnalyzer extends ASTVisitor {
 			the read take two.
 			*/
 			this.refreshMemberFlags(ast, ownerName, variant);
+		};
+		const applied = new Set();
+		/*
+		A shared object's pointer members are always shared: the storage is in
+		a shared block, so an ordinary or name pointer would be meaningless
+		there. Apply that before the assignment-based inference below.
+		*/
+		const visitSharedScopes = scope => {
+			scope?.symbols?.forEach(symbol => {
+				if (symbol.isSharedStorage !== true) return;
+				const declared = symbol.myType?.() ?? null;
+				const variant = this.sharedSpecializeType(declared);
+				if (!variant || variant === declared) return;
+				if (symbol.type && typeof symbol.type === 'object' && symbol.type.type) {
+					symbol.type.type = variant;
+				} else {
+					symbol.type = variant;
+				}
+				symbol.structVariant = variant;
+				if (['struct', 'union'].includes(variant.kind)) {
+					symbol.templateRepSignature = (variant.variantSignature ?? 'shared');
+					this.refreshMemberFlags(ast, symbol.name, variant);
+				}
+				applied.add(symbol.name);
+			});
+			scope?.children?.forEach(visitSharedScopes);
+		};
+		visitSharedScopes(this.globalScope);
+		for (const [ownerName, members] of wanted) {
+			if (applied.has(ownerName)) continue;
+			const owner = ownerOf(ownerName);
+			if (!owner) continue;
+			const declared = owner.myType?.() ?? null;
+			const type = this.canonicalStructType(declared);
+			if (!type) continue;
+			const names = type.templateMembers ?? [];
+			const reps = names.map(n => members.get(n) ?? null);
+			if (reps.some(r => !r)) {
+				const which = names.filter((n, i) => !reps[i]).join(', ');
+				this.addError(`'${ownerName}' has an 'auto' member (${which}) whose representation `
+					+ `is never decided -- store either '&x' or 'byname(&x)' into it`, null);
+				continue;
+			}
+			applyVariant(owner, ownerName, reps, type);
 		}
 	}
 
@@ -5989,7 +6327,9 @@ export class SemanticAnalyzer extends ASTVisitor {
 			const names = this.canonicalStructType(type)?.templateMembers ?? null;
 			if (!names) return null;
 			return (type.members ?? []).filter(m => names.includes(m.name))
-				.map(m => (m.namePointer === true ? 'name' : 'memory')).join('|');
+				.map(m => (m.namePointer === true ? 'name'
+					: ((m.type?.pointerTo?.qualifiers ?? []).includes('shared') ? 'shared' : 'memory')))
+				.join('|');
 		};
 		for (const func of [...list]) {
 			const name = String(func.name ?? '');
@@ -6108,10 +6448,20 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (node.children[0].name !== ownerName) continue;
 			const memberName = node.children[1]?.name;
 			const info = (variant.members ?? []).find(m => m.name === memberName);
-			if (info?.namePointer !== true || info.type?.kind !== 'pointer') continue;
-			node.setAttribute('memberByname', true);
+			if (!info) continue;
+			/*
+			The member expression was resolved against the PATTERN, so its
+			type and memberInfo still say `auto` / an undecided address space.
+			Use the chosen variant's member for both: a shared pointer member
+			must reach codegen as shared, not as the pattern's ordinary type.
+			*/
 			node.memberInfo = info;
 			if (info.type) node.dataType = info.type;
+			if (info.namePointer === true && info.type?.kind === 'pointer') {
+				node.setAttribute('memberByname', true);
+			} else {
+				node.setAttribute('memberByname', false);
+			}
 		}
 	}
 
@@ -6122,22 +6472,22 @@ export class SemanticAnalyzer extends ASTVisitor {
 		if (type.isStrictPointerImpl()) return type;
 		this.memoryVariants = this.memoryVariants ?? new Map();
 		/*
-		A struct type has several qualified forms: `struct S` and
-		`const struct S` share a layout but not a constness. Keying the
-		memory copy by the bare name handed the const instance the
-		unqualified variant, silently dropping `const` -- and then `p->a`
-		was writable through a `const struct S *p`.
+		A struct type has several qualified forms: `struct S`, `const struct S`
+		and `shared struct S` share a layout but not their address space or
+		constness. Key the memory copy by ALL qualifiers: keying by the bare
+		name handed a const/shared instance the wrong variant, silently dropping
+		`const` (so `p->a` was writable through a `const struct S *p`) or
+		`shared` (so the object landed in a private block).
 		*/
-		const constKey = (type.qualifiers ?? []).includes('const') ? 'const' : '';
-		const variantKey = `${type.name}|${constKey}`;
+		const variantKey = `${type.name}|${[...(type.qualifiers ?? [])].sort().join(',')}`;
 		const existing = this.memoryVariants.get(variantKey);
 		if (existing) {
 			/*
-			A pointer declared AFTER the variant was created copies its
-			pointee from the struct table, which still names the register
-			type. Retarget again on every lookup so that no later pointer is
-			left believing the struct has a register representation -- `*p`
-			and `*q` would otherwise disagree about the same struct.
+			A pointer declared AFTER the variant was created copies its pointee
+			from the struct table, which still names the register type. Retarget
+			again on every lookup so that no later pointer is left believing the
+			struct has a register representation -- `*p` and `*q` would otherwise
+			disagree about the same struct.
 			*/
 			this.retargetPointersTo(type.name, existing, type.qualifiers);
 			return existing;
@@ -6148,9 +6498,9 @@ export class SemanticAnalyzer extends ASTVisitor {
 		/*
 		Every pointer to this struct must now see the memory copy: a pointer can
 		only ever point at an instance that has an address, and those are exactly
-		the ones using the copy. Only pointers with the same CONSTNESS are
-		retargeted: a writable pointer must not be moved onto the const copy (or
-		the other way round).
+		the ones using the copy. Only pointers with the SAME qualifiers are
+		retargeted: a private pointer must not be moved onto the shared copy,
+		and a writable pointer must not be moved onto the const copy.
 		*/
 		this.retargetPointersTo(type.name, copy, type.qualifiers);
 		return copy;
@@ -6166,9 +6516,11 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 * @returns {void}
 	 */
 	retargetPointersTo(structName, variant, qualifiers = variant?.qualifiers ?? []) {
-		const wantedConst = (qualifiers ?? []).includes('const');
-		const sameQualifiers = candidate =>
-			(candidate?.qualifiers ?? []).includes('const') === wantedConst;
+		const wanted = [...(qualifiers ?? [])].sort();
+		const sameQualifiers = candidate => {
+			const got = [...(candidate?.qualifiers ?? [])].sort();
+			return got.length === wanted.length && got.every((q, i) => q === wanted[i]);
+		};
 		const fixType = type => {
 			if (!type || !type.isTypeInfo) return;
 			if (type.kind === 'pointer' && type.pointerTo
@@ -7504,6 +7856,19 @@ export class SemanticAnalyzer extends ASTVisitor {
 
         if (!leftType || !rightType) {
             return;
+        }
+
+        /*
+        A `memsp` value is single-block. Remember that on the target variable
+        so `p[i]` only moves the offset; the declared type stays a plain
+        `T*` so `(int)p` is still a block-relative address.
+        */
+        if (node.operator === '=' && node.left.type === 'Identifier'
+            && this.isSingleBlockMemsp(node.right)) {
+            const symbol = this.currentScope.lookup(node.left.name) ?? null;
+            if (symbol && symbol.myType?.()?.kind === 'pointer') {
+                symbol.isNearPointer = true;
+            }
         }
 
         /*
@@ -10796,7 +11161,19 @@ export class SemanticAnalyzer extends ASTVisitor {
 						arg = reference;
 					}
 					const argType = this.getExpressionType(arg);
-					if (argType && !this.isTypeCompatible(expected[index], argType)) {
+					/*
+					`memcpy` is a raw cell copy: its helper family already
+					chooses the private, near or shared chain per operand, so
+					an address-space difference is not a reason to refuse it.
+					`void*` accepts any pointer/array; the const direction is
+					still checked (a const source may be read, a const
+					destination may not be written).
+					*/
+					const expectedType = this.getTypeInfo(expected[index]);
+					const pointerLike = !!argType
+						&& (argType.kind === 'pointer' || argType.kind === 'array');
+					if (argType && (!pointerLike
+						|| !this.isConstConversionSafe(expectedType, argType))) {
 						this.addError(
 							`Argument ${index + 1} of 'memcpy' expects '${expected[index]}', but got '${argType}'`,
 							arg.location,
@@ -11584,6 +11961,35 @@ export class SemanticAnalyzer extends ASTVisitor {
         if (this.typeToString(targetType) === this.typeToString(sourceType)) {
             return true;
         }
+		/*
+		Address spaces are part of the VALUE, not a removable qualifier.
+		Adding `shared` to a plain pointer is allowed (like `T*` -> `const T*`),
+		but dropping it is not: the stored value would change from a portable
+		(building/stable-id) form to a processor-local link id. Name, remote and
+		near pointers are different representations again and never convert
+		implicitly.
+		*/
+		/*
+		An `auto` pointer member/parameter has no decided address space yet:
+		the struct-template specialization pass settles it from the instance.
+		Until then either pointer flavour is acceptable here; checking the
+		pattern as ordinary would reject the very assignments that decide it.
+		*/
+		const hasAutoSpace = type => !!type && type.kind === 'pointer'
+			&& ((type.qualifiers ?? []).includes('auto')
+				|| (type.pointerTo?.qualifiers ?? []).includes('auto'));
+		if (targetType.kind === 'pointer' && sourceType.kind === 'pointer'
+			&& (hasAutoSpace(targetType) || hasAutoSpace(sourceType))) {
+			return true;
+		}
+		const pointerLike = kind => kind === 'pointer' || kind === 'array';
+		const targetSpace = pointerLike(targetType.kind) ? pointerAddressSpaceOf(targetType) : null;
+		const sourceSpace = pointerLike(sourceType.kind) ? pointerAddressSpaceOf(sourceType) : null;
+		if (targetSpace && sourceSpace && targetSpace !== sourceSpace
+			&& (targetSpace === 'shared' || sourceSpace === 'shared')) {
+			const addsShared = targetSpace === 'shared' && sourceSpace === 'ordinary';
+			if (!addsShared) return false;
+		}
 		if (!strictCompatible) {
 			if (specialContents.includes(targetType.name) && specialContents.includes(sourceType.name)) {
 				/*

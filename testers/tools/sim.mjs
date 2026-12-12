@@ -787,17 +787,22 @@ export class Processor {
  *
  *   - every program's registers ARE its processor building's `vars`, so
  *     `read x processor1 "n"` finds what the other program really stored;
- *   - every program numbers its links the SAME way, because a pointer is a
- *     link INDEX and that index only means anything if both sides agree. The
- *     links are one message board, then the shared memory blocks, then the
- *     processors -- always in this order, for every program.
+ *   - a private pointer is a link INDEX, so two programs exchanging one have
+ *     to agree on the order. The default links are one message board, then
+ *     the shared memory blocks, then the processors, for every program.
+ *     `options.linkOrder` can reverse a chosen program's block order: a
+ *     SHARED pointer stores a program-level stable id, so it must keep
+ *     working when the two processors number the blocks differently.
  *
  * @param {{name: string, code: string, deviceName?: string}[]} sources
  *        The LAST entry is the program under test; the others are the peers it
  *        talks to. `deviceName` is the name the OTHER programs know it by
  *        (`auto device processor1`), and defaults to its own name.
  * @param {{memoryBlocks?: {name: string, size: number}[], devices?: Object,
- *          maxSteps?: number, initSteps?: number}} [options]
+ *          maxSteps?: number, initSteps?: number,
+ *          linkOrder?: string | string[]}} [options]
+ *        `linkOrder[i]` (`'natural'` or `'reverse'`) chooses source i's
+ *        memory-block link order; a bare string applies to every source.
  */
 export function runProcessors(sources, options = {}) {
 	const blocks = (options.memoryBlocks ?? [{ name: 'bank1', size: 64 }, { name: 'bank2', size: 64 }])
@@ -810,15 +815,27 @@ export function runProcessors(sources, options = {}) {
 	const selves = sources.map(src => makeDevice('@micro-processor', src.name));
 	const nameFor = i => sources[i].deviceName ?? sources[i].name;
 	const shared = options.devices ?? {};
+	/*
+	`linkOrder` is per source: `'natural'` (declaration order) or
+	`'reverse'`. Reversing only the memory blocks keeps the message board
+	first and the processor links last, so `printer`/`remote` lookups are
+	unchanged while the block indices really do differ.
+	*/
+	const orderFor = i => {
+		const spec = options.linkOrder;
+		const value = Array.isArray(spec) ? spec[i] : spec;
+		return String(value ?? 'natural').toLowerCase() === 'reverse' ? 'reverse' : 'natural';
+	};
 	const procs = sources.map((src, i) => {
 		const devices = { ...shared };
 		for (let j = 0; j < sources.length; j++) {
 			if (j === i) continue;
 			devices[nameFor(j)] = selves[j];
 		}
+		const orderedBlocks = orderFor(i) === 'reverse' ? [...blocks].reverse() : blocks;
 		return new Processor(parseProgram(src.code), {
 			self: selves[i],
-			links: [makeDevice('@message', 'message1'), ...blocks, ...selves],
+			links: [makeDevice('@message', 'message1'), ...orderedBlocks, ...selves],
 			devices,
 			maxSteps: options.maxSteps ?? 5_000_000,
 			sensorProvider: options.sensorProvider ?? null,

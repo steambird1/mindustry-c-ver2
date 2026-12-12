@@ -453,25 +453,40 @@ void main() {
                     <div class="card-body">
                         <div class="row mb-3">
                             <div class="col-12">
-                                <p class="text-muted">配置每个内存块的编号和大小（以字节为单位）：</p>
+                                <p class="text-muted">配置每个内存块的编号、大小和用途：</p>
+                                <p class="text-muted small mb-0">
+                                    私有块用于栈和普通全局变量；共享块用于 <code>shared</code> 指针指向的数据。
+                                    建议至少保留一个私有块，只有需要跨处理器共享的块才标成共享。
+                                </p>
                             </div>
                         </div>
                         
                         <div id="memory-blocks-container">
                             <div class="memory-block-item">
-                                <div class="row align-items-center">
-                                    <div class="col-md-5">
+                                <div class="row align-items-center g-2">
+                                    <div class="col-md-3">
                                         <label class="form-label">内存块名称</label>
                                         <input type="text" class="form-control memory-block-name" value="cell1" required>
                                     </div>
-                                    <div class="col-md-5">
+                                    <div class="col-md-2">
                                         <label class="form-label">内存块大小</label>
                                         <div class="input-group">
                                             <input type="number" class="form-control memory-block-size" min="1" value="64" required>
                                             <span class="input-group-text">字节</span>
                                         </div>
                                     </div>
-                                    <div class="col-md-2 text-center">
+                                    <div class="col-md-2">
+                                        <label class="form-label">用途</label>
+                                        <select class="form-select memory-block-role">
+                                            <option value="private" selected>私有</option>
+                                            <option value="shared">共享</option>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-2">
+                                        <label class="form-label">稳定 ID</label>
+                                        <input type="number" class="form-control memory-block-stable-id" min="1" placeholder="自动">
+                                    </div>
+                                    <div class="col-md-3 text-center">
                                         <button type="button" class="btn btn-danger btn-sm mt-md-4 remove-memory-btn">
                                             删除
                                         </button>
@@ -1088,19 +1103,30 @@ void main() {
                 newBlock.className = 'memory-block-item';
                 
                 newBlock.innerHTML = `
-                    <div class="row align-items-center">
-                        <div class="col-md-5">
+                    <div class="row align-items-center g-2">
+                        <div class="col-md-3">
                             <label class="form-label">内存块名称</label>
                             <input type="text" class="form-control memory-block-name" value="cell${blockCount+1}" required>
                         </div>
-                        <div class="col-md-5">
+                        <div class="col-md-2">
                             <label class="form-label">内存块大小</label>
                             <div class="input-group">
                                 <input type="number" class="form-control memory-block-size" min="1" value="64" required>
                                 <span class="input-group-text">字节</span>
                             </div>
                         </div>
-                        <div class="col-md-2 text-center">
+                        <div class="col-md-2">
+                            <label class="form-label">用途</label>
+                            <select class="form-select memory-block-role">
+                                <option value="private" selected>私有</option>
+                                <option value="shared">共享</option>
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label class="form-label">稳定 ID</label>
+                            <input type="number" class="form-control memory-block-stable-id" min="1" placeholder="自动">
+                        </div>
+                        <div class="col-md-3 text-center">
                             <button type="button" class="btn btn-danger btn-sm mt-md-4 remove-memory-btn">
                                 删除
                             </button>
@@ -1465,12 +1491,43 @@ void main() {
                 memoryItems.forEach((item, index) => {
                     const nameInput = item.querySelector('.memory-block-name');
                     const sizeInput = item.querySelector('.memory-block-size');
+                    const roleInput = item.querySelector('.memory-block-role');
+                    const stableIdInput = item.querySelector('.memory-block-stable-id');
+                    const stableId = stableIdInput && stableIdInput.value
+                        ? parseInt(stableIdInput.value) : null;
                     config.push({
                         name: (nameInput && nameInput.value) ? nameInput.value : `cell${index + 1}`,
-                        size: (sizeInput && parseInt(sizeInput.value)) ? parseInt(sizeInput.value) : 64
+                        size: sizeInput && sizeInput.value ? parseInt(sizeInput.value) : NaN,
+                        role: roleInput && roleInput.value === 'shared' ? 'shared' : 'private',
+                        stableId: Number.isInteger(stableId) ? stableId : null
                     });
                 });
                 return config;
+            }
+
+            // 返回第一条配置错误，没有错误时返回 null
+            function validateMemoryConfig(config) {
+                const names = new Set();
+                const stableIds = new Set();
+                for (const block of config) {
+                    if (!block.name) return '内存块名称不能为空';
+                    if (names.has(block.name)) return `内存块名称重复：${block.name}`;
+                    names.add(block.name);
+                    if (!Number.isInteger(block.size) || block.size <= 0) {
+                        return `内存块 ${block.name} 的大小必须是正整数`;
+                    }
+                    if (block.role === 'private' && block.stableId !== null) {
+                        return `私有内存块 ${block.name} 不能设置稳定 ID`;
+                    }
+                    if (block.role === 'shared' && block.stableId !== null) {
+                        if (block.stableId <= 0) return `内存块 ${block.name} 的稳定 ID 必须是正整数`;
+                        if (stableIds.has(block.stableId)) {
+                            return `稳定 ID 重复：${block.stableId}`;
+                        }
+                        stableIds.add(block.stableId);
+                    }
+                }
+                return null;
             }
 
             // 用编译结果刷新界面（Worker 与主线程两条路径共用）
@@ -1549,6 +1606,12 @@ void main() {
                 }
 
                 const memory = collectMemoryConfig();
+                const memoryError = validateMemoryConfig(memory);
+                if (memoryError) {
+                    showCompileStatus('error', '配置错误', memoryError);
+                    outputText.textContent = '内存块配置错误：' + memoryError;
+                    return;
+                }
 
                 showCompileStatus('compiling', '编译中', '正在编译代码（后台线程）...');
                 outputText.textContent = '编译中...';
@@ -1571,7 +1634,10 @@ void main() {
                     console.log = () => {};
                     console.warn = () => {};
                     try {
-                        const blocks = memory.map(b => new MemoryBlock(b.name, b.size));
+                        const blocks = memory.map(b => new MemoryBlock(b.name, b.size, {
+                            role: b.role,
+                            stableId: b.stableId
+                        }));
                         const compiler = new Compiler(code, blocks, null);
                         const result = await compiler.compile();
                         console.log = originalLog;

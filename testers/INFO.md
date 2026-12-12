@@ -7,19 +7,20 @@
 > 草稿目录，里面只有 `patch_*.py`、`dbg*.mjs` 之类的脚本，**没有 `check.mjs`**。
 > 所以必须写 `node ..\tools\check.mjs`，不能写 `node tools\check.mjs`。
 
-## 五个 runner
+## 六个 runner
 
 全部在 `testers/tools/` 下。
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **342 passed, 0 failed**（259 shape assertions, 1528 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
-| `node ..\tools\negative.mjs` | `negative/` | **136 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
+| `node ..\tools\check.mjs` | `check/` | **381 passed, 0 failed**（310 shape assertions, 1708 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\negative.mjs` | `negative/` | **178 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
-| `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **14 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
+| `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **15 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
+| `node ..\tools\layout.mjs` | `layout/` | **8 passed, 0 failed** | 编译两个程序，比对共享内存 manifest 的指纹；也可 `--check a.c b.c` |
 | `node ..\tools\runall.mjs` | 14 个目录：`suite/` `mem/` `arr/` `arr2/` `ptr2/` `stack/` `tests/` `uc/` `cases/` `exttests/` `hdr/` `t/` `big/` `u/` | **267/275**（8 个已知坏例以 KNOWN-GAP 如实上报，不算失败） | 能编译、能跑完不崩；带 `EXPECT:` 的还比对输出 |
 
-默认给两块 64 格内存（`bank1`、`bank2`），目标版本 154.3。
+默认给三块 64 格内存（`bank1`、`bank1b` 为 private，`bank2` 为 shared），目标版本 154.3。
 `loadorder.mjs` 豁免 `mindcCompileWorker.js` 与 `mindcHighlightWorker.js`（它们需要 `self`）。
 
 ### loadorder.mjs 为什么必须一进程一入口
@@ -50,6 +51,10 @@
 | `PEER: <名字>[=文件]` | `check/` | 另一个处理器的程序，见下文「`check/peers/`」 |
 | `SELF: <名字>` | `check/` | 对端认识本程序处理器的名字（双向通信用） |
 | `INTERLEAVE` | `check/` | 对端必须与主程序并发跑（互斥、握手类算法）。冒号可写可不写 |
+| `LINK-ORDER: reverse` | `check/` | 反转主程序的 memory-block `@links` 顺序；也可写 `名字=reverse` 给某个 peer 单独指定（`main` 表示主程序）。共享指针必须靠 stable id 跨过不同的顺序 |
+| `LAYOUT: match` / `mismatch` | `layout/` | 两个程序的共享内存 manifest 必须相同 / 必须不同（默认 `match`） |
+| `LAYOUT-WHY: <文本>` | `layout/` | 当期望 `mismatch` 时，至少一条差异必须包含这段文字 |
+| `LAYOUT-WARN: <文本>` | `layout/` | 至少一条兼容性警告必须包含这段文字（例如双方都初始化同一个对象） |
 | `NO-INVARIANT` | `check/` | 跳过下面的 pragma 不变性重跑 |
 | `NO-INVARIANT: optimize(array)` | `check/` | 只跳过列出的这几个 pragma |
 | `MESSAGE: <正则>` | `negative/` | 错误信息**必须**匹配一条（每行一条） |
@@ -66,9 +71,10 @@
 | `EXPECT: a b c` | `runall/` | 期望输出，与 `check.mjs` 同样的逐行比对；runall 目录里只有 6 个文件带它 |
 
 `check/` 的 pragma 不变性：每个用例都会被加上各种 `optimize(...)` 变体**重跑一遍**，
-输出必须完全一致。**任何 pragma 都不得改变程序输出。** 目前 271 个用例里只有
-t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `pointer` / `struct_pointer`
-这些变体本身要求 v150+。
+输出必须完全一致。**任何 pragma 都不得改变程序输出。** 目前只有
+t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编译，而
+`pointer` / `struct_pointer` 这些变体本身要求 v150+；t353 和 t269 一样是
+双处理器 INTERLEAVE 握手用例，跳过变体重跑。
 
 重跑时变体是写成**真实文件**（`check/<名字>__INV.c`）再交给 `simulate` 的，不是把
 源码文本喂进去。因为 `simulate` 是按**文件路径**去解析 `// PEER:` 的；只给文本的话
@@ -76,13 +82,13 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 
 ## 目录地图
 
-`testers/unit_tests/` 下共 **754 个 `.c`，全部有 runner**（323 + 12 + 126 + 18 + 275 = 754）：
+`testers/unit_tests/` 下共 **884 个 `.c`，全部有 runner**（381 + 16 + 178 + 18 + 275 + 8 + 8 = 884；最后两项是 `layout/` 和 `layout/peers/`）：
 
 | 目录 | 文件数 | 谁来跑 |
 |---|---|---|
-| `check/` | 323 | `check.mjs`（同时驱动 `check/peers/` 的 12 个对端，见下文） |
+| `check/` | 381 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
 | `t/` | 98 | `runall.mjs`（早期按主题分的用例，`2dc683e` 起纳入） |
-| `negative/` | 126 | `negative.mjs` |
+| `negative/` | 178 | `negative.mjs` |
 | `suite/` | 50 | `runall.mjs` |
 | `mem/` | 25 | `runall.mjs` |
 | `tests/` | 25 | `runall.mjs`（另有手工的 `batch.mjs [baseline]`） |
@@ -90,7 +96,9 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 | `ptr2/` | 13 | `runall.mjs` |
 | `hdr/` | 12 | `runall.mjs`（另有手工的 `hdr.mjs` / `hdrsim.mjs`） |
 | `arr2/` | 11 | `runall.mjs` |
-| `peers/` | 12 | 不是独立用例：由 `check.mjs` 代它们的属主跑 |
+| `peers/` | 16 | 不是独立用例：由 `check.mjs` 代它们的属主跑 |
+| `layout/` | 8 | `layout.mjs`（同时驱动 `layout/peers/` 的 8 个对端） |
+| `layout/peers/` | 8 | 不是独立用例：由 `layout.mjs` 代它们的属主跑 |
 | `big/` | 8 | `runall.mjs` |
 | `nomem/` | 18 | `nomem.mjs` |
 | `u/` | 6 | `runall.mjs` |
@@ -104,7 +112,7 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 
 ## check/ 的编号约定
 
-`check/` 用 `tNN_主题.c` 命名，**编号 1–329 已用满，没有空号**，下一个用例是 `t330`。
+`check/` 用 `tNN_主题.c` 命名，**编号 1–368 已用满，没有空号**，下一个用例是 `t369`。
 另有 13 个不带编号的（`m1`–`m3`、`n1`–`n2`、`rw1`–`rw2`、`seq1`、`memsp2`–`memsp3`），
 它们早于编号制，保留原名。
 
@@ -115,7 +123,7 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 
 ### `check/peers/` —— 对端处理器
 
-`check/peers/` 里的 11 个 `.c` **不参与 `check.mjs` 自己的用例循环**——它们是**另一个
+`check/peers/` 里的 15 个 `.c` **不参与 `check.mjs` 自己的用例循环**——它们是**另一个
 处理器的程序**。用到的用例在注释里声明（由 `runsim.mjs:126` 解析）：
 
 ```c
@@ -133,7 +141,22 @@ t214、t216 和 t221 声明 `NO-INVARIANT`：它们固定用 148 编译，而 `p
 `INTERLEAVE` 是给互斥算法用的（`t105`/`t106`/`t108` 三个 Peterson 实现）：
 它们要真的抢同一个变量，先跑完再跑就争不起来了。
 
-当前用到的：`t92`、`t101`–`t106`、`t108`、`t123`、`t246`（`t106` 用两个对端，`t246`/`t249`/`t250` 共用 `t246.peer.c`，共 11 个对端文件）。
+当前用到的：`t92`、`t101`–`t106`、`t108`、`t123`、`t246`、`t353`–`t355`、`t364`（`t106` 用两个对端，`t246`/`t249`/`t250` 共用 `t246.peer.c`，`t353`–`t355` 各有一个跨块/跨顺序对端，`t364` 是双 cell 指针槽的握手，共 16 个对端文件）。
+
+### `layout/` —— 跨程序共享内存 ABI
+
+`layout.mjs` 不运行程序，它编译两个程序并比对 `Compiler.compile()` 返回的
+`layout`（`mindcSharedLayout.js`）。这抓到的是运行时才会暴露的错位：两个程序都编译
+成功，但同一个 `shared` 对象落在不同的 cell。
+
+- 每个用例是一个普通 `.c`，用 `// PEER: 名字=文件` 指向对端；对端有自己的
+  `// MEMORY:` 时用它，否则沿用主程序的配置。
+- `// LAYOUT: match`（默认）或 `mismatch`；`// LAYOUT-WHY:` 要求某条差异包含该文字。
+- `// LAYOUT-WARN:` 要求出现某条兼容性警告（例如双方都初始化同一个对象）。
+- 指纹对 shared 块/对象的**名字**、private 布局和 `@links` 顺序不敏感；对 shared
+  块的声明顺序、`stableId`、大小、对象顺序/offset/size 敏感。
+- 部署前也可以直接跑 `node ../tools/layout.mjs --check a.c b.c`，它会打印两边的
+  指纹和差异。
 
 ### 分段覆盖
 

@@ -21,7 +21,7 @@ import { Instruction, InstructionBuilder, InstructionReferrer, MemoryBlock, Memo
 import { findRecursiveFunctions } from "./mindcBase.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
-import { ensureMemspHelper, ensureMemspForward, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
+import { ensureMemspHelper, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
 	RemoteStructPointerRet,
 	NameArrayRet, ArrayHandleRet, ensureArrayHandle, arrayLengthOfType, componentCountOf, isFlatComponentType, CATEGORY_ALIASES, Globals, VariableRet, ImmediateRet, BasicRet, IntRet, BitfieldRet, BoolRet, FloatRet, ContentRet, packHandle, resliceHandle, HANDLE_MASK, HANDLE_FIELD_BITS, HANDLE_LENGTH_MASK, HANDLE_LENGTH_SHIFT, HANDLE_OFFSET_MASK,
 	isNamePointerType, registerElementLayoutOf, structStorageLeafPathsOf, packedStructLookupCompatible,
@@ -30,7 +30,8 @@ import { ensureMemspHelper, ensureMemspForward, remoteDeviceRegOf, remoteNameReg
 	symbolRef, ExportRet, valueClassOf, readThrough, writeThrough, pointerStep,
 	RegistryStructRet, NamePointerRet, MemoryNamePointerRet,
 	arrayRetOf, selectArrayImplementation, accessCostOf,
-	pointerToValue, valueToPointer, contentTypeOf, SPECIAL_CONTENT_TYPES, fixedBuildingAliasOf, isSharedPointerType, isNameableRegisterStruct,
+	pointerToValue, valueToPointer, contentTypeOf, SPECIAL_CONTENT_TYPES, fixedBuildingAliasOf, isSharedPointerType, isSharedStorageType, isNameableRegisterStruct, pointerAddressSpaceOf,
+	stableIdOfBlock, buildingToStableId, localIdToStableId,
 	arithmetic, widthOfType, knownContentIdOf, memberTypeOf, InvalidCastException, InfrastructureNotImplementedExpection,
 	ENCODED_OFFSET, ENCODED_RADIX
  } from "./mindcInfrastructure.js";
@@ -117,6 +118,7 @@ export class CodeGenerator extends ASTVisitor {
         this.outputCode = new Instruction();
 		this.memory = new MemoryManager(compiler.memoryInfo);
 		const optimizeOption = compiler?.extraConfig?.getAttribute('optimizeOption') ?? {};
+		this.checkShared = optimizeOption.checkShared === true;
 		this.functionManagement = new FunctionRegisterer(this.memory,
 			optimizeOption.stackCheck, optimizeOption.stackUnderflow,
 			optimizeOption.sharedIdMode ?? 'auto');
@@ -152,6 +154,31 @@ export class CodeGenerator extends ASTVisitor {
 		this.guaranteeTemporarySymbolReg = true;
 	}
     
+	/**
+	 * `#pragma checkShared`: every configured shared block has to exist and be
+	 * at least as large as the layout this program was compiled against. The
+	 * build-time manifest compares the CONFIGURATIONS; this reads the actual
+	 * capacity slot at startup, so a smaller linked bank is caught before the
+	 * first shared read.
+	 *
+	 * @returns {Instruction}
+	 */
+	outputSharedMemoryCheck() {
+		const result = new Instruction();
+		const shared = this.memory.memoryBlocks.filter(block => block.role === 'shared');
+		shared.forEach((block, index) => {
+			result.concat(InstructionBuilder.read('__sharedcap', block.name, 2));
+			const fits = InstructionBuilder.jump(`{shared_ok_${index}}`,
+				'greaterThanEq', '__sharedcap', String(block.size));
+			result.concat(fits);
+			result.concat(InstructionBuilder.set('__error',
+				'"shared memory is smaller than the compiled layout"'));
+			result.concat(InstructionBuilder.stop());
+			result.concat(new InstructionReferrer(fits, `shared_ok_${index}`));
+		});
+		return result;
+	}
+
 	/**
 	 * 
 	 * @param {ASTNode} ast Root program node of the program
@@ -202,6 +229,7 @@ export class CodeGenerator extends ASTVisitor {
 			if (!noMemory) {
 				result.concat(buildings.outputLinkInitializer());
 				result.concat(this.memory.outputLinkInitializer());	
+				if (this.checkShared) result.concat(this.outputSharedMemoryCheck());
 			}
 			/*
 			`memsp_near` needs the link INDEX of a building. For one that is
@@ -424,6 +452,94 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
+	 * A shared object lives in shared memory, so every pointer reachable
+	 * through its type must also point at shared memory. Walk the type graph
+	 * and reject the combinations that cannot be portable:
+	 *
+	 *   - an ordinary pointer member/element;
+	 *   - `byname` / `byvaluename` / `near` / `remote` pointers;
+	 *   - function pointers and device handles.
+	 *
+	 * Self-referential structs are handled with `seen`.
+	 *
+	 * @param {TypeInfo} type
+	 * @param {any} location
+	 * @param {Set<any>} [seen]
+	 * @returns {void}
+	 */
+	validateSharedStorageType(type, location, seen = new Set()) {
+		if (!type || type.isTypeInfo !== true || seen.has(type)) return;
+		seen.add(type);
+
+		const isFunction = type.kind === 'function'
+			|| type.isFunctionPointer === true
+			|| !!type.functionTo
+			|| (type.kind === 'pointer'
+				&& (type.pointerTo?.kind === 'function'
+					|| type.pointerTo?.isFunctionPointer === true));
+		if (isFunction) {
+			this.addError('a function pointer cannot be stored in shared memory: '
+				+ 'its line number is local to one program', location);
+			return;
+		}
+
+		if (type.kind === 'device' || type.name === 'device') {
+			this.addError('a device handle cannot be stored in shared memory: '
+				+ 'it names a building on this processor', location);
+			return;
+		}
+
+		if (type.kind === 'pointer') {
+			const space = pointerAddressSpaceOf(type);
+			if (space === 'name' || space === 'remote' || space === 'near') {
+				this.addError(`a ${space} pointer cannot be stored in shared memory: `
+					+ `its representation is not a shareable memory address`, location);
+				return;
+			}
+			const autoQualifiers = [
+				...(type.qualifiers ?? []),
+				...(type.pointerTo?.qualifiers ?? [])
+			];
+			if (autoQualifiers.includes('auto')) {
+				this.addError('an \'auto\' pointer member of a shared object has no '
+					+ 'decided address space yet: write an explicit shared pointee '
+					+ '(\'shared T *p\') for now', location);
+				return;
+			}
+			if (!isSharedPointerType(type)) {
+				this.addError('a pointer stored in shared memory must point at shared '
+					+ 'memory: write \'shared T *\'', location);
+				return;
+			}
+			this.validateSharedStorageType(type.pointerTo, location, seen);
+			return;
+		}
+
+		if (type.kind === 'array') {
+			/*
+			A handle is ONE packed register holding the get/set helper entry
+			points -- line numbers in THIS program. Another processor would
+			unpack its own helpers, or read whatever happens to be at those
+			addresses. A fixed array has a memory image and is fine.
+			*/
+			if (widthOfType(type) === 1) {
+				this.addError('an array handle cannot be stored in shared memory: '
+					+ 'its accessor entry points are line numbers local to one program',
+					location);
+				return;
+			}
+			this.validateSharedStorageType(type.pointerTo, location, seen);
+			return;
+		}
+
+		if (type.kind === 'struct' || type.kind === 'union') {
+			for (const member of type.members ?? []) {
+				this.validateSharedStorageType(member.type, location, seen);
+			}
+		}
+	}
+
+	/**
 	 * Work out the storage class of one symbol: whether it lives in memory, and
 	 * whether its value is a pointer.
 	 *
@@ -436,6 +552,54 @@ export class CodeGenerator extends ASTVisitor {
 		const kind = (type && type.kind) ? type.kind : 'basic';
 		const isStructLike = ['struct', 'union'].includes(kind);
 		const isPointerLike = ['pointer', 'array'].includes(kind);
+		/*
+		`shared` on the OBJECT (`shared int data[4]`, `int *shared slot`)
+		places it in a shared block. `shared int *p` is different: only the
+		pointee is shared, and `p` itself stays private.
+		*/
+		/*
+		A shared pointee and a name/near/remote pointer representation are two
+		incompatible address spaces. The conversion rules already refuse a
+		cast between them; the declaration itself has to be refused too.
+		*/
+		if (kind === 'pointer' && isSharedPointerType(type)) {
+			const space = pointerAddressSpaceOf(type);
+			if (space === 'name' || space === 'near' || space === 'remote') {
+				this.addError(`'${symbol.name}' combines a shared pointee with a `
+					+ `${space} pointer: 'shared' and '${space}' are different address `
+					+ `spaces and do not convert`,
+					symbol.location);
+			}
+		}
+		const sharedStorage = isSharedStorageType(type);
+		if (sharedStorage && symbol.kind !== 'function') {
+			if (symbol.kind === 'parameter') {
+				this.addError(`'${symbol.name}' is a shared object parameter: a `
+					+ `shared object needs a fixed memory block, while a parameter `
+					+ `lives in the current stack frame`, symbol.location);
+			} else if (symbol.scope !== this.semantic?.globalScope) {
+				this.addError(`'${symbol.name}' is a local shared object: only `
+					+ `file-scope objects can be placed in a shared block`,
+					symbol.location);
+			}
+			/*
+			A pointer STORED in shared memory must also point at shared memory:
+			its two cells are read by another processor, so a processor-local
+			link id would be meaningless there.
+			*/
+			if (kind === 'pointer' && !isSharedPointerType(type)) {
+				this.addError(`'${symbol.name}' is stored in shared memory but `
+					+ `points to ordinary memory: write 'shared T *shared `
+					+ `${symbol.name}' so the stored address is portable`,
+					symbol.location);
+			}
+			/*
+			The top-level check only sees the object itself. Pointers nested in
+			a struct/union member or an array element are just as impossible to
+			share when they hold a local address.
+			*/
+			this.validateSharedStorageType(type, symbol.location);
+		}
 
 		/* ---------- 1. Does it have to live in memory? ---------- */
 		const recursive = this.isInRecursiveFunction(symbol);
@@ -548,7 +712,8 @@ export class CodeGenerator extends ASTVisitor {
 		register: the name alone is enough to find it. Not inside a recursive
 		function though -- the register would be gone when the call returns.
 		*/
-		const staysInRegister = !forced && (addressedByName || addressedAsOutput);
+		const staysInRegister = !forced && !sharedStorage
+			&& (addressedByName || addressedAsOutput);
 
 		if (staysInRegister) {
 			symbol.accessThroughPointer = false;
@@ -561,7 +726,7 @@ export class CodeGenerator extends ASTVisitor {
 			if (!symbol.namePointersOnly && (onlyBuiltinOutputs || takenByNamePointers)) {
 				symbol.namePointersOnly = true;
 			}
-		} else if ((forced || selfVolatile) && symbol.kind !== 'function') {
+		} else if ((forced || selfVolatile || sharedStorage) && symbol.kind !== 'function') {
 			if (isStructLike) {
 				// A struct in memory is reached through a pointer (recursive processor)
 				symbol.implementAsPointer = true;
@@ -681,7 +846,7 @@ export class CodeGenerator extends ASTVisitor {
 					of its own, so asking the allocator for them would waste the
 					very resource the cost model just spent.
 					*/
-					if (this.automaticArraySelectionAllowed(symbol)
+					if (!sharedStorage && this.automaticArraySelectionAllowed(symbol)
 						&& this.arrayStyleFor(symbol).type !== 'traditional') {
 						symbol.size = type ? type.size : symbol.size;
 						symbol.implementAsPointer = true;
@@ -703,6 +868,13 @@ export class CodeGenerator extends ASTVisitor {
 					// BE ADVISED: This implementation means that struct and union ARE CONSIDERED
 					// 'access through pointer' but not a real pointer.
 					break;
+			}
+			if (sharedStorage) {
+				symbol.needMemoryAllocation = true;
+				if (kind === 'pointer' || kind === 'basic') {
+					symbol.accessThroughPointer = true;
+				}
+				if (kind === 'pointer') symbol.implementAsPointer = true;
 			}
 		}
 	}
@@ -734,9 +906,25 @@ export class CodeGenerator extends ASTVisitor {
 			return;
 		}
 
-		const allocator = (size, requireNear, name) => {
+		const sharedStorage = isSharedStorageType(symbol.myType());
+		const allocationRole = sharedStorage ? 'shared' : 'private';
+		const sharedInitialized = allocationRole !== 'shared' || (
+			symbol.isNoInit !== true
+			&& (symbol.isExtern !== true || symbol.hasInitializer === true));
+		const allocator = (size, requireNear, name, role = allocationRole,
+			initialized = sharedInitialized) => {
 			let allocated = false;
 			let location = null;
+			if (role === 'shared') {
+				try {
+					location = this.memory.assign(name, size, 'shared', initialized);
+					allocated = true;
+				} catch (e) {
+					allocated = false;
+					location = null;
+				}
+				return { position: location, near: false, success: allocated };
+			}
 			if (requireNear) {
 				let attempt = this.memory.currentState().duplicate(), skippedPage = 0;
 				while (!attempt.full && attempt.currentRemain() < size) {
@@ -779,11 +967,24 @@ export class CodeGenerator extends ASTVisitor {
 		symbol.needMemoryAllocation = true;
 		const result = allocator(symbol.size, symbol.isNearPointer, symbol.getAssemblySymbol());
 		if (!result.success || !result.position) {
+			if (allocationRole === 'shared') {
+				this.heapMemoryRequired = true;
+				symbol.memoryAllocationFailed = true;
+				this.addError(`Cannot place shared object '${symbol.getAssemblySymbol()}' `
+					+ `in a shared memory block: add one, or make an existing block larger`,
+					symbol.location);
+				return;
+			}
 			const canUseRegisters = this.canDegradeToRegisters(symbol);
 			symbol.memoryAllocationFailed = true;
 			if (!canUseRegisters) {
 				this.heapMemoryRequired = true;
-				this.addError(`Cannot assign memory for symbol ${symbol.describe()}`);
+				const hasPrivateBlock = this.memory.memoryBlocks
+					.some(block => block.role !== 'shared');
+				this.addError(`Cannot assign memory for symbol ${symbol.describe()}`
+					+ (hasPrivateBlock ? ''
+						: ': no private memory block is configured, and a shared '
+							+ 'block cannot hold the stack or a private object'));
 				return;
 			}
 			this.addWarning(`Not enough memory for ${symbol.describe()}; it will be held in registers instead`);
@@ -808,8 +1009,19 @@ export class CodeGenerator extends ASTVisitor {
 		}
 		symbol.memoryLocation = result.position;
 		if (symbol.requireExtraMemory()) {
+			/*
+			`.__pointer` is the access-through-pointer address cache: a
+			program-local pair holding THIS processor's link id. For a shared
+			object it must not be allocated in the shared cursor -- that would
+			shift every later shared object, so whether a program takes
+			`&data[i]` would silently change the cross-program ABI, and a local
+			link id would be written into shared memory. Keep it in private
+			scratch instead.
+			*/
+			const additionalRole = allocationRole === 'shared' ? 'private' : allocationRole;
 			// Additional space: `X.__pointer` holds the address of the data
-			const additional = allocator(2, true, `${symbol.getAssemblySymbol()}.__pointer`);
+			const additional = allocator(2, true, `${symbol.getAssemblySymbol()}.__pointer`,
+				additionalRole);
 			if (!additional.success) {
 				this.addError(`Cannot assign essential additional memory for symbol ${symbol.describe()}`);
 				symbol.memoryAllocationFailed = true;
@@ -921,13 +1133,21 @@ export class CodeGenerator extends ASTVisitor {
 					*/
 					const slot = `${symbol.getAssemblySymbol()}.__pointer`;
 					const keepB = `${temporary}_keepb`, keepP = `${temporary}_keepp`;
+					const sharedSlot = symbol.isSharedStorage === true
+						&& symbol.isNearPointer !== true;
 					result = new Instruction([
 						InstructionBuilder.set(keepB, `${slot}_block`),
 						InstructionBuilder.set(keepP, `${slot}_pos`),
 						InstructionBuilder.reads(`${temporary}_block`, `${slot}_block`, `${slot}_pos`),
 						this.memory.outputSymbolForwardCall(1, symbol, this.functionManagement,
 							false, false),
-						InstructionBuilder.reads(`${temporary}_pos`, '__ptrblock', '__ptrpos'),
+						/*
+						The private walker leaves a numeric id in `__ptrblock`;
+						the shared walker leaves the building it crossed into.
+						*/
+						sharedSlot
+							? InstructionBuilder.read(`${temporary}_pos`, '__ptrblock', '__ptrpos')
+							: InstructionBuilder.reads(`${temporary}_pos`, '__ptrblock', '__ptrpos'),
 						InstructionBuilder.set(`${slot}_block`, keepB),
 						InstructionBuilder.set(`${slot}_pos`, keepP)
 					]);
@@ -1541,11 +1761,29 @@ export class CodeGenerator extends ASTVisitor {
 			if (error instanceof InfrastructureNotImplementedExpection
 				&& isSharedPointerType(target?.type)
 				&& /shared pointer/i.test(String(error.message))) {
-				this.reportSharedPointerTarget(node);
+				if (/private memory block/i.test(String(error.message))) {
+					const match = String(error.message).match(/private memory block '([^']+)'/);
+					this.reportSharedPointerPrivateBlock(node, match?.[1] ?? '?');
+				} else {
+					this.reportSharedPointerTarget(node);
+				}
 				return new Instruction([], 'null', new Map([['disallowReplacement', true]]));
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * Report a shared pointer aimed at a block configured as private.
+	 * @param {any} [node]
+	 * @param {string} blockName
+	 */
+	reportSharedPointerPrivateBlock(node, blockName) {
+		const location = node?.location ?? node ?? null;
+		this.addError(`a shared pointer cannot refer to the private memory block `
+			+ `'${blockName}': mark that block shared, or put the shared data in `
+			+ `a block with role 'shared'`,
+			location, { code: 'E_SHARED_POINTER_PRIVATE_BLOCK' });
 	}
 
 	/**
@@ -1929,7 +2167,7 @@ export class CodeGenerator extends ASTVisitor {
 			reset at the start of every run. `persistent` keeps its guard, so it
 			initializes only once for the processor lifetime.
 			*/
-			if (symbol.isStatic) {
+			if (symbol.isStatic && symbol.isNoInit !== true) {
 				const endTag = `${symbol.getAssemblySymbol()}:_static_tag`;
 				staticProcessor.concat(InstructionBuilder.set(endTag, 'false'));
 			}
@@ -2059,7 +2297,11 @@ export class CodeGenerator extends ASTVisitor {
 						InstructionBuilder.set(`${target}_pos`, `${source}_pos`)
 					]));
 				} else {
-					result.concat(this.memory.outputMemcpyCall(target, source, actualType.size, this.functionManagement));
+					const targetOperand = this.memcpyStorageOperand(target, actualType);
+					const sourceOperand = this.memcpyStorageOperand(source, finalSourceType);
+					result.concat(this.memory.outputMemcpyCall(targetOperand, sourceOperand,
+						actualType.size, this.functionManagement,
+						sourceOperand.kind, targetOperand.kind));
 				}
 			} else {
 				throw new InternalGenerationFailure(`Cannot generate copy from ${source} to ${target}`);
@@ -2095,7 +2337,11 @@ export class CodeGenerator extends ASTVisitor {
 		const finalSourceType = sourceType ? sourceType : type;
 		if (type.isPointerImpl()) {
 			if (finalSourceType.isPointerImpl()) {
-				return this.memory.outputMemcpyCall(target, source, type.size, this.functionManagement);
+				const targetOperand = this.memcpyStorageOperand(target, type);
+				const sourceOperand = this.memcpyStorageOperand(source, finalSourceType);
+				return this.memory.outputMemcpyCall(targetOperand, sourceOperand,
+					type.size, this.functionManagement,
+					sourceOperand.kind, targetOperand.kind);
 			} else {
 				let latest = 0;
 				return new Instruction(
@@ -2195,7 +2441,8 @@ export class CodeGenerator extends ASTVisitor {
 	 * @param {any} sourceType
 	 * @returns {Instruction}
 	 */
-	copyStructToPointer(pointerName, source, type, sourceType = null) {
+	copyStructToPointer(pointerName, source, type, sourceType = null,
+		shared = false, blockIsBuilding = true) {
 		const glob = this.glob;
 		const sourceValue = source?.get ? source.get() : source;
 		const sourceName = sourceValue?.name ?? sourceValue?.instructionReturn ?? null;
@@ -2210,11 +2457,18 @@ export class CodeGenerator extends ASTVisitor {
 			|| sourceValue?.getAttribute?.('isPointer') === true
 			|| sourceTypeInfo?.isPointerImpl?.() === true;
 		if (sourceIsPointer && sourceName) {
-			return this.memory.outputMemcpyCall(pointerName, sourceName,
-				Number(type?.size) || 0, this.functionManagement);
+			const targetOperand = this.memcpyAddressOperand(pointerName,
+				shared ? 'shared' : 'ordinary', blockIsBuilding);
+			const sourceOperand = (sourceValue instanceof PointerRet)
+				? this.memcpyPointerOperand(sourceValue, null)
+				: { block: `${sourceName}_block`, pos: `${sourceName}_pos`, kind: 'ordinary' };
+			return this.memory.outputMemcpyCall(targetOperand, sourceOperand,
+				Number(type?.size) || 0, this.functionManagement,
+				sourceOperand.kind, targetOperand.kind);
 		}
 		const result = new Instruction();
-		this.copyStructMembersToPointer(result, pointerName, sourceValue, type);
+		this.copyStructMembersToPointer(result, pointerName, sourceValue, type,
+			shared, blockIsBuilding);
 		return result;
 	}
 
@@ -2231,7 +2485,8 @@ export class CodeGenerator extends ASTVisitor {
 	 * @param {any} type
 	 * @returns {void}
 	 */
-	copyStructMembersToPointer(result, pointerName, source, type) {
+	copyStructMembersToPointer(result, pointerName, source, type,
+		shared = false, blockIsBuilding = true) {
 		const glob = this.glob;
 		for (const member of type?.members ?? []) {
 			if (member.isBitfield === true) continue;
@@ -2241,7 +2496,8 @@ export class CodeGenerator extends ASTVisitor {
 			result.concat(InstructionBuilder.set(`${memberPointer}_pos`, `${pointerName}_pos`));
 			const offset = Number(member.offset) || 0;
 			if (offset !== 0) {
-				result.concat(pointerStep(glob, memberPointer, offset, false));
+				result.concat(pointerStep(glob, memberPointer, offset, false, false,
+					shared, blockIsBuilding));
 			}
 			const sourceMember = typeof source?.member === 'function'
 				? source.member(member.name, memberType)
@@ -2250,13 +2506,20 @@ export class CodeGenerator extends ASTVisitor {
 					memberType, false);
 			if (memberType?.kind === 'struct' || memberType?.kind === 'union') {
 				this.copyStructMembersToPointer(result, memberPointer,
-					sourceMember, memberType);
+					sourceMember, memberType, shared, blockIsBuilding);
 				continue;
 			}
 			if (memberType?.kind === 'array') continue;
+			/*
+			A building-backed member pointer keeps the building in its block
+			register, so address it directly; a numeric pointer needs the
+			usual `getlink`. Passing the register as the alias also lets the
+			shared two-word path know the first cell is a building.
+			*/
+			const memberBlock = blockIsBuilding ? `${memberPointer}_block` : null;
 			result.concat(writeThrough(glob, memberPointer,
 				sourceMember.name ?? sourceMember.instructionReturn,
-				widthOfType(memberType), false));
+				widthOfType(memberType), false, memberBlock, null, shared, blockIsBuilding));
 		}
 	}
 	
@@ -2309,8 +2572,9 @@ export class CodeGenerator extends ASTVisitor {
 	 * has run, so the member walk of `copyStruct` -- which calls
 	 * `__pointerForward` -- reads a register that is still 0 and jumps back to
 	 * the start of the program (step limit). The cells are compile-time known:
-	 * `X.__pointer` (`extraMemoryLocation`) is the data base every member read
-	 * goes through, so each member is written directly -- exactly like the
+	 * `X_block` / `X_pos` are the data base every member read goes through (a
+	 * local keeps that pair in `X.__pointer`; this path only handles allocated
+	 * globals), so each member is written directly -- exactly like the
 	 * array initializer list stores its elements.
 	 * 
 	 * Only flat scalar members of a registry-VALUED list (`isStructRet`)
@@ -2325,7 +2589,7 @@ export class CodeGenerator extends ASTVisitor {
 	staticStructStores(symbol, source, memberLimit = Infinity) {
 		const result = new Instruction();
 		const type = symbol.myType();
-		const base = symbol.extraMemoryLocation;
+		const base = symbol.memoryLocation ?? symbol.extraMemoryLocation;
 		const flat = (type.members ?? []).every(member => {
 			const kind = member.type?.kind ?? null;
 			return !(kind === 'struct' || kind === 'union'
@@ -3379,7 +3643,14 @@ export class CodeGenerator extends ASTVisitor {
 		const length = this.arrayLengthOf(symbol);
 		if (!Number.isFinite(length) || length <= 0) return new Instruction();
 		if (style.type === 'traditional') {
-			const base = symbol.memoryRef?.();
+			/*
+			The DATA starts at `memoryLocation`; `memoryRef()` answers the
+			`.__pointer` slot for an address-taken aggregate. Zeroing through
+			that slot overwrote the live address with 0 right after the
+			declarator wrote it.
+			*/
+			const base = symbol.memoryLocation ?? symbol.extraMemoryLocation
+				?? symbol.memoryRef?.();
 			if (!base) return new Instruction();
 			const cells = Math.max(1, Number(type?.size) || length);
 			return this.zeroMemoryCells(base, 0, cells);
@@ -3411,7 +3682,13 @@ export class CodeGenerator extends ASTVisitor {
 	zeroLifetimeAggregate(symbol) {
 		const type = symbol.myType();
 		if (!type) return new Instruction();
-		const base = symbol.memoryRef?.();
+		/*
+		As in `zeroLifetimeArray`: the cells to clear begin at the DATA, not at
+		the extra `.__pointer` slot that `memoryRef()` reports for an
+		address-taken aggregate.
+		*/
+		const base = symbol.memoryLocation ?? symbol.extraMemoryLocation
+			?? symbol.memoryRef?.();
 		if (base && (symbol.needMemoryAllocation || symbol.accessThroughPointer
 			|| type.isPointerImpl?.())) {
 			return this.zeroMemoryAggregate(base, type, 0);
@@ -3977,22 +4254,23 @@ export class CodeGenerator extends ASTVisitor {
 				finalize.concat(this.memory.outputStorageOf(symbol.extraMemoryLocation, `${this.memory.memoryBlocks[symbol.memoryLocation.block].name}_id`));
 				finalize.concat(this.memory.outputStorageOf(symbol.extraMemoryLocation.duplicate().forwarding(1), symbol.memoryLocation.position));
 				/*
-				A GLOBAL access-through-pointer container (array / struct / union)
-				keeps its LIVE address in `X_block` / `X_pos`: the pair `&arr[1]`
-				steps, that `arr[i] = v` writes through, and that the
-				initializer-list copy writes through. Local containers get the
-				pair from the function-stack machinery at function entry; a global
-				has no such step, and the lines above only wrote the `X.__pointer`
-				SLOT -- the live pair stayed an uninitialised register, so
-				`&arr[2]` read the first linked block at a garbage offset (trap)
-				and a global-with-initializer struct walked that same garbage
-				forever (step limit). Writing the pair from the container's own
-				memory location is exactly what the not-access-through-pointer
-				branch below does, and matches what the initializer path repeats.
+				A statically allocated access-through-pointer container
+				(array / struct / union) keeps its LIVE address in
+				`X_block` / `X_pos`: the pair `&arr[1]` steps, that
+				`arr[i] = v` writes through, and that the initializer-list
+				copy writes through. Local containers get the pair from the
+				function-stack machinery at function entry; an allocated one
+				has no such step, and the lines above only wrote the
+				`X.__pointer` SLOT -- the live pair stayed an uninitialised
+				register, so `&arr[2]` read the first linked block at a
+				garbage offset (trap) and a global-with-initializer struct
+				walked that same garbage forever (step limit). Writing the
+				pair from the container's own memory location is exactly what
+				the not-access-through-pointer branch below does, and matches
+				what the initializer path repeats.
 				*/
-				const isGlobal = symbol.scope === this.semantic?.globalScope;
 				const containerKind = symbol.myType()?.kind ?? null;
-				if (isGlobal && (containerKind === 'array' || containerKind === 'struct' || containerKind === 'union')) {
+				if (containerKind === 'array' || containerKind === 'struct' || containerKind === 'union') {
 					finalize.concat(symbol.memoryLocation.getAssignmentInstruction(
 						symbol.getAssemblySymbol(), nativeArrayBlock));
 				}
@@ -4034,7 +4312,12 @@ export class CodeGenerator extends ASTVisitor {
 		lifetime. The tag is reset at run start for `static` only; see the
 		generated prologue.
 		*/
-		const hasLifetimeTag = symbol.isStatic || symbol.isPersistent;
+		/*
+		`= noinit` suppresses every startup write, including the lifetime tag:
+		there is no initialization for the tag to guard.
+		*/
+		const noInit = symbol.isNoInit === true;
+		const hasLifetimeTag = !noInit && (symbol.isStatic || symbol.isPersistent);
 		const endTag = `${symbol.getAssemblySymbol()}:_static_tag`;
 		/*
 		Ordinary globals are per-run in this dialect. Their initializer (if
@@ -4043,7 +4326,7 @@ export class CodeGenerator extends ASTVisitor {
 		`extern`/`remote` are owned elsewhere, and `persistent` is the opt-in
 		exception.
 		*/
-		const runGlobalReset = !hasLifetimeTag && symbol.isGlobal
+		const runGlobalReset = !noInit && !hasLifetimeTag && symbol.isGlobal
 			&& !symbol.isExtern && !symbol.isRemote && !node.initializer;
 		let endJumper = null;
 		if (hasLifetimeTag) {
@@ -4128,10 +4411,10 @@ export class CodeGenerator extends ASTVisitor {
 						register is only initialised by that machinery. The call
 						reads 0 and jumps back to the start of the program (step
 						limit). The struct's data cells are known at compile time
-						(`X.__pointer` -- `extraMemoryLocation` -- is the base every
-						member read goes through), so each member of a registry-
-						valued list (`isStructRet`) is written straight to its cell,
-						the same way the array initializer list writes its elements.
+						(the live `X_block` / `X_pos` pair), so each member of a
+						registry-valued list (`isStructRet`) is written straight to
+						its cell, the same way the array initializer list writes
+						its elements.
 						*/
 						const isGlobalStruct = structValued
 							&& symbol.scope === this.semantic?.globalScope
@@ -4151,15 +4434,17 @@ export class CodeGenerator extends ASTVisitor {
 							finalize.concat(this.staticStructStores(symbol, evaluation.instructionReturn ?? 'null', memberLimit));
 						} else {
 							/*
-							An access-through-pointer struct / union is read through
-							its `.__pointer` registers, and its data lives where
-							those point; the live pair `X_block` / `X_pos` is never
-							written for one (locals only get `.__pointer` from the
-							frame machinery). The walk must start from the pointer,
-							not from a pair that is uninitialised at this point.
+							An access-through-pointer struct / union reads its data
+							through the live address pair. An allocated object keeps
+							that pair in `X_block` / `X_pos`; a local one keeps it in
+							`X.__pointer`. The walk must start from that pair, not
+							from an address that is uninitialised at this point.
 							*/
 							const structTarget = structValued && symbol.accessThroughPointer
-								? `${symbol.getAssemblySymbol()}.__pointer` : symbol.getAssemblySymbol();
+								? (symbol.memoryLocation
+									? symbol.getAssemblySymbol()
+									: `${symbol.getAssemblySymbol()}.__pointer`)
+								: symbol.getAssemblySymbol();
 							/*
 							A source reached through a pointer (`struct S s = *p;`)
 							is an ADDRESS, not a group of member registers: the
@@ -4854,6 +5139,96 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
+	 * A compile-time literal argument, or null.
+	 *
+	 * Only a literal (and a negated literal) is folded here; turning an
+	 * arbitrary expression into a constant is the AST optimizer's job.
+	 * @param {ASTNode?} node
+	 * @returns {number|null}
+	 */
+	literalNumericArgument(node) {
+		if (!node) return null;
+		if (node.type === 'NumericLiteral') {
+			const value = Number(node.value);
+			return Number.isFinite(value) ? value : null;
+		}
+		if (node.type === 'UnaryExpression' && node.operator === '-'
+			&& node.argument?.type === 'NumericLiteral') {
+			const value = Number(node.argument.value);
+			return Number.isFinite(value) ? -value : null;
+		}
+		return null;
+	}
+
+	/**
+	 * `(shared T*)memsp(bank, literal)`.
+	 *
+	 * Unlike an ordinary cast, this can be resolved completely at compile
+	 * time: `memsp` already computed the landing block and slot, and a literal
+	 * address makes both static. The result is a normal shared pointer with a
+	 * BUILDING in `_block` (not a bare stable id), so every later use keeps the
+	 * same representation; serialization to memory still writes the stable id.
+	 *
+	 * The landing block must be shared. A private landing is rejected here:
+	 * letting it through would hand another processor an address it must not
+	 * reach.
+	 *
+	 * @param {ASTNode} sourceNode
+	 * @param {TypeInfo} target
+	 * @param {VariableRet} value
+	 * @returns {VariableRet|null} null when the node is not memsp/memsp_near
+	 */
+	sharedMemspValue(sourceNode, target, value) {
+		if (!['FunctionCall', 'BuiltinCall'].includes(sourceNode?.type)) return null;
+		const name = sourceNode.functionName;
+		if (name !== 'memsp' && name !== 'memsp_near') return null;
+		const location = sourceNode.location ?? null;
+		if (name === 'memsp_near') {
+			this.addError('memsp_near() returns a near pointer tied to one '
+				+ 'building, so it cannot become a shared pointer. Use memsp() '
+				+ 'with a shared memory block instead',
+				location, { code: 'E_SHARED_POINTER_NEAR' });
+			return value.get();
+		}
+		const blocks = this.memory?.memoryBlocks ?? [];
+		const configured = this.configuredMemoryBlockOf(sourceNode.arguments?.[0]);
+		if (!configured) {
+			this.addError('a shared memsp() must start from a configured memory '
+				+ 'block: only those have a program-level stable id',
+				location, { code: 'E_SHARED_POINTER_DYNAMIC_TARGET' });
+			return value.get();
+		}
+		const literal = this.literalNumericArgument(sourceNode.arguments?.[1]);
+		if (literal === null) {
+			this.addError('a shared memsp() needs a literal address: a run-time '
+				+ 'address may land in a private block, so its stable id is not '
+				+ 'known while compiling',
+				location, { code: 'E_SHARED_POINTER_DYNAMIC_TARGET' });
+			return value.get();
+		}
+		const landing = this.flatMemspLanding(configured.index, literal, blocks);
+		if (!landing) {
+			// The memsp() call itself has already reported the out-of-range
+			// address; do not pile a second diagnostic on it.
+			return value.get();
+		}
+		const block = blocks[landing.index];
+		if (block.role !== 'shared') {
+			this.addError(`a shared pointer cannot land in the private memory `
+				+ `block '${block.name}': mark that block shared, or start from `
+				+ `a shared block with a smaller address`,
+				location, { code: 'E_SHARED_POINTER_PRIVATE_BLOCK' });
+			return value.get();
+		}
+		const result = this.glob.tmp(target, 'pointer');
+		return new RefPointerRet(this.glob, [
+			value.instructions,
+			InstructionBuilder.set(`${result}_block`, block.name),
+			InstructionBuilder.set(`${result}_pos`, String(landing.pos))
+		], result, target, true, block.name, true);
+	}
+
+	/**
 	 * `memsp(bank, addr)`: a FAR pointer into the compiler's flat memory space,
 	 * starting at the configured block `bank`. `addr = 0` is that block's first
 	 * usable slot; later addresses continue into the following blocks.
@@ -4874,6 +5249,15 @@ export class CodeGenerator extends ASTVisitor {
 		const result = new Instruction();
 		const returner = this.getTempVariable();
 		const returningSymbol = this.getTempSymbol(this.semantic.getTypeInfo('void*'));
+		/*
+		`memsp` no longer walks the block chain. Mark the value near-like so
+		pointer arithmetic only moves the offset; the TYPE stays `void*` so
+		`(shared T*)memsp(...)` and ordinary conversions keep working.
+		*/
+		returningSymbol.isNearPointer = true;
+		result.setAttribute('isNearPointer', true);
+		result.setAttribute('relevantSymbol', returningSymbol);
+		result.setAttribute('relevantSymbolRead', returningSymbol);
 		const configured = this.configuredMemoryBlockOf(ast.arguments[0]);
 		if (!configured && this.staticAutoDeviceOf(ast.arguments[0])) {
 			this.addError(`memsp() starts from a configured memory block, but `
@@ -4915,8 +5299,10 @@ export class CodeGenerator extends ASTVisitor {
 			if (configured) {
 				const landing = this.flatMemspLanding(configured.index, literal, blocks);
 				if (!landing) {
-					this.addError(`memsp(): address ${literal} is past the end of the `
-						+ `configured memory (${blocks.map(block => block.name).join(', ')})`,
+					const usable = Number(configured.block.size) - this.memory.reservedSize;
+					this.addError(`memsp(): address ${literal} is past the end of block `
+						+ `'${configured.block.name}' (${Math.max(0, usable)} usable cells); `
+						+ `use the next block explicitly`,
 						ast.arguments[1]?.location ?? ast.location);
 					return new Instruction();
 				}
@@ -4928,11 +5314,13 @@ export class CodeGenerator extends ASTVisitor {
 				result.setAttribute('isPointer', true);
 				return result;
 			}
-			// A dynamic starting block still needs the runtime walk.
+			/*
+			A dynamic starting block is still one block: the address is its
+			usable-area offset, not a walk across the chain.
+			*/
 			result.concat(InstructionBuilder.set(`${returner}_block`, blockOperand));
 			result.concat(InstructionBuilder.set(`${returner}_pos`,
-				String(this.memory.reservedSize)));
-			result.concat(this.emitMemspForward(returner, String(literal)));
+				String(this.memory.reservedSize + literal)));
 		} else {
 			/*
 			`__pointerForward` treats a negative step as "do nothing", which
@@ -4947,7 +5335,13 @@ export class CodeGenerator extends ASTVisitor {
 			result.concat(InstructionBuilder.set(`${returner}_block`, blockOperand));
 			result.concat(InstructionBuilder.set(`${returner}_pos`,
 				String(this.memory.reservedSize)));
-			result.concat(this.emitMemspForward(returner, addrRef.instructionReturn));
+			/*
+			No range check at run time: like C pointer arithmetic, an address
+			that leaves the starting block is undefined. The value simply
+			advances the offset.
+			*/
+			result.concat(InstructionBuilder.op('add', `${returner}_pos`,
+				`${returner}_pos`, addrRef.instructionReturn));
 		}
 		result.concat(this.writeSymbol(returningSymbol, returner));
 		result.instructionReturn = returningSymbol.getAssemblySymbol();
@@ -4975,30 +5369,8 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
-	 * Walk the pointer's own block chain by `step`, with a message that names
-	 * `memsp` rather than the stack.
-	 *
-	 * @param {string} pointer `X_block` / `X_pos` registers
-	 * @param {string} step
-	 * @returns {Instruction}
-	 */
-	emitMemspForward(pointer, step) {
-		const result = new Instruction();
-		const helper = ensureMemspForward(this.glob);
-		if (!helper) throw new InternalGenerationFailure('memsp(): no forward helper');
-		result.concat(this.functionManagement.getFunctionCall(helper, new Map([
-			['__mpblock', `${pointer}_block`],
-			['__mppos', `${pointer}_pos`],
-			['__step', step]
-		]), this.memory));
-		result.concat(InstructionBuilder.set(`${pointer}_block`, '__mpblock'));
-		result.concat(InstructionBuilder.set(`${pointer}_pos`, '__mppos'));
-		return result;
-	}
-
-	/**
-	 * Map a flat address (relative to `startIndex`'s usable area) onto a
-	 * configured block and a raw slot inside it.
+	 * Map a single-block `memsp` address onto its starting block and a raw
+	 * slot inside it.
 	 *
 	 * @param {number} startIndex
 	 * @param {number} address
@@ -5007,14 +5379,17 @@ export class CodeGenerator extends ASTVisitor {
 	 */
 	flatMemspLanding(startIndex, address, blocks) {
 		const reserved = this.memory?.reservedSize ?? 4;
-		let remain = address;
-		for (let i = startIndex; i < blocks.length; i++) {
-			const usable = Number(blocks[i].size) - reserved;
-			if (!Number.isFinite(usable) || usable <= 0) continue;
-			if (remain < usable) return { index: i, pos: remain + reserved };
-			remain -= usable;
-		}
-		return null;
+		const block = blocks?.[startIndex] ?? null;
+		if (!block) return null;
+		const usable = Number(block.size) - reserved;
+		if (!Number.isFinite(usable) || usable <= 0) return null;
+		/*
+		`memsp` is a single-block raw address: it does not walk into the next
+		block. Addresses are relative to the starting block's usable area, so
+		the landing block is always the starting block.
+		*/
+		if (!Number.isFinite(address) || address < 0 || address >= usable) return null;
+		return { index: startIndex, pos: address + reserved };
 	}
 
 	/**
@@ -5050,30 +5425,144 @@ export class CodeGenerator extends ASTVisitor {
 
 	/**
 	 * The `(block operand, position register)` pair `memcpy` has to hand its
-	 * helper.
+	 * helper, together with the address space the helper must walk.
 	 *
 	 * A building-backed pointer (`&arr[i]` on a fixed array) keeps the
-	 * BUILDING in `_block`; the helper starts with `getlink`, so handing it
-	 * the building would ask `getlink` for a link index it never had. The
-	 * pointer's own storage name converts it (`bank1` -> `bank1_id`), exactly
-	 * as storing the pointer into memory does.
+	 * BUILDING in `_block`; the ordinary helper starts with `getlink`, so
+	 * handing it the building would ask `getlink` for a link index it never
+	 * had. The pointer's own storage name converts it (`bank1` -> `bank1_id`),
+	 * exactly as storing the pointer into memory does.
+	 *
+	 * A SHARED pointer is serialized as a program-level stable id. A
+	 * building-backed shared pointer becomes a constant when its block is
+	 * statically known, or a run-time `buildingToStableId` conversion
+	 * otherwise; a pointer already stored in shared memory already holds the
+	 * stable id. The shared helper maps it back to this processor's building.
 	 *
 	 * @param {any} value
 	 * @param {ASTNode?} node
-	 * @returns {{block: string, pos: string}}
+	 * @returns {{block: string, pos: string, kind: 'ordinary'|'near'|'shared', prefix?: Instruction}}
 	 */
 	memcpyPointerOperand(value, node) {
-		const type = node?.dataType ?? null;
+		const type = node?.dataType ?? value?.type ?? null;
+		const kind = this.memcpyPointerKind(node, value);
 		const pointer = ExportRet(this.glob, value, type);
 		if (pointer instanceof PointerRet) {
-			return {
-				block: pointer.storageBlockName(),
-				pos: `${pointer.name}_pos`
-			};
+			const pos = `${pointer.name}_pos`;
+			if (kind === 'shared') {
+				if (pointer.blockIsBuilding) {
+					if (pointer.buildingAlias) {
+						const id = stableIdOfBlock(this.glob, pointer.buildingAlias);
+						if (id > 0) return { block: String(id), pos, kind };
+					}
+					const temp = this.getTempSymbol(this.semantic.getTypeInfo('int'));
+					const target = temp.getAssemblySymbol();
+					return {
+						block: target, pos, kind,
+						prefix: buildingToStableId(this.glob,
+							`${pointer.name}_block`, target)
+					};
+				}
+				if (type && ['array', 'struct', 'union'].includes(type.kind)) {
+					return this.memcpyStorageOperand(pointer.name, type);
+				}
+				/*
+				Not building-backed: a shared pointer stored in a slot holds
+				the stable id itself, so it needs no conversion here.
+				*/
+				return { block: `${pointer.name}_block`, pos, kind };
+			}
+			return { block: pointer.storageBlockName(), pos, kind };
 		}
 		const name = value?.instructionReturn ?? value?.name ?? 'null';
-		return { block: `${name}_block`, pos: `${name}_pos` };
+		if (kind === 'shared' && type
+			&& ['array', 'struct', 'union'].includes(type.kind)) {
+			return this.memcpyStorageOperand(name, type);
+		}
+		return { block: `${name}_block`, pos: `${name}_pos`, kind };
 	}
+
+	/**
+	 * The address space of a `memcpy` operand.
+	 *
+	 * `near` is checked first because a near pointer is also a numeric local
+	 * address; its defining property is that it must not follow a chain.
+	 *
+	 * @param {ASTNode?} node
+	 * @param {any} [value]
+	 * @returns {'ordinary'|'near'|'shared'}
+	 */
+	memcpyPointerKind(node, value = null) {
+		if (this.isNearPointerExpression(node, value)) return 'near';
+		const type = node?.dataType ?? value?.type ?? null;
+		if ((value?.sharedAddress === true) || isSharedPointerType(type)
+			|| isSharedStorageType(type)) {
+			return 'shared';
+		}
+		return 'ordinary';
+	}
+
+	/**
+	 * A `memcpy` operand for an OBJECT's storage (a struct or array symbol).
+	 * Its `_block` is a local link id even when the object lives in a shared
+	 * block, so a shared operand has to be converted to a stable id before the
+	 * helper sees it.
+	 *
+	 * @param {string} name
+	 * @param {any} type
+	 * @returns {{block: string, pos: string, kind: 'ordinary'|'shared', prefix?: Instruction}}
+	 */
+	memcpyStorageOperand(name, type) {
+		const kind = isSharedStorageType(type) ? 'shared' : 'ordinary';
+		if (kind !== 'shared') {
+			return { block: `${name}_block`, pos: `${name}_pos`, kind };
+		}
+		const temp = this.getTempSymbol(this.semantic.getTypeInfo('int'));
+		const target = temp.getAssemblySymbol();
+		return {
+			block: target, pos: `${name}_pos`, kind,
+			prefix: localIdToStableId(this.glob, `${name}_block`, target)
+		};
+	}
+
+	/**
+	 * A `memcpy` operand for an address pair that is already in a register
+	 * (`X_block` / `X_pos`) rather than an object's storage.
+	 *
+	 * @param {string} name
+	 * @param {'ordinary'|'near'|'shared'} kind
+	 * @param {boolean} [blockIsBuilding=true]
+	 * @param {string?} [buildingAlias=null]
+	 * @returns {{block: string, pos: string, kind: string, prefix?: Instruction}}
+	 */
+	memcpyAddressOperand(name, kind, blockIsBuilding = true, buildingAlias = null) {
+		const pos = `${name}_pos`;
+		if (kind !== 'shared') {
+			if (!blockIsBuilding) return { block: `${name}_block`, pos, kind };
+			return {
+				block: buildingAlias ? `${buildingAlias}_id` : `${name}_block`,
+				pos, kind
+			};
+		}
+		if (!blockIsBuilding) {
+			/*
+			A shared pointer read from a slot already holds the stable id;
+			there is nothing to convert.
+			*/
+			return { block: `${name}_block`, pos, kind };
+		}
+		if (buildingAlias) {
+			const id = stableIdOfBlock(this.glob, buildingAlias);
+			if (id > 0) return { block: String(id), pos, kind };
+		}
+		const temp = this.getTempSymbol(this.semantic.getTypeInfo('int'));
+		const target = temp.getAssemblySymbol();
+		return {
+			block: target, pos, kind,
+			prefix: buildingToStableId(this.glob, `${name}_block`, target)
+		};
+	}
+
 
 	/**
 	 * 
@@ -5446,6 +5935,36 @@ export class CodeGenerator extends ASTVisitor {
 		if (this.semantic.isSameType(sourceType, intType) && target.kind === 'pointer') {
 			return value.convertTo(target);
 		}
+		/*
+		Pointer -> pointer across address spaces. `convertTo` used to return
+		the same value whenever the two types had the same width, which
+		quietly dropped the shared representation. The same-width fast path
+		now leaves this conversion to the address-space branch.
+		*/
+		const sourceSpace = pointerAddressSpaceOf(sourceType);
+		const targetSpace = pointerAddressSpaceOf(target);
+		if (targetSpace === 'shared' && sourceNode) {
+			const memspValue = this.sharedMemspValue(sourceNode, target, value);
+			if (memspValue !== null) return memspValue;
+		}
+		if (sourceSpace && targetSpace && sourceSpace !== targetSpace) {
+			try {
+				return value.convertTo(target);
+			} catch (error) {
+				if (error instanceof InfrastructureNotImplementedExpection
+					&& /private memory block/i.test(String(error.message))) {
+					const match = String(error.message).match(/private memory block '([^']+)'/);
+					this.reportSharedPointerPrivateBlock(sourceNode, match?.[1] ?? '?');
+					return value.get();
+				}
+				if (error instanceof InfrastructureNotImplementedExpection
+					&& isSharedPointerType(target)) {
+					this.reportSharedPointerTarget(sourceNode);
+					return value.get();
+				}
+				throw error;
+			}
+		}
 		// float -> integer : truncate, unless the value is already integral
 		if (['float', 'double'].includes(sourceType.name)) {
 			if (this.semantic.isIntegerType(target.name)
@@ -5503,10 +6022,11 @@ export class CodeGenerator extends ASTVisitor {
 		does, before anything reads the object.
 		*/
 		if (symbol.isGlobal && symbol.memoryLocation) {
-			const pointerSlot = symbol.accessThroughPointer && kind !== 'array';
-			const addressTarget = pointerSlot
-				? `${symbol.getAssemblySymbol()}.__pointer`
-				: symbol.getAssemblySymbol();
+			/*
+			The live data address goes in `X_block` / `X_pos`; only an
+			unallocated local keeps its address in `X.__pointer`.
+			*/
+			const addressTarget = symbol.getAssemblySymbol();
 			initialization.concat(symbol.memoryLocation.getAssignmentInstruction(
 				addressTarget, kind === 'array' && !!this.arrayNativeBlockOf(symbol)));
 		}
@@ -5543,8 +6063,10 @@ export class CodeGenerator extends ASTVisitor {
 				const initialized = this.visitInitializerList(list);
 				initialization.concat(initialized);
 				if (!ownsStorage && initialized.instructionReturn && target.size > 0) {
+					const targetOperand = this.memcpyStorageOperand(
+						symbol.getAssemblySymbol(), target);
 					initialization.concat(this.memory.outputMemcpyCall(
-						symbol.getAssemblySymbol(), initialized.instructionReturn,
+						targetOperand, initialized.instructionReturn,
 						target.size, this.functionManagement));
 				}
 			}
@@ -6568,7 +7090,11 @@ export class CodeGenerator extends ASTVisitor {
 				InstructionBuilder.set(`${target}_pos`, `${rret}_pos`)
 			]));
 		} else {
-			result.concat(this.memory.outputMemcpyCall(target, listData.instructionReturn,
+			const targetOperand = (lval instanceof PointerRet && lval.sharedAddress)
+				? this.memcpyPointerOperand(lval, node.left)
+				: this.memcpyStorageOperand(target, node.left.dataType);
+			result.concat(this.memory.outputMemcpyCall(targetOperand,
+				listData.instructionReturn,
 				node.right.dataType.size ?? 0, this.functionManagement));
 		}
 		result.setAttribute('isPointer', true);
@@ -6638,10 +7164,35 @@ export class CodeGenerator extends ASTVisitor {
 					result.concat(this.writeSymbol(duplicate, result.instructionReturn));
 				}
 				if (asPointer) {
-					result.concat(node.operator === '++'
-						? this.memory.outputPointerForwardCall(1, result.instructionReturn, this.functionManagement, false, true, result.getAttribute('isNearPointer'))
-						: this.memory.outputPointerBackwardCall(1, result.instructionReturn,
-							this.functionManagement, true, result.getAttribute('isNearPointer')));
+					const near = result.getAttribute('isNearPointer') === true;
+					/*
+					A shared pointer must walk the stable-id chain. Reading the
+					ordinary chain would treat a stable id as a local link id
+					and step into the wrong block.
+					*/
+					const sharedPointer = isSharedPointerType(result.type)
+						|| isSharedStorageType(result.type)
+						|| isSharedPointerType(target?.type)
+						|| isSharedStorageType(target?.type);
+					const building = result.blockIsBuilding === true
+						|| target?.blockIsBuilding === true;
+					if (node.operator === '++') {
+						result.concat(sharedPointer
+							? this.memory.outputSharedPointerForwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								true, true, building, near)
+							: this.memory.outputPointerForwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								false, true, near));
+					} else {
+						result.concat(sharedPointer
+							? this.memory.outputSharedPointerBackwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								true, true, building, near)
+							: this.memory.outputPointerBackwardCall(1,
+								result.instructionReturn, this.functionManagement,
+								true, near));
+					}
 					if (node.argument.type !== 'Identifier') {
 						result.concat(this.processLValGetter(node.argument)
 							.replace('pointer_block_entry', `${result.instructionReturn}_block`)
@@ -7932,6 +8483,7 @@ export class CodeGenerator extends ASTVisitor {
 		if (this.deliversByReference(node.dataType && node.dataType.kind)) {
 			const byRef = new RefPointerRet(glob, instructions, address.name, node.dataType,
 				true, address.buildingAlias ?? null, address.blockIsBuilding === true);
+			byRef.sharedAddress = address.sharedAddress === true;
 			byRef.setAttribute('isNearPointer', isNearPointerHere);
 			byRef.setAttribute('isFromRegStruct', false);
 			return byRef;
@@ -7940,6 +8492,7 @@ export class CodeGenerator extends ASTVisitor {
 			address.name, node.dataType, true);
 		reference.buildingAlias = address.buildingAlias ?? null;
 		reference.blockIsBuilding = address.blockIsBuilding === true;
+		reference.slotIsShared = address.sharedAddress === true;
 		reference.setAttribute('isNearPointer', isNearPointerHere);	// inherit the feature
 		reference.setAttribute('isFromRegStruct', false);
 		const bitfieldInfo = node.memberInfo ?? null;
@@ -8038,6 +8591,7 @@ export class CodeGenerator extends ASTVisitor {
 					left.dataType, pointer.temporary);
 				deref.buildingAlias = pointer.buildingAlias ?? null;
 				deref.blockIsBuilding = pointer.blockIsBuilding === true;
+				deref.slotIsShared = pointer.sharedAddress === true;
 				return deref;
 				}
 				// ++x / --x / +x ... -- the lvalue of the operand is the lvalue of the whole
@@ -9642,15 +10196,15 @@ export class CodeGenerator extends ASTVisitor {
 				const targetSpace = this.visitAndRead(ast.arguments[0]);
 				const sourceSpace = this.visitAndRead(ast.arguments[1]);
 				const sizeValue = this.visitAndRead(ast.arguments[2]);
+				const targetOperand = this.memcpyPointerOperand(targetSpace, ast.arguments[0]);
+				const sourceOperand = this.memcpyPointerOperand(sourceSpace, ast.arguments[1]);
 				result.concat(targetSpace);
 				result.concat(sourceSpace);
 				result.concat(sizeValue);
 				result.concat(this.memory.outputMemcpyCall(
-					this.memcpyPointerOperand(targetSpace, ast.arguments[0]),
-					this.memcpyPointerOperand(sourceSpace, ast.arguments[1]),
+					targetOperand, sourceOperand,
 					sizeValue.instructionReturn, this.functionManagement,
-					this.isNearPointerExpression(ast.arguments[1], sourceSpace),
-					this.isNearPointerExpression(ast.arguments[0], targetSpace)));
+					sourceOperand.kind, targetOperand.kind));
 				return result;
 			},
 			memsp: ast => this.emitMemspFar(ast),

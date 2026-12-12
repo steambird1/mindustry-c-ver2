@@ -131,9 +131,27 @@ print(lenof(mem));    // 4
 | `near` | 存储位置限定符：要求分配在“近”内存/同一内存块附近，避免跨块。它不改变值的宽度。可用于函数返回类型（`near int *f()`）；声明说明符里的 `near` 作用于最外层指针，内层指针要写 `*near`。 |
 | `remote` | 变量/数组/指针位于**另一个处理器**，见 §9。位置很重要：`remote int *p` 与 `int *remote p` 含义不同。 |
 | `byname` | 指针用“名字”表示，1 个寄存器，见 §8。 |
+| `shared` | 地址空间限定符。`shared T *p` 表示目标在共享内存；`shared T data[4]` 表示对象放在共享块；`shared T *shared p` 表示指针对象本身也放在共享块。见 §5.2。 |
 | `auto` | 不是类型推断；用于 `auto device`、`auto` 参数/结构体成员，见 §6。 |
 
 `inline` 是 C99 关键字；它可以让函数内联。`#pragma noinline` 可以阻止自动内联，`inline` 关键字的优先级更高。
+
+`= noinit` 不是限定符，而是声明符上的特殊初始化写法：
+
+```c
+int buf[64] = noinit;
+shared int shared_buf[64] = noinit;
+persistent int state[8] = noinit;
+```
+
+- 它告诉编译器**不要生成任何启动初始化**：不清零、不执行初值、不写 `static` / `persistent` 的 lifetime tag；
+- 值和内存/寄存器里原有的内容一致；读之前不写是未指定的；
+- 寄存器和内存对象都可以用；寄存器数组只是跳过逐元素写入；
+- 不能和初值列表、`const`、`extern` 同时使用；
+- `encoded` / lookup 这类常量数组没有启动初始化可跳过；
+- 优化器不能假设 `noinit` 对象的初值为 0。
+
+`noinit` 不提供生命周期保证：寄存器在程序重启时可能保留值，但处理器重建后会重置；要跨重建保留，使用内存 + `persistent`。
 
 ---
 
@@ -171,6 +189,56 @@ print(lenof(mem));    // 4
 | `persistent` 局部/全局 | 处理器/程序生命周期 | 加载后第一次使用；未初始化时置零（指针除外） |
 | 文件作用域普通变量 | 本次运行 | 每次运行重新初始化或置零 |
 | `extern` / `remote` | 由所有者/另一端决定 | 不在本程序重置 |
+
+### 5.2 共享内存与 `shared`
+
+内存块配置现在有“用途”和“稳定 ID”：
+
+- `private`（默认）：承载栈、私有全局变量和临时量；
+- `shared`：承载 `shared` 对象和共享指针槽；只有共享块有稳定的 `stableId`。
+
+```c
+shared int data[4];            // 对象放在 shared 块
+shared int *p = &data[1];      // 目标在 shared 块；p 本身是私有指针
+shared int *shared volatile slot;  // 指针对象也放在 shared 块
+```
+
+- `shared T *p` 只描述**目标**；`p` 的存储仍是私有的，除非再写 `*shared`。
+- `shared T x` / `shared T *shared p` 只允许文件作用域对象；局部 `shared` 对象没有固定块，会被拒绝。
+- `int *shared p` 把普通指针放进共享块，但指向私有数据时值不可移植，编译器会要求写成 `shared T *shared p`。
+- **存放在共享存储里的指针必须指向共享内存**，这条规则递归到 struct/union 成员和数组元素。`shared struct S { int *p; }` 会被拒绝；成员应写成 `shared int *p`。
+- 共享存储里的指针不能是 `byname` / `byvaluename` / `near` / `remote` 表示，也不能是函数指针或 `device` 句柄；这些都不是另一端可解析的内存地址。
+- `shared` 不能修饰结构体成员或 typedef：成员没有自己的存储，typedef 没有对象可放置。`typedef shared int *p` 合法（`shared` 在 pointee 上），`typedef shared int sint` 会被拒绝。
+- 共享对象和共享指针槽的读/写在优化器里视为可观察（类似 `remote`）：写不会被删除，读不会被提升。但**原子性、顺序和互斥仍由开发者负责**：共享指针槽是 2 个 cell，读写可能撕裂，需要握手/flag 或单 cell 编码。
+- 两个处理器都声明同一个 `shared` 对象时，默认都会执行它的初始化。非 owner 侧应写 `shared extern`（不带初值），或者双方都用 `= noinit`，避免后启动的一方重置先启动的状态。
+
+地址空间转换规则：
+
+- 普通指针 → `shared` 指针：允许隐式（类似 `T*` → `const T*`），因为增加了“可在另一侧解析”的承诺；
+- `shared` 指针 → 普通指针：必须显式 cast，因为会丢掉可移植的 building/stable-id 表示；
+- `shared` 与 `byname` / `byvaluename` / `remote` / `near` 之间不转换：它们不是同一类地址，显式 cast 也会被拒绝。
+
+`memsp` 的静态地址也可以直接变成共享指针：
+
+```c
+auto device bank2;
+shared int *p = (shared int*)memsp(bank2, 8);
+```
+
+- `memsp` 是**单块地址**：地址 0 是起始块的第一个可用 slot，地址不会进入下一块。字面量越界会在编译期报错；运行期越界属于未定义行为；
+- 从 `memsp` 初始化的指针按单块指针处理（`p[1]` 只加偏移，不走块链），即使声明类型是普通 `T*`；
+- 起始块和字面地址在编译期已知时，landing 块必须是 `shared`，否则报错；
+- 运行期地址无法证明 landing 块，暂不支持转 `shared`；
+- `memsp_near` 是 near 指针，和 `shared` 语义冲突，拒绝转换。
+
+两个处理器必须使用相同的共享块配置和相同的 `shared` 对象声明顺序；`stableId` 可以显式配置，留空时按共享块声明顺序分配。私有栈不会再落入共享块，避免共享指针误指栈帧。
+
+private 和 shared 使用**各自独立的块链和基址**：
+
+- 私有指针只在私有块之间走链，shared 指针只在共享块之间走；
+- 私有分配不会因为栈/全局变大而溢出到 shared 块，反之亦然；
+- `(int)p` 是各自地址空间内的相对地址：private 基址只累加 private 块，shared 基址只累加 shared 块。两边的整数可能数值相同；从整数转回指针时由**目标类型**选择地址空间（`(int*)i` 走 private，`(shared T*)i` 走 shared）；
+- 共享指针暂不跨块；共享块的 slot 0/1 写的是程序级 **stable id**（不是本地 link id），所以两个处理器共享同一物理块时写出的元数据一致。私有块的 slot 0/1 仍是本处理器的 link id。
 
 ---
 
@@ -216,6 +284,13 @@ struct tmpl {
 ```
 
 `auto` 成员让结构体成为一个“模式”。每个实例根据实际赋值/使用，决定该成员存名字还是存内存地址；不同实例可以成为不同表示的类型。只有平坦结构体（没有嵌入数组/结构体）适合这种用法。
+
+`auto` 成员也决定**地址空间**：
+
+- `shared struct tmpl t;` 的 `auto` 指针成员自动成为 shared 指针（指向 shared 内存）；
+- 私有实例按赋值在名字指针/普通地址之间选择；
+- 同一个 struct 定义可以同时用于 shared 和 private 存储，不需要写两个版本；
+- shared 实例的指针成员不能指向私有对象；这种赋值会被拒绝。
 
 ### 6.4 函数重载
 

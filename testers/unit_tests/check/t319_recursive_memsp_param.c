@@ -1,6 +1,6 @@
 /* EXPECT: 3 */
-/* A far `memsp` pointer passed through a recursive function: the block half
-   is already a number, so the save-slot copy is a plain pair. */
+/* A `memsp` pointer passed through a recursive function: the block half is
+   already a number, so the save-slot copy is a plain pair. */
 auto device message1;
 auto device bank1;
 
@@ -11,7 +11,7 @@ int rec(int n, int *p) {
 }
 
 void main() {
-    int *p = (int*)memsp(bank1, 100);
+    int *p = (int*)memsp(bank1, 10);
     print(rec(2, p));
     printflush(message1);
     stop();
