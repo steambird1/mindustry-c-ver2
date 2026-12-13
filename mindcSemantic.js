@@ -5175,7 +5175,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 			// Not usable as a constant table, but the array itself is still fine
 			return;
 		}
-		symbol.arrayInitialValues = numbers;
+		/*
+		A `bool` array is a constant table of 0/1, not of the initializer's
+		raw values: `bool a[] = {2, 0}` must read back 1 and 0 from every
+		representation (encoded, packed, memory).
+		*/
+		symbol.arrayInitialValues = elementType?.name === 'bool'
+			? numbers.map(value => value !== 0 ? 1 : 0)
+			: numbers;
 	}
 
 	/**

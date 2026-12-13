@@ -1628,11 +1628,23 @@ export class BoolRet extends IntRet {
 	 * @returns {BoolRet}
 	 */
 	set(other) {
-		if (other instanceof IntRet || other instanceof FloatRet || other instanceof ContentRet) {
-			const result = super.set(other);
-			return new BoolRet(this.glob, [
-				result.instructions,
-				InstructionBuilder.op('notEqual', this.instructionReturn, this.instructionReturn, 0)
+		/*
+		Normalise STRAIGHT into the destination: `op notEqual dst src 0`.
+
+		The old form emitted `set dst src` followed by
+		`op notEqual dst dst 0`, i.e. two instructions to store one bool.
+		Anything that is not `bool` in the destination needs this conversion;
+		a bool-typed source is already 0/1 (that is the invariant `bool`
+		keeps), so it only has to be copied -- no extra instruction.
+		*/
+		if (!(other instanceof BoolRet)
+			&& (other instanceof IntRet || other instanceof FloatRet
+				|| other instanceof ContentRet || other instanceof ImmediateRet)) {
+			const glob = this.glob;
+			return new BoolRet(glob, [
+				this.instructions,
+				other.instructions,
+				InstructionBuilder.op('notEqual', this.instructionReturn, other.instructionReturn, 0)
 			], this.instructionReturn, this.type, this.temporary);
 		}
 		return BoolRet.wrap(super.set(other));
@@ -2713,11 +2725,20 @@ export class BitfieldRet extends BasicRet {
 		const allBits = Math.pow(2, 52) - 1;
 		const inField = mask * Math.pow(2, this.bitOffset);
 		const clearMask = allBits - inField;
+		/*
+		A `bool` bitfield is one bit wide, so `and value 1` is NOT the C
+		conversion: `2` would become 0, while `_Bool` conversion gives 1.
+		`notEqual value 0` is exactly the normalisation, and it replaces the
+		mask step, so it costs nothing extra.
+		*/
+		const fieldValue = this.type?.name === 'bool' && this.bitWidth === 1
+			? InstructionBuilder.op('notEqual', shifted, value.instructionReturn, 0)
+			: InstructionBuilder.op('and', shifted, value.instructionReturn, mask);
 		return this.storage.set(new IntRet(glob, [
 			storage.instructions,
 			value.instructions,
 			InstructionBuilder.op('and', clear, storage.instructionReturn, clearMask),
-			InstructionBuilder.op('and', shifted, value.instructionReturn, mask),
+			fieldValue,
 			InstructionBuilder.op('shl', shifted, shifted, this.bitOffset),
 			InstructionBuilder.op('or', packed, clear, shifted)
 		], packed, intType, true));

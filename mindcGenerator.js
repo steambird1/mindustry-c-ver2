@@ -2798,6 +2798,16 @@ export class CodeGenerator extends ASTVisitor {
 			} else if (result.getAttribute('isPointer')) {
 				stmt.concat(result);
 				stmt.concat(this.memory.outputPointerFetchOf(result.instructionReturn, "__return"));
+			} else if (this.isBoolType(node.dataType)
+				&& node.argument.dataType?.name !== 'bool') {
+				/*
+				A bool function returning a non-bool value: `return i;` must
+				hand back 1/0, not `i`. Writing `notEqual` directly into
+				`__return` costs nothing extra when a copy was already due.
+				*/
+				stmt.concat(result);
+				stmt.concat(InstructionBuilder.op('notEqual', '__return',
+					result.instructionReturn, 0));
 			} else if (result.getAttribute('isTemporary')) {
 				stmt.concat(result.replace_variable('__return', result.instructionReturn));
 			} else {
@@ -3843,8 +3853,11 @@ export class CodeGenerator extends ASTVisitor {
 				result.concat(this.initializeMemoryArrayAt(target, memberType, child));
 				continue;
 			}
-			const value = this.visitAndRead(
+			let value = this.visitAndRead(
 				this.unwrapScalarInitializer(child, memberType));
+			if (this.isBoolType(memberType) && value.type?.name !== 'bool') {
+				value = this.normalizeBoolValue(value, child.dataType ?? memberType);
+			}
 			result.concat(value);
 			const isNamePointer = isNamePointerType(memberType)
 				|| isNamePointerType(value.type)
@@ -3899,8 +3912,11 @@ export class CodeGenerator extends ASTVisitor {
 				result.concat(this.initializeMemoryArrayAt(target, elementType, child));
 				continue;
 			}
-			const value = this.visitAndRead(
+			let value = this.visitAndRead(
 				this.unwrapScalarInitializer(child, elementType));
+			if (this.isBoolType(elementType) && value.type?.name !== 'bool') {
+				value = this.normalizeBoolValue(value, child.dataType ?? elementType);
+			}
 			result.concat(value);
 			if (isNamePointerType(elementType) || isNamePointerType(value.type)
 				|| value.getAttribute?.('isNamePointer') === true) {
@@ -3971,6 +3987,16 @@ export class CodeGenerator extends ASTVisitor {
 			}
 			const value = this.visitAndRead(
 				this.unwrapScalarInitializer(child, member.type));
+			if (this.isBoolType(member.type)) {
+				/*
+				Normalise a bool member. `BoolRet.set` writes the `notEqual`
+				straight into `target`, replacing the plain `set` below.
+				*/
+				const targetRef = new BoolRet(this.glob, [], target, member.type, true);
+				result.concat(targetRef.set(ExportRet(this.glob, value,
+					child.dataType ?? member.type)));
+				continue;
+			}
 			result.concat(value);
 			if (member.type?.kind === 'struct') {
 				result.concat(this.copyStruct(target, value.instructionReturn ?? 'null',
@@ -4038,6 +4064,12 @@ export class CodeGenerator extends ASTVisitor {
 			}
 			const value = this.visitAndRead(
 				this.unwrapScalarInitializer(child, member.type));
+			if (this.isBoolType(member.type)) {
+				const targetRef = new BoolRet(this.glob, [], register, member.type, true);
+				result.concat(targetRef.set(ExportRet(this.glob, value,
+					child.dataType ?? member.type)));
+				continue;
+			}
 			result.concat(value);
 			result.concat(InstructionBuilder.set(register,
 				value.instructionReturn ?? '0'));
@@ -4078,6 +4110,18 @@ export class CodeGenerator extends ASTVisitor {
 			}
 			if (elementLayout?.kind === 'struct') {
 				result.concat(this.initializeRegisterStructTarget(register, elementType, item));
+				this.releaseTempVariable?.();
+				continue;
+			}
+			if (this.isBoolType(elementType)) {
+				/*
+				`bool a[] = {...}` in a register/embedded layout: normalise
+				into the element register instead of copying the raw value.
+				*/
+				const value = this.visitAndRead(item);
+				const targetRef = new BoolRet(this.glob, [], register, elementType, true);
+				result.concat(targetRef.set(ExportRet(this.glob, value,
+					item.dataType ?? elementType)));
 				this.releaseTempVariable?.();
 				continue;
 			}
@@ -4142,11 +4186,15 @@ export class CodeGenerator extends ASTVisitor {
 			: (initializer.values ?? initializer.children ?? null);
 		if (!Array.isArray(items) || items.length === 0) return null;
 		const numbers = [];
+		const elementType = type && this.semantic?.innermostArrayElementOf
+			? this.semantic.innermostArrayElementOf(type) : null;
+		const boolElements = elementType?.name === 'bool';
 		for (const item of items) {
 			// Numbers and content constants (`@lead`) both have a compile time id
 			const value = this.semantic?.numberOfInitializerItem?.(item) ?? null;
 			if (value === null || !Number.isFinite(value)) return null;
-			numbers.push(value);
+			// A bool array's constant table holds 0/1, never the raw initializer.
+			numbers.push(boolElements ? (value !== 0 ? 1 : 0) : value);
 		}
 		return numbers;
 	}
@@ -4491,9 +4539,15 @@ export class CodeGenerator extends ASTVisitor {
 						const keepsPointerValue = symbol.myType?.()?.kind === 'pointer'
 							&& evaluation instanceof PointerRet
 							&& evaluation.blockIsBuilding === true;
+						const boolTarget = this.isBoolType(symbol.myType?.());
 						finalize.concat(this.writeSymbol(symbol,
-							(isNamePacket || isRemotePointer || sharedTarget || keepsPointerValue)
-								? evaluation : (evaluation.instructionReturn ?? 'null'),
+							(isNamePacket || isRemotePointer || sharedTarget || keepsPointerValue
+								|| (boolTarget && evaluation instanceof VariableRet))
+								? evaluation
+								: (boolTarget
+									? ExportRet(this.glob, evaluation,
+										node.initializer.dataType ?? this.semantic.getTypeInfo('int'))
+									: (evaluation.instructionReturn ?? 'null')),
 							node.initializer));
 					}
 				} else if (evaluation instanceof PointerRet && evaluation.blockIsBuilding) {
@@ -4503,6 +4557,18 @@ export class CodeGenerator extends ASTVisitor {
 					`_block` to the numeric id used by pointer variables.
 					*/
 					finalize.concat(this.writeSymbol(symbol, evaluation, node.initializer));
+				} else if (this.isBoolType(symbol.myType?.())
+					&& (evaluation.type?.name ?? node.initializer.dataType?.name) !== 'bool') {
+					/*
+					`bool b = i;` (and `= i + 1`, `= c ? i : j`, ...): the
+					declaration path used to rename `b` onto the int value,
+					which kept a non-0/1 value in a bool variable. Normalise
+					here; the value is written directly by `notEqual`, so no
+					separate `set` is needed.
+					*/
+					finalize.concat(evaluation);
+					finalize.concat(InstructionBuilder.op('notEqual',
+						symbol.getAssemblySymbol(), evaluation.instructionReturn, 0));
 				} else {
 					finalize.concat(evaluation.replace_variable(symbol.getAssemblySymbol(), evaluation.instructionReturn));
 				}
@@ -4638,7 +4704,17 @@ export class CodeGenerator extends ASTVisitor {
 					continue;
 				}
 				const currentTarget = `${base}.${current.name}`;
-				if (ret.getAttribute('disallowReplacement')) {
+				if (this.isBoolType(current.type)) {
+					/*
+					A bool member in a register struct: normalise through the
+					destination register. `BoolRet.set` writes the `notEqual`
+					directly, so this replaces the plain `set` this path used
+					to emit.
+					*/
+					const target = new BoolRet(this.glob, [], currentTarget, current.type, true);
+					result.concat(target.set(ExportRet(this.glob, ret,
+						node.children[i].dataType ?? current.type)));
+				} else if (ret.getAttribute('disallowReplacement')) {
 					result.concat(ret);
 					result.concat(this.copyObject(currentTarget, 
 						ret.instructionReturn, current.type, node.children[i].dataType));
@@ -4726,8 +4802,22 @@ export class CodeGenerator extends ASTVisitor {
 						assignedSpace.forwarding(size);
 						return size;
 					}
-					obj.children.forEach(child => {
-						processed += initializerProcessor(child, typeLayer ? typeLayer.pointerTo : null);
+					/*
+					The generic walker lays elements out by size, but a struct
+					member's type is not `pointerTo`: hand each child the
+					declared member type so a `bool` member is recognised (and
+					normalised) instead of being treated as its argument's int
+					type.
+					*/
+					const visibleMembers = (typeLayer?.kind === 'struct'
+						|| typeLayer?.kind === 'union')
+						? (typeLayer.members ?? []).filter(m => m.isBitfieldStorage !== true)
+						: null;
+					obj.children.forEach((child, index) => {
+						const childType = visibleMembers
+							? (visibleMembers[index]?.type ?? null)
+							: (typeLayer ? typeLayer.pointerTo : null);
+						processed += initializerProcessor(child, childType);
 					});
 					// Might be sth greater:
 					if (processed < step) assignedSpace.forwarding(step - processed);
@@ -4740,6 +4830,15 @@ export class CodeGenerator extends ASTVisitor {
 						valueFetch = this.implicitContentToNumericRaw(this.visitAndRead(obj));
 					} else {
 						valueFetch = this.visitAndRead(obj);
+					}
+					/*
+					A bool slot in memory still has to hold 0/1: a `write` cannot
+					carry the `op notEqual` operand, so the conversion goes
+					through a temporary (or folds to true/false).
+					*/
+					const boolSink = this.isBoolType(typeLayer) || this.isBoolType(obj.dataType);
+					if (boolSink && valueFetch.type?.name !== 'bool') {
+						valueFetch = this.normalizeBoolValue(valueFetch, obj.dataType ?? typeLayer);
 					}
 					/*
 					A value that is only `set <temp> <literal>` can go straight
@@ -5637,6 +5736,61 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
+	 * Whether a type is the compiler's `bool`.
+	 * @param {TypeInfo?} type
+	 * @returns {boolean}
+	 */
+	isBoolType(type) {
+		return !!type && type.name === 'bool';
+	}
+
+	/**
+	 * The truth value of a compile-time immediate operand, or `null` when it
+	 * is not known (`@copper` and other handles fall into that group).
+	 * @param {any} text
+	 * @returns {boolean?}
+	 */
+	booleanLiteralOf(text) {
+		const value = String(text ?? '');
+		if (value === 'true') return true;
+		if (value === 'false' || value === 'null') return false;
+		if (/^-?\d+(?:\.\d+)?$/.test(value)) return Number(value) !== 0;
+		return null;
+	}
+
+	/**
+	 * Turn a value into the 0/1 form a `bool` slot must hold.
+	 *
+	 * Used where the destination is memory or where the caller only has a
+	 * `VariableRet` operand: the result is a value whose own instructions
+	 * produce 0/1. A bool-typed source is already normalised and comes back
+	 * unchanged; a numeric immediate is folded at compile time; everything
+	 * else becomes `op notEqual <temp> <value> 0`.
+	 *
+	 * Register destinations should prefer `BoolRet.set`, which writes the
+	 * `notEqual` directly into the destination instead of a temporary.
+	 *
+	 * @param {VariableRet} value
+	 * @param {TypeInfo?} [sourceType]
+	 * @returns {VariableRet}
+	 */
+	normalizeBoolValue(value, sourceType = null) {
+		const boolType = this.semantic.getTypeInfo('bool');
+		const type = sourceType ?? value?.type ?? null;
+		if (!value || (type && type.name === 'bool')) return value;
+		const source = value instanceof VariableRet
+			? value
+			: ExportRet(this.glob, value, type ?? this.semantic.getTypeInfo('int'));
+		if (source instanceof ImmediateRet) {
+			const truth = this.booleanLiteralOf(source.instructionReturn);
+			if (truth !== null) {
+				return new ImmediateRet(this.glob, truth ? 'true' : 'false', boolType);
+			}
+		}
+		return source.convertTo(boolType);
+	}
+
+	/**
 	 * 
 	 * @param {ASTNode} node 
 	 * @param {boolean} requireOpposite Whether the result is 'opposed'
@@ -5835,10 +5989,18 @@ export class CodeGenerator extends ASTVisitor {
 		already decides the answer. Both sides are evaluated anyway when both
 		are plain and free of side effects -- then短路与否 is the same thing,
 		and one instruction is cheaper than the branch.
+
+		`||` is special: its one-instruction form is the BITWISE `or`, which
+		only implements logical OR when both operands are 0/1 (bool). Integer
+		operands are normalised below. A FLOAT operand would be truncated by
+		`or` first (`0.5 | 0.5` is 0), so it takes the branch form instead.
 		*/
+		const cheapLogical = this.isCheapAndPure(node.left) && this.isCheapAndPure(node.right);
+		const floatLike = t => !!t && (t.name === 'float' || t.name === 'double');
+		const floatOr = node.operator === '||'
+			&& (floatLike(node.left.dataType) || floatLike(node.right.dataType));
 		if ((node.operator === '&&' || node.operator === '||')
-			&& !(this.isCheapAndPure(node.left) && this.isCheapAndPure(node.right))) {
-			console.log('DBG short-circuit', node.operator, node.left?.type, node.right?.type, this.isCheapAndPure(node.left), this.isCheapAndPure(node.right));
+			&& (!cheapLogical || floatOr)) {
 			return this.emitShortCircuitLogical(node);
 		}
 		// Evaluate both sides (they may well contain calls, so every operand ends up
@@ -5867,6 +6029,22 @@ export class CodeGenerator extends ASTVisitor {
 		}
 
 		let result = arithmetic(glob, op, left, right, node.dataType);
+
+		/*
+		`&&` uses `land`, which always answers 0/1. `||` uses the bitwise
+		`or`: for two `bool` operands (already 0/1) that is the answer, but
+		for integers it returns the raw OR -- `1 || 2` became 3, while C
+		requires 1. Normalise the non-bool case. The operands are cheap and
+		pure here, so no short-circuit semantics are lost.
+		*/
+		if (node.operator === '||'
+			&& !(this.isBoolType(node.left.dataType) && this.isBoolType(node.right.dataType))) {
+			result = new BoolRet(glob, [
+				result.instructions,
+				InstructionBuilder.op('notEqual', result.instructionReturn,
+					result.instructionReturn, 0)
+			], result.instructionReturn, node.dataType ?? this.semantic.getTypeInfo('bool'), true);
+		}
 
 		// The VM's `div` is a floating point division: integers need an explicit floor.
 		if (node.operator === '/' && node.dataType
@@ -9349,6 +9527,17 @@ export class CodeGenerator extends ASTVisitor {
 		}
 		if (value instanceof ImmediateRet) {
 			// A constant cannot be renamed: write it out instead.
+			if (this.isBoolType(slotType)) {
+				const truth = this.booleanLiteralOf(value.instructionReturn);
+				if (truth !== null) {
+					return valueClassOf(glob, slotType).create(glob,
+						[InstructionBuilder.set(slotName, truth ? 'true' : 'false')],
+						slotName, slotType, false);
+				}
+				return new BoolRet(glob, [
+					InstructionBuilder.op('notEqual', slotName, value.name, 0)
+				], slotName, slotType, false);
+			}
 			if (value.width >= 2) {
 				return new RefPointerRet(glob, [
 					InstructionBuilder.set(`${slotName}_block`, 'null'),
@@ -9373,6 +9562,7 @@ export class CodeGenerator extends ASTVisitor {
 			&& !isSharedPointerType(slotType)
 			&& value instanceof RefPointerRet;
 		let delivery;
+		let normalizedBool = false;
 		if (memoryResidentPointer) {
 			/*
 			A building-backed value that was copied into a temporary no longer
@@ -9390,11 +9580,23 @@ export class CodeGenerator extends ASTVisitor {
 			if (paramSymbol?.isNearPointer === true) {
 				delivery.setAttribute('isNearPointer', true);
 			}
+		} else if (this.isBoolType(slotType) && value?.type?.name !== 'bool') {
+			/*
+			A non-bool argument handed to a `bool` parameter has to arrive as
+			0/1. Write the conversion straight into the slot: `set slot src`
+			was already due, so this costs no extra instruction. (The old
+			`copyObject` below only copied the raw value.)
+			*/
+			delivery = new BoolRet(glob, [
+				value.instructions,
+				InstructionBuilder.op('notEqual', slotName, value.instructionReturn, 0)
+			], slotName, slotType, false);
+			normalizedBool = true;
 		} else {
 			// Reusing the storage the argument already owns is free and avoids a copy
 			delivery = value.rename(slotName);
 		}
-		if (slotType && value.type && !this.semantic.isSameType(slotType, value.type)) {
+		if (!normalizedBool && slotType && value.type && !this.semantic.isSameType(slotType, value.type)) {
 			// Types differ enough to require an explicit conversion
 			delivery.concat(this.copyObject(slotName, slotName, slotType, value.type));
 		}

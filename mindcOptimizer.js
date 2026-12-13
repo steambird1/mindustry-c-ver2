@@ -2513,7 +2513,8 @@ export class Optimizer extends ASTVisitor {
 						// Can't be builtin constant, or already optimized in the past component
 						const relevantSymbol = this.currentScope.lookup(declarator.initializer.name);
 						if (symbol.variableReferrer && relevantSymbol
-							&& !this.contentConversionBetween(symbol.myType(), relevantSymbol.myType())) {
+							&& !this.contentConversionBetween(symbol.myType(), relevantSymbol.myType())
+							&& !this.boolConversionBetween(symbol.myType(), relevantSymbol.myType())) {
 							symbol.variableReferrer.linkTo(relevantSymbol.variableReferrer);
 							symbol.variableReferrer.registerCandidate(declarator);
 						}
@@ -2848,7 +2849,8 @@ export class Optimizer extends ASTVisitor {
 					} else if (node.operator === '=' &&
 						this.shouldRunEvaluation(node, info, symbol) && node.right.type === 'Identifier' && !node.right.name.startsWith('@')) {
 						const relevantSymbol = this.currentScope.lookup(node.right.name);
-						if (relevantSymbol) {
+						if (relevantSymbol
+							&& !this.boolConversionBetween(symbol.myType(), relevantSymbol.myType())) {
 							symbol.variableReferrer.linkTo(relevantSymbol.variableReferrer);
 							symbol.variableReferrer.registerCandidate(node);
 						}
@@ -5784,6 +5786,16 @@ export class Optimizer extends ASTVisitor {
 	 */
 	contentValueForType(value, type) {
 		/*
+		A `bool` constant is 0/1, whatever the initializer said: `bool b = 2;`
+		tracks as 1, and a constant bool array stores 1 where the source had 2.
+		*/
+		if (type?.name === 'bool') {
+			const number = this.numberOfTrackedValue(value);
+			if (number !== null) return number !== 0 ? 1 : 0;
+			if (typeof value === 'boolean') return value ? 1 : 0;
+			return value;
+		}
+		/*
 		`content_t` holds the HANDLE. A numeric value in that position is an
 		id that still has to be converted with `lookup` at run time; folding it
 		as a "known content constant" would store the number where the type
@@ -5825,6 +5837,22 @@ export class Optimizer extends ASTVisitor {
 		const lSpecial = SPECIAL_CONTENT_TYPES.includes(l);
 		const rSpecial = SPECIAL_CONTENT_TYPES.includes(r);
 		return (lContent && rSpecial) || (lSpecial && rContent);
+	}
+
+	/**
+	 * Whether a `bool` destination needs a value conversion from `right`.
+	 *
+	 * `bool b = i;` is NOT a storage alias: storing `i` into `b` has to
+	 * normalise it to 0/1. Replacing later uses of `b` with `i` would skip
+	 * that conversion (and a bool-typed variable could hold 2, 3, ...).
+	 * A bool SOURCE is already 0/1, so `int i = b;` may still alias.
+	 *
+	 * @param {TypeInfo?} left The destination / declared type
+	 * @param {TypeInfo?} right The source / alias target type
+	 * @returns {boolean}
+	 */
+	boolConversionBetween(left, right) {
+		return left?.name === 'bool' && right?.name !== 'bool';
 	}
 
 	// ! Manually adjusted !
@@ -6471,6 +6499,16 @@ export class Optimizer extends ASTVisitor {
 				if (this.isLeftValueIdentifier(node)) break;
 				const symbol = this.currentScope.lookup(node.name);
 				if (symbol && symbol.variableReferrer.parent) {
+					/*
+					Never replace through a value conversion. `bool b = i;`
+					stores a normalised 0/1 in `b`, so using `i` in place of
+					`b` would keep the raw int. A bool source is safe (it is
+					already 0/1), so `int i = b;` may still alias.
+					*/
+					let linker = symbol.variableReferrer;
+					while (linker.parent) linker = linker.parent;
+					const targetType = linker.entry?.myType?.() ?? null;
+					if (this.boolConversionBetween(symbol.myType?.(), targetType)) break;
 					const target = symbol.variableReferrer.getName();
 					console.log(`Replaced identifier for shrunk expression as:`,target,`at:`,node);
 					node.setAttribute('originalName', node.name);
@@ -9064,7 +9102,16 @@ export class Optimizer extends ASTVisitor {
 						&& (parameterType.name === 'content_t'
 							|| SPECIAL_CONTENT_TYPES.includes(parameterType.name)))
 						? parameterType : null;
-					const aliasType = contentAliasType ?? currentType;
+					/*
+					A bool parameter is a DECLARATION of type bool in the
+					inlined body, so its initializer goes through the ordinary
+					bool normalisation (the caller may pass an int). Keeping
+					the argument's int type here let a non-0/1 value live in
+					the parameter variable.
+					*/
+					const boolAliasType = parameterType?.name === 'bool'
+						? parameterType : null;
+					const aliasType = contentAliasType ?? boolAliasType ?? currentType;
 					const symbolName = `${funcNode.name}:${param.name}:${this.inlinedScopeId}`;//funcNode.name + ':' + param.name;
 					const ident = ASTBuilder.identifier(symbolName);
 					const value = this.cloneAST(callNode.arguments[index]);
