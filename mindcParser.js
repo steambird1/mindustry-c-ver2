@@ -33,6 +33,47 @@ const TOKEN_INSERT_TEXT = {
 };
 
 /**
+ * Tokens that may begin an expression.
+ *
+ * This is the set `parsePrimaryExpression()` accepts, plus the unary
+ * operators it consumes before delegating. It exists so a control statement
+ * can tell "the condition has not been written yet" from "the condition is
+ * malformed": the former must not call `parseExpression()` at all, or the
+ * expression parser consumes the following `}` and turns one missing
+ * condition into a pile of end-of-file errors.
+ */
+const EXPRESSION_START_TOKENS = new Set([
+	TokenType.IDENTIFIER, TokenType.NUMBER, TokenType.STRING,
+	TokenType.CHARACTER, TokenType.NULL, TokenType.TRUE, TokenType.FALSE,
+	TokenType.PREDEFINED_CONSTANT, TokenType.LEFT_PAREN, TokenType.LEFT_BRACE,
+	TokenType.SIZEOF, TokenType.WIDTHOF, TokenType.BYNAME, TokenType.REMOTE,
+	TokenType.ASM, TokenType.DRAW, TokenType.PRINT, TokenType.PRINTCHAR,
+	TokenType.FORMAT, TokenType.DRAWFLUSH, TokenType.PRINTFLUSH,
+	TokenType.GETLINK, TokenType.UNITBIND, TokenType.UNITCONTROL,
+	TokenType.UNITRADAR, TokenType.UNITLOCATE, TokenType.CONTROL,
+	TokenType.RADAR, TokenType.SENSOR, TokenType.SET, TokenType.OP,
+	TokenType.LOOKUP, TokenType.WAIT, TokenType.STOP, TokenType.END,
+	TokenType.JUMP, TokenType.READ, TokenType.WRITE,
+	// unary operators
+	TokenType.PLUS, TokenType.MINUS, TokenType.NOT, TokenType.BITWISE_NOT,
+	TokenType.INCREMENT, TokenType.DECREMENT, TokenType.MULTIPLY,
+	TokenType.BITWISE_AND
+]);
+
+/**
+ * Tokens that end the current statement list.
+ *
+ * A statement parser must not treat `}` (the enclosing block's closing
+ * brace), `case`/`default` (switch markers) or EOF as the start of an
+ * expression. Keeping these in place is what lets the enclosing construct
+ * recover and consume its own brace.
+ */
+const STATEMENT_BOUNDARY_TOKENS = new Set([
+	TokenType.RIGHT_BRACE, TokenType.EOF, TokenType.CASE,
+	TokenType.DEFAULT, TokenType.ELSE
+]);
+
+/**
  * Everything `parseTypeQualifiers()` accepts. `lookaheadForFunction()` has to
  * skip the same set before the type, or a declaration such as
  * `near int *f()` is not recognised as a function at all.
@@ -164,6 +205,7 @@ export class Parser {
         //this.lexer.tokenize();
         this.tokens = this.lexer.tokens;
         this.errors = [...this.lexer.errors];
+        this.program = null;
         
         try {   
             const program = this.parseProgram();
@@ -173,12 +215,16 @@ export class Parser {
                 errors: this.errors
             };
         } catch (error) {
-            this.addError(`Internal parser error: ${error.message}`,
-                error.location ?? this.getCurrentToken()?.location ?? null,
-                { code: 'E_PARSE_INTERNAL', details: { stack: error.stack ?? null } });
+            this.addInternalParseError(error);
+            /*
+            Do not throw away what was parsed before the failure. A language
+            service can still index the typedefs, globals and functions that
+            are already in the tree; `success` is false either way, so the
+            compile pipeline will not run semantic analysis on a partial AST.
+            */
             return {
                 success: false,
-                ast: null,
+                ast: this.program ?? null,
                 errors: this.errors
             };
         }
@@ -208,6 +254,215 @@ export class Parser {
         }
         return gotToken;	// This should be the logic...
     }
+
+	/**
+	 * Attach only the children that actually exist.
+	 *
+	 * The expression parsers return `null` for a malformed or absent
+	 * expression; several statement/expression builders used to write
+	 * `child.parent = node` unconditionally. One missing operand then became
+	 * a `TypeError`, and `parse()`'s catch discarded the whole translation
+	 * unit. Null is a normal outcome here, so linking must be the safe path.
+	 *
+	 * @param {ASTNode} parent
+	 * @param {...ASTNode?} children
+	 * @returns {ASTNode} parent
+	 */
+	link(parent, ...children) {
+		for (const child of children) {
+			if (child) child.parent = parent;
+		}
+		return parent;
+	}
+
+	/**
+	 * A zero-width location immediately after a token, used when the thing
+	 * that is missing belongs *there* -- not at whatever token happened to
+	 * follow it.
+	 *
+	 * @param {Token?} token
+	 * @returns {{line:number,column:number,index?:number,endLine:number,endColumn:number,endIndex?:number,length:number}}
+	 */
+	insertionAfter(token) {
+		const loc = token?.location ?? this.getCurrentToken()?.location ?? {};
+		const text = String(token?.raw || token?.value || '');
+		const line = loc.line ?? 0;
+		const column = (loc.column ?? 0) + text.length;
+		const result = {
+			line,
+			column,
+			endLine: line,
+			endColumn: column,
+			length: 0
+		};
+		if (typeof loc.index === 'number') {
+			const index = loc.index + text.length;
+			result.index = index;
+			result.endIndex = index;
+		}
+		if (loc.filename !== undefined) result.filename = loc.filename;
+		return result;
+	}
+
+	/**
+	 * A structurally valid placeholder for an expression that could not be
+	 * parsed.
+	 *
+	 * Parser errors stop the compile pipeline before semantic analysis, so
+	 * this node never reaches code generation. It exists so tools that still
+	 * walk the AST (hover, outline, semantic highlighting) do not meet a
+	 * `null` child in an otherwise valid statement node.
+	 *
+	 * @param {Token|object?} where
+	 * @returns {ASTNode}
+	 */
+	errorExpression(where = null) {
+		const node = new ASTNode('ErrorExpression');
+		const location = where?.location ?? where ?? this.getCurrentToken()?.location ?? null;
+		if (location) node.location = location;
+		node.setAttribute('isErrorRecovery', true);
+		return node;
+	}
+
+	/** @returns {boolean} whether the current token can begin an expression */
+	canStartExpression(token = this.getCurrentToken()) {
+		return !!token && EXPRESSION_START_TOKENS.has(token.type);
+	}
+
+	/** @returns {boolean} whether the current token can begin a statement */
+	canStartStatement(token = this.getCurrentToken()) {
+		return !!token && !STATEMENT_BOUNDARY_TOKENS.has(token.type);
+	}
+
+	/**
+	 * Parse the parenthesized condition of `if` / `while` / `do ... while` /
+	 * `switch` with context-sensitive recovery.
+	 *
+	 * `ok` is false when the header itself is unusable. Callers use that to
+	 * suppress a second "missing statement" error: `if` followed by `}` has
+	 * one problem (there is no condition), not two.
+	 *
+	 * @param {string} keyword
+	 * @param {Token?} keywordToken
+	 * @returns {{test: ASTNode, ok: boolean, end: Token|object}}
+	 */
+	parseControlCondition(keyword, keywordToken) {
+		const goal = keyword === 'switch' ? 'value' : 'condition';
+
+		if (!this.matchToken(TokenType.LEFT_PAREN)) {
+			const found = this.getCurrentToken();
+			this.addError(
+				`Expected '(' after '${keyword}'; the ${goal} is missing`,
+				this.insertionAfter(keywordToken),
+				{
+					code: 'E_PARSE_EXPECTED_TOKEN',
+					details: { expected: TokenType.LEFT_PAREN, found: found?.type },
+					hints: [{ message: `write '(${goal})' after '${keyword}'` }]
+				});
+			return { test: this.errorExpression(keywordToken), ok: false, end: keywordToken };
+		}
+
+		const open = this.consumeToken();
+		if (!this.canStartExpression()) {
+			const found = this.getCurrentToken();
+			this.addError(
+				`Expected a ${goal} after '${keyword}('`,
+				this.insertionAfter(open),
+				{
+					code: 'E_PARSE_EXPECTED_EXPRESSION',
+					details: { expected: 'expression', found: found?.type },
+					hints: [{ message: `write the ${goal} here` }]
+				});
+			/*
+			An empty pair is a complete header as far as recovery is
+			concerned. Consume the `)`, but never the following `}` -- that
+			brace belongs to the enclosing block.
+			*/
+			if (this.matchToken(TokenType.RIGHT_PAREN)) {
+				const close = this.consumeToken();
+				return { test: this.errorExpression(open), ok: false, end: close };
+			}
+			return { test: this.errorExpression(open), ok: false, end: open };
+		}
+
+		const test = this.parseExpression();
+		if (!test) {
+			/*
+			`parseExpression()` already reported the specific reason (for
+			example "expected an expression after '+'"). Do not add a second
+			generic message; just keep the statement shape valid.
+			*/
+			const close = this.matchToken(TokenType.RIGHT_PAREN)
+				? this.consumeToken() : open;
+			return { test: this.errorExpression(open), ok: false, end: close };
+		}
+
+		if (this.matchToken(TokenType.RIGHT_PAREN)) {
+			const close = this.consumeToken();
+			return { test, ok: true, end: close };
+		}
+
+		const close = this.expectToken(TokenType.RIGHT_PAREN);
+		return { test, ok: true, end: close ?? test };
+	}
+
+	/**
+	 * Parse a control statement's body, reporting a missing body at the end
+	 * of the header rather than at the enclosing `}`.
+	 *
+	 * @param {{ok:boolean,end:Token|object}} condition
+	 * @param {string} label how the header is named in the message
+	 * @returns {ASTNode} a compound statement, empty when the body is missing
+	 */
+	parseControlBody(condition, label) {
+		if (!this.canStartStatement()) {
+			/*
+			If the header itself failed, the first diagnostic already explains
+			the problem. Reporting the body as well at the same place is the
+			cascade this recovery exists to avoid.
+			*/
+			if (condition.ok) {
+				const found = this.getCurrentToken();
+				this.addError(
+					`Expected a statement after ${label}`,
+					this.insertionAfter(condition.end),
+					{
+						code: 'E_PARSE_EXPECTED_STATEMENT',
+						details: { expected: 'statement', found: found?.type },
+						hints: [{ message: `write a statement, or '{}' for an empty body` }]
+					});
+			}
+			return ASTBuilder.compoundStatement();
+		}
+		return this.wrapToCompound(this.parseStatement());
+	}
+
+	/** Record an unexpected parser exception without discarding the unit. */
+	addInternalParseError(error) {
+		this.addError(
+			`Internal parser error: ${error?.message ?? error}`,
+			error?.location ?? this.getCurrentToken()?.location ?? null,
+			{ code: 'E_PARSE_INTERNAL', details: { stack: error?.stack ?? null } });
+	}
+
+	/**
+	 * Skip to a plausible top-level boundary after an internal parser error.
+	 * A declaration ends at a top-level `;` or at its matching `}`.
+	 */
+	synchronizeTopLevel() {
+		let depth = 0;
+		while (!this.matchToken(TokenType.EOF)) {
+			const token = this.consumeToken();
+			if (token.type === TokenType.LEFT_BRACE) {
+				depth += 1;
+			} else if (token.type === TokenType.RIGHT_BRACE) {
+				if (depth > 0) depth -= 1;
+				if (depth === 0) return;
+			} else if (token.type === TokenType.SEMICOLON && depth === 0) {
+				return;
+			}
+		}
+	}
 
     matchToken(expectedType, expectedValue = null) {
         const token = this.getCurrentToken();
@@ -291,6 +546,7 @@ export class Parser {
 
     parseProgram() {
         const program = ASTBuilder.program();
+        this.program = program;
         const startLocation = this.getCurrentToken().location;
 		
 		// 第一遍：收集类型定义
@@ -298,180 +554,178 @@ export class Parser {
         const savedIndex = this.currentTokenIndex;
         
         while (!this.matchToken(TokenType.EOF)) {
-            if (this.matchToken(TokenType.SEMICOLON)) {
-                this.consumeToken(); // 跳过空语句
-                continue;
-            }
-
-            // 尝试解析类型定义（typedef）
-            if (this.matchToken(TokenType.TYPEDEF)) {
-                const typedefDecl = this.parseTypedefDeclaration();
-                if (typedefDecl) {
-                    typeDefinitions.push(typedefDecl);
-					typedefDecl.parent = program;
-                    // 记录类型名
-                    typedefDecl.declarators.forEach(d => {
-                        if (d.name) {
-                            this.addTypeName(d.name);
-                        }
-                    });
+            const before = this.currentTokenIndex;
+            try {
+                if (this.matchToken(TokenType.SEMICOLON)) {
+                    this.consumeToken(); // 跳过空语句
                     continue;
                 }
-            }
 
-            // 尝试解析结构体/联合体定义
-            if (this.matchToken(TokenType.STRUCT) || this.matchToken(TokenType.UNION)) {
-                const startIdx = this.currentTokenIndex;
-                const typeDef = this.parseStructOrUnionDefinition();
-                if (typeDef && typeDef.isDefinition) {
-                    typeDefinitions.push(typeDef);
-					typeDef.parent = program;
-                    // 记录类型名
-                    if (typeDef.name) {
-                        this.addTypeName(typeDef.name);
+                // 尝试解析类型定义（typedef）
+                if (this.matchToken(TokenType.TYPEDEF)) {
+                    const typedefDecl = this.parseTypedefDeclaration();
+                    if (typedefDecl) {
+                        typeDefinitions.push(typedefDecl);
+                        this.link(program, typedefDecl);
+                        // 记录类型名
+                        typedefDecl.declarators.forEach(d => {
+                            if (d.name) {
+                                this.addTypeName(d.name);
+                            }
+                        });
+                        continue;
                     }
-                    continue;
-                } else if (typeDef && typeDef.name && this.matchToken(TokenType.SEMICOLON)) {
-                    // `struct P;` -- a forward declaration, not a variable.
-                    this.consumeToken();
-                    typeDef.isForward = true;
-                    typeDefinitions.push(typeDef);
-                    typeDef.parent = program;
-                    continue;
-                } else {
-                    this.currentTokenIndex = startIdx;
                 }
-            }
 
-            // 尝试解析 enum 定义（无变量声明）
-            if (this.matchToken(TokenType.ENUM)) {
-                const enumDef = this.parseStandaloneEnumDefinition();
-                if (enumDef) {
-                    typeDefinitions.push(enumDef);
-                    enumDef.parent = program;
-                    continue;
+                // 尝试解析结构体/联合体定义
+                if (this.matchToken(TokenType.STRUCT) || this.matchToken(TokenType.UNION)) {
+                    const startIdx = this.currentTokenIndex;
+                    const typeDef = this.parseStructOrUnionDefinition();
+                    if (typeDef && typeDef.isDefinition) {
+                        typeDefinitions.push(typeDef);
+                        this.link(program, typeDef);
+                        // 记录类型名
+                        if (typeDef.name) {
+                            this.addTypeName(typeDef.name);
+                        }
+                        continue;
+                    } else if (typeDef && typeDef.name && this.matchToken(TokenType.SEMICOLON)) {
+                        // `struct P;` -- a forward declaration, not a variable.
+                        this.consumeToken();
+                        typeDef.isForward = true;
+                        typeDefinitions.push(typeDef);
+                        this.link(program, typeDef);
+                        continue;
+                    } else {
+                        this.currentTokenIndex = startIdx;
+                    }
                 }
-            }
 
-            // 跳过其他token
-            this.consumeToken();
+                // 尝试解析 enum 定义（无变量声明）
+                if (this.matchToken(TokenType.ENUM)) {
+                    const enumDef = this.parseStandaloneEnumDefinition();
+                    if (enumDef) {
+                        typeDefinitions.push(enumDef);
+                        this.link(program, enumDef);
+                        continue;
+                    }
+                }
+
+                // 跳过其他token
+                this.consumeToken();
+            } catch (error) {
+                /*
+                One malformed declaration must not discard the declarations
+                around it. Record the internal failure, skip to a top-level
+                boundary, and keep collecting type names.
+                */
+                this.addInternalParseError(error);
+                this.synchronizeTopLevel();
+            }
+            if (this.currentTokenIndex === before) this.consumeToken();
         }
 
         // 重置位置进行第二遍解析
         this.currentTokenIndex = savedIndex;
 
         while (!this.matchToken(TokenType.EOF)) {
-            if (this.matchToken(TokenType.SEMICOLON)) {
-                this.consumeToken(); // 跳过空语句
-                continue;
-            }
-			
-			// 尝试解析类型定义（typedef）
-            if (this.matchToken(TokenType.TYPEDEF)) {
-                const typedefDecl = this.parseTypedefDeclaration();
-                if (typedefDecl) {
-					typedefDecl.parent = program;
-                    program.typeDefinitions = program.typeDefinitions || [];
-                    program.typeDefinitions.push(typedefDecl);
+            const before = this.currentTokenIndex;
+            try {
+                if (this.matchToken(TokenType.SEMICOLON)) {
+                    this.consumeToken(); // 跳过空语句
                     continue;
                 }
-            }
 
-            // 尝试解析结构体/联合体定义（没有变量声明）
-            if (this.matchToken(TokenType.STRUCT) || this.matchToken(TokenType.UNION)) {
-                // 先查看后面是否是定义
-                const startIndex = this.currentTokenIndex;
-                const typeDef = this.parseStructOrUnionDefinition();
-                if (typeDef && typeDef.isDefinition) {
-                    // 这是一个完整的结构体/联合体定义
-					typeDef.parent = program;
-                    program.typeDefinitions = program.typeDefinitions || [];
-                    program.typeDefinitions.push(typeDef);
-                    continue;
-                } else if (typeDef && typeDef.name && this.matchToken(TokenType.SEMICOLON)) {
-                    this.consumeToken();
-                    typeDef.isForward = true;
-                    typeDef.parent = program;
-                    program.typeDefinitions = program.typeDefinitions || [];
-                    program.typeDefinitions.push(typeDef);
-                    continue;
-                } else {
-                    // 回退，可能是结构体/联合体变量声明
-                    this.currentTokenIndex = startIndex;
-                }
-            }
-
-            // 尝试解析 enum 定义（无变量声明）
-            if (this.matchToken(TokenType.ENUM)) {
-                const enumDef = this.parseStandaloneEnumDefinition();
-                if (enumDef) {
-                    enumDef.parent = program;
-                    /*
-                    Enums go into the SAME source-ordered list as structs and
-                    typedefs. Keeping them in a separate array made every enum
-                    look as if it appeared after every struct, so
-                    `struct S { enum Color c; };` could not see `Color`.
-                    */
-                    program.typeDefinitions = program.typeDefinitions || [];
-                    program.typeDefinitions.push(enumDef);
-                    continue;
-                }
-            }
-
-            if (this.matchToken(TokenType.STATIC_ASSERT)) {
-                const assertion = this.parseStaticAssert();
-                if (assertion) {
-                    assertion.parent = program;
-                    program.globalDeclarations.push(assertion);
-                    continue;
-                }
-            }
-
-            // 解析全局声明或函数定义
-            const declaration = this.parseDeclaration();
-            if (declaration) {
-                if (declaration.type === 'FunctionDeclaration') {
-                    program.functions.push(declaration);
-                } else {
-                    /*
-                    `enum Color { ... } x;` carries its definition on the
-                    declaration's type. Register it at the position where the
-                    declaration appears, for the same reason as above.
-                    */
-                    if (declaration.type?.type === 'TypeSpecifier'
-                        && declaration.type.typeName === 'enum'
-                        && declaration.type.getAttribute?.('enumDefinition')) {
+                // 尝试解析类型定义（typedef）
+                if (this.matchToken(TokenType.TYPEDEF)) {
+                    const typedefDecl = this.parseTypedefDeclaration();
+                    if (typedefDecl) {
+                        this.link(program, typedefDecl);
                         program.typeDefinitions = program.typeDefinitions || [];
-                        program.typeDefinitions.push(declaration.type);
+                        program.typeDefinitions.push(typedefDecl);
+                        continue;
                     }
-                    program.globalDeclarations.push(declaration);
                 }
-				declaration.parent = program;
-            } else {
-                // 跳过无法解析的token
-                this.consumeToken();
-            }
-			
-			// A meaningless makeup:
-			/*
-			const declaration = this.parseDeclaration();
-            if (declaration) {
-                if (declaration.type === 'FunctionDeclaration') {
-                    program.functions.push(declaration);
-                } else if (declaration.type === 'TypedefDeclaration' || 
-                          declaration.type === 'StructDefinition' || 
-                          declaration.type === 'UnionDefinition') {
-                    // 这些应该已经在第一遍处理了，但以防万一
-                    program.typeDefinitions = program.typeDefinitions || [];
-                    program.typeDefinitions.push(declaration);
+
+                // 尝试解析结构体/联合体定义（没有变量声明）
+                if (this.matchToken(TokenType.STRUCT) || this.matchToken(TokenType.UNION)) {
+                    // 先查看后面是否是定义
+                    const startIndex = this.currentTokenIndex;
+                    const typeDef = this.parseStructOrUnionDefinition();
+                    if (typeDef && typeDef.isDefinition) {
+                        // 这是一个完整的结构体/联合体定义
+                        this.link(program, typeDef);
+                        program.typeDefinitions = program.typeDefinitions || [];
+                        program.typeDefinitions.push(typeDef);
+                        continue;
+                    } else if (typeDef && typeDef.name && this.matchToken(TokenType.SEMICOLON)) {
+                        this.consumeToken();
+                        typeDef.isForward = true;
+                        this.link(program, typeDef);
+                        program.typeDefinitions = program.typeDefinitions || [];
+                        program.typeDefinitions.push(typeDef);
+                        continue;
+                    } else {
+                        // 回退，可能是结构体/联合体变量声明
+                        this.currentTokenIndex = startIndex;
+                    }
+                }
+
+                // 尝试解析 enum 定义（无变量声明）
+                if (this.matchToken(TokenType.ENUM)) {
+                    const enumDef = this.parseStandaloneEnumDefinition();
+                    if (enumDef) {
+                        this.link(program, enumDef);
+                        /*
+                        Enums go into the SAME source-ordered list as structs and
+                        typedefs. Keeping them in a separate array made every enum
+                        look as if it appeared after every struct, so
+                        `struct S { enum Color c; };` could not see `Color`.
+                        */
+                        program.typeDefinitions = program.typeDefinitions || [];
+                        program.typeDefinitions.push(enumDef);
+                        continue;
+                    }
+                }
+
+                if (this.matchToken(TokenType.STATIC_ASSERT)) {
+                    const assertion = this.parseStaticAssert();
+                    if (assertion) {
+                        this.link(program, assertion);
+                        program.globalDeclarations.push(assertion);
+                        continue;
+                    }
+                }
+
+                // 解析全局声明或函数定义
+                const declaration = this.parseDeclaration();
+                if (declaration) {
+                    if (declaration.type === 'FunctionDeclaration') {
+                        program.functions.push(declaration);
+                    } else {
+                        /*
+                        `enum Color { ... } x;` carries its definition on the
+                        declaration's type. Register it at the position where the
+                        declaration appears, for the same reason as above.
+                        */
+                        if (declaration.type?.type === 'TypeSpecifier'
+                            && declaration.type.typeName === 'enum'
+                            && declaration.type.getAttribute?.('enumDefinition')) {
+                            program.typeDefinitions = program.typeDefinitions || [];
+                            program.typeDefinitions.push(declaration.type);
+                        }
+                        program.globalDeclarations.push(declaration);
+                    }
+                    this.link(program, declaration);
                 } else {
-                    program.globalDeclarations.push(declaration);
+                    // 跳过无法解析的token
+                    this.consumeToken();
                 }
-            } else {
-                // 跳过无法解析的token
-                this.consumeToken();
+            } catch (error) {
+                this.addInternalParseError(error);
+                this.synchronizeTopLevel();
             }
-			*/
+            if (this.currentTokenIndex === before) this.consumeToken();
         }
 
         program.location = startLocation;
@@ -1687,6 +1941,24 @@ export class Parser {
     parseStatement() {
         const token = this.getCurrentToken();
 
+        /*
+        A `}` or EOF here is not a statement. Do not consume it: the
+        enclosing compound/switch must still see its own closing brace.
+        Control-statement bodies check this before calling parseStatement and
+        report at the end of the header; this guard covers every other path.
+        */
+        if (!this.canStartStatement(token)) {
+            this.addError(
+                `Expected a statement, but found ${describeFoundToken(token)}`,
+                token.location,
+                {
+                    code: 'E_PARSE_EXPECTED_STATEMENT',
+                    details: { expected: 'statement', found: token.type },
+                    hints: [{ message: 'write a statement here' }]
+                });
+            return null;
+        }
+
         switch (token.type) {
             case TokenType.LEFT_BRACE:
                 return this.parseCompoundStatement();
@@ -1975,22 +2247,18 @@ export class Parser {
         const ifToken = this.expectToken(TokenType.IF);
         if (!ifToken) return null;
 
-        this.expectToken(TokenType.LEFT_PAREN);
-        const test = this.parseExpression();
-        this.expectToken(TokenType.RIGHT_PAREN);
-
-        const consequent = this.wrapToCompound(this.parseStatement());
+        const condition = this.parseControlCondition('if', ifToken);
+        const consequent = this.parseControlBody(condition, "'if' condition");
         let alternate = null;
 
         if (this.matchToken(TokenType.ELSE)) {
-            this.consumeToken();
-            alternate = this.wrapToCompound(this.parseStatement());
+            const elseToken = this.consumeToken();
+            alternate = this.parseControlBody(
+                { ok: true, end: elseToken }, "'else'");
         }
 
-        const ifStmt = ASTBuilder.ifStatement(test, consequent, alternate);
-		test.parent = ifStmt;
-		consequent.parent = ifStmt;
-		if (alternate) alternate.parent = ifStmt;
+        const ifStmt = ASTBuilder.ifStatement(condition.test, consequent, alternate);
+        this.link(ifStmt, condition.test, consequent, alternate);
         ifStmt.location = ifToken.location;
         return ifStmt;
     }
@@ -1999,49 +2267,68 @@ export class Parser {
         const switchToken = this.expectToken(TokenType.SWITCH);
         if (!switchToken) return null;
 
-        this.expectToken(TokenType.LEFT_PAREN);
-        const discriminant = this.parseExpression();
-        this.expectToken(TokenType.RIGHT_PAREN);
-
-        const leftBrace = this.expectToken(TokenType.LEFT_BRACE);
+        const condition = this.parseControlCondition('switch', switchToken);
         const body = ASTBuilder.compoundStatement();
-        body.location = leftBrace ? leftBrace.location : switchToken.location;
 
         /*
-        The body is a FLAT statement list: `case`/`default` are markers, and
-        the statements after them are the case bodies. That keeps one block
-        scope for the whole switch (C's rule), makes fallthrough the natural
-        order, and reuses the compound-statement scope machinery.
+        A missing `{` means the body is missing too. Do not fall into the
+        statement loop: the token under the cursor may be the enclosing
+        function's `}`, which the switch must not consume.
         */
-        while (!this.matchToken(TokenType.RIGHT_BRACE) && !this.matchToken(TokenType.EOF)) {
-            if (this.matchToken(TokenType.CASE)) {
-                this.expectToken(TokenType.CASE);
-                const test = this.parseExpression();
-                this.expectToken(TokenType.COLON);
-                const clause = ASTBuilder.caseClause(test);
-                clause.location = test?.location ?? switchToken.location;
-                clause.parent = body;
-                body.statements.push(clause);
-            } else if (this.matchToken(TokenType.DEFAULT)) {
-                const defaultToken = this.expectToken(TokenType.DEFAULT);
-                this.expectToken(TokenType.COLON);
-                const clause = ASTBuilder.caseClause(null);
-                clause.location = defaultToken?.location ?? switchToken.location;
-                clause.parent = body;
-                body.statements.push(clause);
+        if (!this.matchToken(TokenType.LEFT_BRACE)) {
+            this.addError(
+                "Expected '{' after 'switch' condition",
+                this.insertionAfter(condition.end),
+                {
+                    code: 'E_PARSE_EXPECTED_TOKEN',
+                    details: { expected: TokenType.LEFT_BRACE, found: this.getCurrentToken()?.type },
+                    hints: [{ message: "write '{ ... }' for the switch body" }]
+                });
+            body.location = condition.end?.location ?? switchToken.location;
+        } else {
+            const leftBrace = this.consumeToken();
+            body.location = leftBrace.location;
+
+            /*
+            The body is a FLAT statement list: `case`/`default` are markers,
+            and the statements after them are the case bodies. That keeps one
+            block scope for the whole switch (C's rule), makes fallthrough the
+            natural order, and reuses the compound-statement scope machinery.
+            */
+            while (!this.matchToken(TokenType.RIGHT_BRACE) && !this.matchToken(TokenType.EOF)) {
+                if (this.matchToken(TokenType.CASE)) {
+                    this.expectToken(TokenType.CASE);
+                    const test = this.parseExpression();
+                    this.expectToken(TokenType.COLON);
+                    const clause = ASTBuilder.caseClause(test);
+                    clause.location = test?.location ?? switchToken.location;
+                    this.link(body, clause);
+                    body.statements.push(clause);
+                } else if (this.matchToken(TokenType.DEFAULT)) {
+                    const defaultToken = this.expectToken(TokenType.DEFAULT);
+                    this.expectToken(TokenType.COLON);
+                    const clause = ASTBuilder.caseClause(null);
+                    clause.location = defaultToken?.location ?? switchToken.location;
+                    this.link(body, clause);
+                    body.statements.push(clause);
+                } else {
+                    const statement = this.parseStatement();
+                    if (!statement) break;
+                    this.link(body, statement);
+                    body.statements.push(statement);
+                }
+            }
+
+            if (this.matchToken(TokenType.RIGHT_BRACE)) {
+                this.consumeToken();
             } else {
-                const statement = this.parseStatement();
-                if (!statement) break;
-                statement.parent = body;
-                body.statements.push(statement);
+                this.expectToken(TokenType.RIGHT_BRACE);
             }
         }
 
-        this.expectToken(TokenType.RIGHT_BRACE);
-        const switchStmt = ASTBuilder.switchStatement(discriminant, body);
+        const switchStmt = ASTBuilder.switchStatement(condition.test, body);
         switchStmt.location = switchToken.location;
-        discriminant.parent = switchStmt;
-        body.parent = switchStmt;
+        this.link(switchStmt, condition.test, body);
         return switchStmt;
     }
 
@@ -2049,16 +2336,12 @@ export class Parser {
         const whileToken = this.expectToken(TokenType.WHILE);
         if (!whileToken) return null;
 
-        this.expectToken(TokenType.LEFT_PAREN);
-        const test = this.parseExpression();
-        this.expectToken(TokenType.RIGHT_PAREN);
+        const condition = this.parseControlCondition('while', whileToken);
+        const body = this.parseControlBody(condition, "'while' condition");
 
-        const body = this.wrapToCompound(this.parseStatement());
-
-        const whileStmt = ASTBuilder.whileStatement(test, body);
+        const whileStmt = ASTBuilder.whileStatement(condition.test, body);
         whileStmt.location = whileToken.location;
-		test.parent = whileStmt;
-		body.parent = whileStmt;
+        this.link(whileStmt, condition.test, body);
         return whileStmt;
     }
 
@@ -2066,18 +2349,32 @@ export class Parser {
         const doToken = this.expectToken(TokenType.DO);
         if (!doToken) return null;
 
-        const body = this.wrapToCompound(this.parseStatement());
+        const hasBody = this.canStartStatement();
+        const body = this.parseControlBody(
+            { ok: true, end: doToken }, "'do'");
 
-        this.expectToken(TokenType.WHILE);
-        this.expectToken(TokenType.LEFT_PAREN);
-        const test = this.parseExpression();
-        this.expectToken(TokenType.RIGHT_PAREN);
-        this.expectToken(TokenType.SEMICOLON);
+        let condition = { test: this.errorExpression(doToken), ok: false, end: doToken };
+        if (hasBody) {
+            if (this.matchToken(TokenType.WHILE)) {
+                const whileToken = this.consumeToken();
+                condition = this.parseControlCondition('while', whileToken);
+            } else {
+                this.expectToken(TokenType.WHILE);
+            }
+            /*
+            A missing condition already explains the header. Do not add a
+            second "expected ';'" on the enclosing `}`.
+            */
+            if (this.matchToken(TokenType.SEMICOLON)) {
+                this.consumeToken();
+            } else if (condition.ok) {
+                this.expectToken(TokenType.SEMICOLON);
+            }
+        }
 
-        const doStmt = ASTBuilder.doWhileStatement(body, test);
+        const doStmt = ASTBuilder.doWhileStatement(body, condition.test);
         doStmt.location = doToken.location;
-        body.parent = doStmt;
-        test.parent = doStmt;
+        this.link(doStmt, body, condition.test);
         return doStmt;
     }
 
@@ -2085,28 +2382,110 @@ export class Parser {
         const forToken = this.expectToken(TokenType.FOR);
         if (!forToken) return null;
 
-        this.expectToken(TokenType.LEFT_PAREN);
-        
         let init = null;
-        if (this.matchToken(TokenType.SEMICOLON)) {
-            // Empty init: the ';' itself is the clause's end, take it now so
-            // the test below sees the right token (docs/OPEN_WORK.md 7.2).
-            this.consumeToken();
-        } else {
-            init = this.parseForInit();
-        }
-        
-        const test = this.matchToken(TokenType.SEMICOLON)
-            ? null
-            : this.parseExpression();
-        this.expectToken(TokenType.SEMICOLON);
-        
-        const update = this.matchToken(TokenType.RIGHT_PAREN)
-            ? null
-            : this.parseExpressionStatement(false, true);
-        this.expectToken(TokenType.RIGHT_PAREN);
+        let test = null;
+        let update = null;
+        let headerOk = true;
+        let headerEnd = forToken;
 
-        const body = this.wrapToCompound(this.parseStatement());
+        if (!this.matchToken(TokenType.LEFT_PAREN)) {
+            this.addError(
+                "Expected '(' after 'for'; the loop header is missing",
+                this.insertionAfter(forToken),
+                {
+                    code: 'E_PARSE_EXPECTED_TOKEN',
+                    details: { expected: TokenType.LEFT_PAREN, found: this.getCurrentToken()?.type },
+                    hints: [{ message: "write '(init; condition; update)' after 'for'" }]
+                });
+            headerOk = false;
+        } else {
+            const open = this.consumeToken();
+            headerEnd = open;
+
+            /*
+            `for (` followed by the enclosing `}` (or EOF) has no clauses at
+            all. Report the truncated header here instead of letting
+            parseForInit() treat `}` as an expression.
+            */
+            if (this.matchToken(TokenType.RIGHT_BRACE)
+                || this.matchToken(TokenType.EOF)
+                || this.matchToken(TokenType.RIGHT_PAREN)) {
+                this.addError(
+                    "Expected ';' clauses and ')' in 'for' header",
+                    this.insertionAfter(open),
+                    {
+                        code: 'E_PARSE_EXPECTED_TOKEN',
+                        details: { expected: TokenType.SEMICOLON, found: this.getCurrentToken()?.type },
+                        hints: [{ message: "'for' needs '(init; condition; update)'" }]
+                    });
+                if (this.matchToken(TokenType.RIGHT_PAREN)) {
+                    headerEnd = this.consumeToken();
+                }
+                headerOk = false;
+            } else {
+                // init -- an empty init leaves the ';' for us to consume here.
+                if (this.matchToken(TokenType.SEMICOLON)) {
+                    headerEnd = this.consumeToken();
+                } else {
+                    init = this.parseForInit();
+                }
+
+                // test -- empty test is legal: `for (;;)` / `for (; ; )`.
+                if (this.matchToken(TokenType.SEMICOLON)) {
+                    headerEnd = this.consumeToken();
+                } else if (!this.canStartExpression()) {
+                    this.addError(
+                        "Expected an expression in 'for' condition",
+                        this.insertionAfter(headerEnd),
+                        {
+                            code: 'E_PARSE_EXPECTED_EXPRESSION',
+                            details: { expected: 'expression', found: this.getCurrentToken()?.type },
+                            hints: [{ message: 'write the loop condition, or leave it empty' }]
+                        });
+                    headerOk = false;
+                } else {
+                    test = this.parseExpression();
+                    if (!test) {
+                        headerOk = false;
+                    }
+                    if (this.matchToken(TokenType.SEMICOLON)) {
+                        headerEnd = this.consumeToken();
+                    } else {
+                        this.expectToken(TokenType.SEMICOLON);
+                        headerOk = false;
+                    }
+                }
+
+                // update -- empty update is legal too.
+                if (this.matchToken(TokenType.RIGHT_PAREN)) {
+                    headerEnd = this.consumeToken();
+                } else if (!this.canStartExpression()) {
+                    this.addError(
+                        "Expected an expression in 'for' update",
+                        this.insertionAfter(headerEnd),
+                        {
+                            code: 'E_PARSE_EXPECTED_EXPRESSION',
+                            details: { expected: 'expression', found: this.getCurrentToken()?.type },
+                            hints: [{ message: 'write the loop update, or leave it empty' }]
+                        });
+                    headerOk = false;
+                } else {
+                    update = this.parseExpressionStatement(false, true);
+                    if (!update) {
+                        headerOk = false;
+                    }
+                    if (this.matchToken(TokenType.RIGHT_PAREN)) {
+                        headerEnd = this.consumeToken();
+                    } else {
+                        headerEnd = this.expectToken(TokenType.RIGHT_PAREN);
+                        headerOk = false;
+                    }
+                }
+            }
+        }
+
+        const body = this.parseControlBody(
+            { ok: headerOk, end: headerEnd }, "'for' header");
 
         const forStmt = ASTBuilder.forStatement(init, test, update, body);
         forStmt.location = forToken.location;
@@ -2126,15 +2505,11 @@ export class Parser {
             const decl = init;
             forStmt.init = null;
             wrapper.statements = [decl, forStmt];
-            decl.parent = wrapper;
-            forStmt.parent = wrapper;
+            this.link(wrapper, decl, forStmt);
             return wrapper;
         }
 
-		if (init) init.parent = forStmt;
-		if (test) test.parent = forStmt;
-		if (update) update.parent = forStmt;
-        if (body) body.parent = forStmt;
+        this.link(forStmt, init, test, update, body);
         return forStmt;
     }
 
@@ -2249,7 +2624,7 @@ export class Parser {
 			const right = this.parseExpression();
 			if (!right) {
                 this.addError('Expected expression after comma');
-                return left;
+                return expression;
             }
 			sequence.push(right);
 		}
@@ -2358,9 +2733,7 @@ export class Parser {
             const alternate = this.parseConditionalExpression();
 
             const conditional = ASTBuilder.conditionalExpression(test, consequent, alternate);
-			test.parent = conditional;
-			consequent.parent = conditional;
-			if (alternate) alternate.parent = conditional;
+			this.link(conditional, test, consequent, alternate);
             conditional.location = test.location;
             return conditional;
         }
@@ -3147,7 +3520,15 @@ export class Parser {
                     token.location,
                     { code: 'E_PARSE_EXPECTED_EXPRESSION',
                         details: { found: token.type } });
-                this.consumeToken();
+                /*
+                Never consume the enclosing block's `}` or EOF. The statement
+                parser must leave them for the construct that owns them; eating
+                one here turns a missing expression into a cascade of
+                end-of-file errors.
+                */
+                if (token.type !== TokenType.RIGHT_BRACE && token.type !== TokenType.EOF) {
+                    this.consumeToken();
+                }
                 return null;
         }
     }

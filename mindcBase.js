@@ -775,6 +775,12 @@ export class ASTBuilder {
 // AST访问者模式基类
 export class ASTVisitor extends CompilationPhase {
     visit(node, param = null) {
+        /*
+        Parser recovery can leave an optional child empty (a failed
+        expression, a missing body). Visiting `null` is a no-op, not a
+        reason to lose the whole tree.
+        */
+        if (!node) return;
 		// This modification is manually done.
 		let extracted = node.type;
 		if (typeof extracted != "string") {

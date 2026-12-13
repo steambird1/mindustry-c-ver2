@@ -7,7 +7,7 @@
 > 草稿目录，里面只有 `patch_*.py`、`dbg*.mjs` 之类的脚本，**没有 `check.mjs`**。
 > 所以必须写 `node ..\tools\check.mjs`，不能写 `node tools\check.mjs`。
 
-## 六个 runner
+## 七个 runner
 
 全部在 `testers/tools/` 下。
 
@@ -18,6 +18,7 @@
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **15 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
 | `node ..\tools\layout.mjs` | `layout/` | **8 passed, 0 failed** | 编译两个程序，比对共享内存 manifest 的指纹；也可 `--check a.c b.c` |
+| `node ..\tools\parser.mjs` | 无用例目录（直接构造 `Lexer`/`Parser`） | **9 passed, 0 failed** | 语法错误后 AST 仍保留 typedef、全局变量和前后函数 |
 | `node ..\tools\runall.mjs` | 14 个目录：`suite/` `mem/` `arr/` `arr2/` `ptr2/` `stack/` `tests/` `uc/` `cases/` `exttests/` `hdr/` `t/` `big/` `u/` | **267/275**（8 个已知坏例以 KNOWN-GAP 如实上报，不算失败） | 能编译、能跑完不崩；带 `EXPECT:` 的还比对输出 |
 
 默认给三块 64 格内存（`bank1`、`bank1b` 为 private，`bank2` 为 shared），目标版本 154.3。

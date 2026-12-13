@@ -2151,8 +2151,13 @@ called `f` even when `a` was false.
   `HINT:`, `RELATED:` and `FIX:` annotations. `parser_error_structured.c`
   checks code/stage/line/fix; `duplicate_variable_related.c` and
   `fn_arity_mismatch.c` check related declaration notes.
-- Still follow-up: parser error recovery/synchronization and broader `related`
-  coverage for calls and member errors.
+- Parser error recovery now preserves a partial Program when a declaration
+  fails, reports a missing control-statement condition/body at the end of the
+  header instead of at the enclosing `}` or EOF, and synchronizes to the next
+  top-level declaration. Missing conditions produce one contextual diagnostic
+  (`Expected a condition after 'if('`), not a cascade; `testers/tools/parser.mjs`
+  checks that typedefs, globals and later functions survive. Still follow-up:
+  broader `related` coverage for calls and member errors.
 
 ### 7.50 Automatic array cost model
 
