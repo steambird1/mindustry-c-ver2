@@ -72,7 +72,7 @@ Mindustry-C 不需要安装。你只需要下载 `main.html` 和所有 JavaScrip
 
 - `device` 描述建筑/单位句柄，`content_t` 描述内容句柄；`item_t`、
   `liquid_t`、`unit_t`、`block_t` 是更具体的内容类型，`null_t` 可以容纳任意值。
-  当前不建议把 `device`/`content_t` 放进数组或结构体成员；需要动态存储时用伪列表。
+  结构体成员可以写开放维度数组（如 `device data[];`）：它是 1 个 cell 的句柄，声明后用 `q.data = 某个 device 数组;` 绑定，之后 `q.data[i]`、`lenof(q.data)` 和传给开放维度参数都可用。固定长度成员（`device data[4];`）仍按结构体内存布局存放。
 - 用 `auto device conveyor1;` 绑定连接到处理器的建筑（`auto` 是必须的）。
 - 文件作用域的 `extern` 让处理器变量按名字对其他处理器可见；
   `remote(processor, name)` 绑定另一侧的变量/数组/指针。这不是 C 的外部链接。

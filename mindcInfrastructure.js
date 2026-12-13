@@ -161,11 +161,35 @@ export function knownContentIdOf(glob, name) {
 /** Whether a dimension list has a dimension that is not a compile-time number
  *  (the open `int s[]` -- its length is not part of the type). */
 function hasOpenDimension(type) {
+	return isHandleArrayType(type);
+}
+
+/**
+ * Whether an ARRAY VALUE travels as a packed handle instead of storing its
+ * elements: `int s[]` / `device s[]` (and a `typedef ... s[]` alias).
+ *
+ * Only the OUTERMOST dimension is open in a handle. `int m[][3]` is still a
+ * handle (a row of three cells per element); `int m[4]` stores four cells and
+ * is an ordinary inline array. A VLA is excluded: its dimensions are runtime
+ * values kept in a hidden cell, and its storage is memory.
+ *
+ * The test deliberately accepts `NaN`, a missing entry, a literal node whose
+ * value is not finite, and a zero-length dimension: all of them mean "the
+ * type does not say how many elements there are".
+ *
+ * @param {any} type
+ * @returns {boolean}
+ */
+export function isHandleArrayType(type) {
+	if (!type || type.isTypeInfo !== true || type.kind !== 'array') return false;
+	if (type.isVLA === true) return false;
 	const dims = type.arraySize;
 	if (dims === null || dims === undefined) return false;
-	const numeric = d => Number(d?.node ?? d?.value ?? d);
 	const list = Array.isArray(dims) ? dims : [dims];
-	return list.some(d => d === null || d === undefined || !Number.isFinite(numeric(d)));
+	const outer = list[0];
+	if (outer === undefined || outer === null) return true;
+	const numeric = Number(outer?.node ?? outer?.value ?? outer);
+	return !Number.isFinite(numeric) || numeric <= 0;
 }
 
 /**
@@ -246,12 +270,20 @@ export function registerElementLayoutOf(type) {
 				continue;
 			}
 			const layout = registerElementLayoutOf(member.type ?? member.memberType);
-			if (!layout || !['cell', 'struct', 'name-pointer'].includes(layout.kind)) return null;
+			if (!layout || !['cell', 'struct', 'name-pointer', 'handle'].includes(layout.kind)) return null;
 			components += layout.components;
 		}
 		return components > 0 ? { kind: 'struct', components } : null;
 	}
-	if (type.kind === 'union' || type.kind === 'array') return null;
+	/*
+	An open array is a HANDLE: one register holding the packed line/offset,
+	not a pointer pair and not the elements. That is what lets a struct keep
+	one in a register (`struct Q { device data[]; }`).
+	*/
+	if (type.kind === 'array') {
+		return isHandleArrayType(type) ? { kind: 'handle', components: 1 } : null;
+	}
+	if (type.kind === 'union') return null;
 	return { kind: 'cell', components: 1 };
 }
 
@@ -311,6 +343,14 @@ export function typeAtStoragePath(type, path) {
 export function packedStructLookupCompatible(type) {
 	const layout = registerElementLayoutOf(type);
 	if (layout?.kind !== 'struct' || layout.components !== 1) return false;
+	/*
+	A packed single-cell struct is copied/compared as one register. A handle
+	member happens to be one cell too, but it points AT an array, and packing
+	it into an opaque `__bits0` would hide that from every array operation.
+	*/
+	if (structStorageLeafPathsOf(type).some(path => isHandleArrayType(typeAtStoragePath(type, path)))) {
+		return false;
+	}
 	return structStorageLeafPathsOf(type).every(path =>
 		!isNamePointerType(typeAtStoragePath(type, path)));
 }
@@ -2549,9 +2589,20 @@ export class RegistryStructRet extends StructRefRet {
 		A `byname` member is one register that holds a target NAME. A generic
 		pointer value would try to read a block/pos pair that does not exist.
 		*/
-		const member = isNamePointerType(type)
-			? new NamePointerRet(glob, this.instructions, name, type, false)
-			: valueClassOf(glob, type).create(glob, this.instructions, name, type, false);
+		let member;
+		if (isHandleArrayType(type)) {
+			/*
+			A handle MEMBER is one register holding the packed handle, exactly
+			like a declared handle variable. The register is `X.member`, so the
+			view's get / set helpers come from the packed value and element
+			access goes through `element(i)`.
+			*/
+			member = new ArrayHandleRet(glob, name, type, 0, this.instructions, false);
+		} else if (isNamePointerType(type)) {
+			member = new NamePointerRet(glob, this.instructions, name, type, false);
+		} else {
+			member = valueClassOf(glob, type).create(glob, this.instructions, name, type, false);
+		}
 		/*
 		A `shared` pointer member keeps the BUILDING in `name_block`, not a
 		link id. Marking that here is what makes `*s.p` read through the
@@ -5392,6 +5443,12 @@ export const CATEGORY_ALIASES = {
  */
 export function isFlatComponentType(type) {
 	if (!type || !type.isTypeInfo) return true;
+	/*
+	A handle member is one register, but it is not a plain value: the flat
+	"one member name = one scalar" representations (name-pointer structs,
+	packed single-cell structs) cannot reach the array behind it.
+	*/
+	if (isHandleArrayType(type)) return false;
 	return type.kind !== 'struct' && type.kind !== 'union';
 }
 
@@ -5411,6 +5468,12 @@ export function isNameableRegisterStruct(type, depth = 0) {
 	for (const member of members) {
 		const memberType = member.type ?? member.memberType;
 		if (!memberType || !memberType.isTypeInfo) return false;
+		/*
+		A handle member has a register of its own, but a name pointer can only
+		name values the caller can `read`; the array behind the handle is not
+		one of them.
+		*/
+		if (isHandleArrayType(memberType)) return false;
 		if (memberType.kind === 'pointer') continue;
 		if (memberType.kind === 'struct') {
 			if (!isNameableRegisterStruct(memberType, depth + 1)) return false;
@@ -5427,8 +5490,10 @@ export function componentCountOf(type, depth = 0) {
 	if (depth > 8) return 1;
 	switch (type.kind) {
 		case 'pointer':
-		case 'array':
 			return 2;
+		case 'array':
+			// A handle carries one packed register, an inline array two words.
+			return isHandleArrayType(type) ? 1 : 2;
 		case 'union': {
 			// Every member overlaps: only the widest one is needed
 			const members = type.members ?? [];

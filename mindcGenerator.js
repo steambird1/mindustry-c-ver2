@@ -24,7 +24,7 @@ import { makeDiagnostic } from "./mindcDiagnostics.js";
 import { ensureMemspHelper, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
 	RemoteStructPointerRet,
 	NameArrayRet, ArrayHandleRet, ensureArrayHandle, arrayLengthOfType, componentCountOf, isFlatComponentType, CATEGORY_ALIASES, Globals, VariableRet, ImmediateRet, BasicRet, IntRet, BitfieldRet, BoolRet, FloatRet, ContentRet, packHandle, resliceHandle, HANDLE_MASK, HANDLE_FIELD_BITS, HANDLE_LENGTH_MASK, HANDLE_LENGTH_SHIFT, HANDLE_OFFSET_MASK,
-	isNamePointerType, registerElementLayoutOf, structStorageLeafPathsOf, packedStructLookupCompatible,
+	isNamePointerType, isHandleArrayType, registerElementLayoutOf, structStorageLeafPathsOf, packedStructLookupCompatible,
 	TraditionalArrayRet, ArrayRet,
 	PointerRet, RefPointerRet, MemPointerRet, VolatilePointerRet, MemoryRefRet, StructRefRet,
 	symbolRef, ExportRet, valueClassOf, readThrough, writeThrough, pointerStep,
@@ -2285,6 +2285,15 @@ export class CodeGenerator extends ASTVisitor {
 
 		let result = new Instruction();
 		const finalSourceType = sourceType ? sourceType : actualType;
+		/*
+		A handle MEMBER is ONE cell holding the packed handle, not an array
+		with a block/offset pair. Copying it must be a single `set`; the
+		pointer/array branch below would emit `_block` / `_pos` writes that
+		the member never had.
+		*/
+		if (actualType?.kind === 'array' && isHandleArrayType(actualType)) {
+			return new Instruction([InstructionBuilder.set(target, source)]);
+		}
 		if (actualType.kind === 'pointer' || actualType.kind === 'array' || actualType.kind === 'struct'
 				|| actualType.kind === 'union'
 		) {
@@ -2415,7 +2424,7 @@ export class CodeGenerator extends ASTVisitor {
 						them, which is why a struct handed over by value lost
 						the representation its members were chosen for.
 						*/
-						if (member.namePointer === true) {
+						if (member.namePointer === true || member.isHandleMember === true) {
 							return InstructionBuilder.set(`${target}.${member.name}`,
 								`${source}.${member.name}`);
 						}
@@ -2509,7 +2518,11 @@ export class CodeGenerator extends ASTVisitor {
 					sourceMember, memberType, shared, blockIsBuilding);
 				continue;
 			}
-			if (memberType?.kind === 'array') continue;
+			/*
+			A fixed array member has no scalar cell of its own to write here.
+			A handle member does: one packed word.
+			*/
+			if (memberType?.kind === 'array' && member.isHandleMember !== true) continue;
 			/*
 			A building-backed member pointer keeps the building in its block
 			register, so address it directly; a numeric pointer needs the
@@ -6158,6 +6171,15 @@ export class CodeGenerator extends ASTVisitor {
 		if (node.operator === '=' && leftSymbol?.isUnboundHandle === true) {
 			return this.emitArrayHandleBind(leftSymbol, node.right);
 		}
+		/*
+		`q.data = devs;` on a handle MEMBER: the member's one cell holds the
+		packed handle, so this BINDS it -- the same operation as `h = devs;`
+		for a declared handle, with the member's cell as the destination.
+		*/
+		if (node.operator === '=' && node.left.type === 'MemberExpression'
+			&& node.left.memberInfo?.isHandleMember === true) {
+			return this.emitMemberHandleBind(node.left, node.right);
+		}
 		const lval = this.getLValue(node.left);
 
 		// Structs and unions are copied (never "by reference")
@@ -6519,6 +6541,29 @@ export class CodeGenerator extends ASTVisitor {
 	}
 
 	/**
+	 * `lenof(q.data)` on a handle MEMBER: the length is packed into the
+	 * member's one cell, exactly like a bound handle variable. The cell is
+	 * read first, then the length field is extracted.
+	 *
+	 * @param {ASTNode} node The `lenof` call
+	 * @returns {IntRet?}
+	 */
+	emitMemberHandleLength(node) {
+		const argNode = node.getAttribute?.('lenofOfMemberHandle') ?? null;
+		if (!argNode) return null;
+		const glob = this.glob;
+		const intType = this.semantic.getTypeInfo('int') ?? null;
+		const view = this.arrayViewForArgument(argNode);
+		if (!(view instanceof ArrayHandleRet)) return null;
+		const tmp = this.getTempVariable();
+		return new IntRet(glob, [
+			...(view.instructions ?? []),
+			InstructionBuilder.op('shr', tmp, view.name, String(HANDLE_LENGTH_SHIFT)),
+			InstructionBuilder.op('and', tmp, tmp, String(HANDLE_LENGTH_MASK))
+		], tmp, intType, false);
+	}
+
+	/**
 	 * `lenof(slice(...))` when the semantic pass could not fold it: the
 	 * length is a run-time number. A static length is answered directly; a
 	 * packed handle is asked for the field; an array view already has the
@@ -6645,9 +6690,32 @@ export class CodeGenerator extends ASTVisitor {
 		if (!array) {
 			const value = ExportRet(glob, this.visit(rightNode), rightNode.dataType);
 			if (value instanceof PointerRet) {
-				array = new TraditionalArrayRet(glob, value,
-					argSym?.myType?.() ?? rightNode.dataType,
+				/*
+				A handle indexes ONE sequence of the INNERMOST element. A
+				multidimensional source (`int[2][3]`) is therefore bound
+				through its flat view; using the row type made the helper
+				step by 3 while `m.data[i][j]` had already been flattened to
+				a single flat index.
+				*/
+				const flatType = this.flatArrayViewTypeOf(
+					argSym?.myType?.() ?? rightNode.dataType)
+					?? argSym?.myType?.() ?? rightNode.dataType;
+				array = new TraditionalArrayRet(glob, value, flatType,
 					this.arrayLengthOf(argSym) || 0);
+			} else if (value instanceof ArrayHandleRet) {
+				/*
+				`h = q.data;` -- the right side is already a packed handle
+				(a handle member, a `slice(...)`, or a nested handle
+				expression). It travels as itself: one store of its cell. The
+				check sits here because this value was produced AFTER the
+				symbol-based path above.
+				*/
+				return new Instruction([
+					...(value.instructions ?? []),
+					InstructionBuilder.set(cell, value.name)
+				], cell, new Map([['disallowReplacement', true]]));
+			} else if (value instanceof ArrayRet) {
+				array = value;
 			}
 		}
 		if (!array) {
@@ -6670,6 +6738,43 @@ export class CodeGenerator extends ASTVisitor {
 		const length = array.length || 0;
 		const instrs = [handle.instructions, ...packHandle(glob, cell, { ...handle, length })];
 		return new Instruction(instrs, cell, new Map());
+	}
+
+	/**
+	 * `q.data = devs;` where `q.data` is a handle MEMBER.
+	 *
+	 * The member's cell holds a packed handle exactly like a declared handle
+	 * variable, so the binding packs into that cell. A registry struct's
+	 * member IS a register, so the pack writes it directly; a memory-backed
+	 * member needs one final `write` of the packed word.
+	 *
+	 * @param {MemberExpressionNode} leftNode
+	 * @param {ASTNode} rightNode
+	 * @returns {Instruction}
+	 */
+	emitMemberHandleBind(leftNode, rightNode) {
+		const glob = this.glob;
+		const memberInfo = leftNode.memberInfo;
+		const memberType = leftNode.dataType ?? memberInfo?.type ?? null;
+		const cellRef = this.resolveMemberExpression(leftNode, true);
+		const registerCell = cellRef?.getAttribute?.('isFromRegStruct') === true;
+		const cell = registerCell ? cellRef.instructionReturn : this.getTempVariable();
+		/*
+		`emitArrayHandleBind` only asks the destination for a cell NAME, so a
+		small adapter is enough: the packing logic is shared with `h = ...`.
+		*/
+		const target = {
+			name: memberInfo?.name ?? 'the member',
+			getAssemblySymbol: () => cell,
+			hasSliceOffset: false
+		};
+		const packed = this.emitArrayHandleBind(target, rightNode);
+		const parts = [packed];
+		if (!registerCell) {
+			parts.push(cellRef.set(new BasicRet(glob, [], cell, memberType, true)));
+		}
+		return new Instruction(parts, cell,
+			new Map([['disallowReplacement', true]]));
 	}
 
 	/**
@@ -6891,8 +6996,13 @@ export class CodeGenerator extends ASTVisitor {
 		if (value instanceof PointerRet) {
 			const length = arrayLengthOfType(node.dataType)
 				|| (symbol ? this.arrayLengthOf(symbol) : 0) || 0;
+			/*
+			One handle names one flat sequence of the innermost element, so a
+			multidimensional source is viewed flat (see `emitArrayHandleBind`).
+			*/
+			const sourceType = node.dataType ?? symbol?.myType?.() ?? null;
 			return new TraditionalArrayRet(this.glob, value,
-				node.dataType ?? symbol?.myType?.(), length);
+				this.flatArrayViewTypeOf(sourceType) ?? sourceType, length);
 		}
 		return null;
 	}
@@ -8179,7 +8289,7 @@ export class CodeGenerator extends ASTVisitor {
 		return symbol;
 	}
 
-	resolveMemberExpression(node) {
+	resolveMemberExpression(node, wantCell = false) {
 		const glob = this.glob;
 		if (node.getAttribute('stringAccess')) {
 			// Special string access: read one word out of the string
@@ -8208,6 +8318,19 @@ export class CodeGenerator extends ASTVisitor {
 		}
 		let objectRoot = node.children[0];	// Altered if a total offset is known
 		const object = this.getLValue(objectRoot);
+		/*
+		`q.data[i]` where `q.data` is a handle MEMBER: the object is already a
+		packed handle view, so the subscript is one slot access through the
+		packed get / set helpers. Stepping from the member's own cell (the
+		general path below) read `q.data_block` / `q.data_pos`, which do not
+		exist -- the cell holds the handle, not an address.
+		*/
+		if (object instanceof ArrayHandleRet && objectRoot.type === 'MemberExpression') {
+			const subscript = this.visitAndRead(node.children[1]);
+			const subscriptValue = ExportRet(glob, subscript,
+				node.children[1].dataType ?? null);
+			return object.element(subscriptValue);
+		}
 
 		/*
 		A remote array: every element is a register of the other processor, so
@@ -8273,6 +8396,23 @@ export class CodeGenerator extends ASTVisitor {
 					node.dataType, false);
 			}
 			const memberInfo = node.memberInfo ?? null;
+			/*
+			A handle MEMBER of a registry struct is the register `X.member`.
+			Reading it is the packed handle (one word); writing it replaces the
+			handle. `wantCell` asks for the WRITABLE register itself, which is
+			the same name -- only a memory-backed member needs a separate
+			reference.
+			*/
+			if (memberInfo?.isHandleMember === true) {
+				const name = `${object.instructionReturn}.${node.children[1].name}`;
+				if (wantCell) {
+					const cell = new BasicRet(glob, object.instructions ?? [], name,
+						node.dataType, false);
+					cell.setAttribute('isFromRegStruct', true);
+					return cell;
+				}
+				return object.member(node.children[1].name, node.dataType);
+			}
 			if (memberInfo?.isBitfield === true) {
 				const storage = object.member(memberInfo.storageName,
 					this.semantic.getTypeInfo('int'));
@@ -8492,6 +8632,29 @@ export class CodeGenerator extends ASTVisitor {
 
 				// Whatever the member is, we now hold its address
 		const instructions = [setup, address.instructions];
+		/*
+		A handle MEMBER in a struct that lives in memory: the member's cell
+		holds the PACKED handle, so reading it is one `read` and the value is
+		an ArrayHandleRet. Returning the member's address (what every other
+		array member gets) made `q.data[i]` step from the handle's own cell.
+		`wantCell` asks for the writable reference instead, which is what
+		`q.data = ...` writes through.
+		*/
+		const handleMemberInfo = node.memberInfo ?? null;
+		if (handleMemberInfo?.isHandleMember === true) {
+			const reference = new MemoryRefRet(glob, instructions, address.name,
+				node.dataType, true);
+			reference.buildingAlias = address.buildingAlias ?? null;
+			reference.blockIsBuilding = address.blockIsBuilding === true;
+			reference.slotIsShared = address.sharedAddress === true;
+			reference.setAttribute('isNearPointer', isNearPointerHere);
+			reference.setAttribute('isFromRegStruct', false);
+			if (wantCell) return reference;
+			const value = reference.get();
+			return new ArrayHandleRet(glob, value.name, node.dataType, 0,
+				value.instructions ?? [],
+				handleMemberInfo.handleHasSliceOffset === true);
+		}
 		/*
 		A member that is an array / struct / union is delivered BY REFERENCE: its
 		value IS the address, nothing is stored there. Returning a MemoryRefRet made
@@ -8911,9 +9074,18 @@ export class CodeGenerator extends ASTVisitor {
 			? (this.currentScope?.lookup?.(argNode.name)
 				?? this.semantic?.globalScope?.lookup?.(argNode.name) ?? null)
 			: null;
+		/*
+		A handle MEMBER (`f(q.data)`) is an array argument without a symbol:
+		the member's one cell holds the packed handle, exactly like a declared
+		handle variable.
+		*/
+		const handleMemberArgument = argNode?.type === 'MemberExpression'
+			&& argNode.memberInfo?.isHandleMember === true
+			&& !!slotType && slotType.kind === 'array';
 		const argIsArray = (!!argSymbol && argSymbol.myType?.()?.kind === 'array')
 			|| (slice !== null && !!slotType && slotType.kind === 'array')
-			|| (conditionalHandle && !!slotType && slotType.kind === 'array');
+			|| (conditionalHandle && !!slotType && slotType.kind === 'array')
+			|| handleMemberArgument;
 		/*
 		How an array travels is decided by the SLOT it goes into, not by the call
 		site -- an indirect call has no call-site information at all, since the
@@ -9012,12 +9184,22 @@ export class CodeGenerator extends ASTVisitor {
 			`arrayViewOf` cannot describe a memory array at all (it builds the
 			view from a pointer it is never given), so ask first.
 			*/
-			if (this.arrayStyleFor(argSymbol)?.type !== 'traditional') {
+			if (handleMemberArgument) {
+				/*
+				The member IS the packed handle: hand the value over as-is.
+				`rawValue` is the view the argument already produced; going
+				through `arrayViewForArgument` again would read the cell twice.
+				*/
+				array = (rawValue instanceof ArrayHandleRet)
+					? rawValue : this.arrayViewForArgument(argNode);
+			} else if (this.arrayStyleFor(argSymbol)?.type !== 'traditional') {
 				array = this.arrayViewOf(argSymbol);
 			}
 			if (!array && value instanceof PointerRet) {
 				const length = arrayLengthOfType(slotType) || this.arrayLengthOf(argSymbol) || 0;
-				array = new TraditionalArrayRet(glob, value, slotType ?? argSymbol.myType?.(), length);
+				const viewType = this.flatArrayViewTypeOf(
+					slotType ?? argSymbol.myType?.()) ?? slotType ?? argSymbol.myType?.();
+				array = new TraditionalArrayRet(glob, value, viewType, length);
 			}
 
 			/*
@@ -9271,6 +9453,8 @@ export class CodeGenerator extends ASTVisitor {
 			];
 			return new IntRet(glob, instrs, tn, this.semantic.getTypeInfo('int'), true);
 		}
+		const memberLen = this.emitMemberHandleLength(node);
+		if (memberLen) return memberLen;
 		const sliceLenof = node.getAttribute?.('lenofOfSlice') ?? null;
 		if (sliceLenof) {
 			const ret = this.emitSliceLength(sliceLenof);
@@ -9524,6 +9708,8 @@ export class CodeGenerator extends ASTVisitor {
 				InstructionBuilder.op('and', tn, tn, String(HANDLE_LENGTH_MASK))
 			], tn, this.semantic.getTypeInfo('int') ?? null, true);
 		}
+		const memberLen = this.emitMemberHandleLength(node);
+		if (memberLen) return memberLen;
 		/*
 		`lenof(slice(a, i))`: the semantic pass left the call here because the
 		length is not a compile-time number. Packing the range produces it.

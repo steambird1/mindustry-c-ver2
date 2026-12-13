@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 // at run time is `MemoryBlockInfo`, and it is a type name, so nothing here
 // reads a binding from `mindcGeneratorBase.js` while this module's body runs.
 import { MemoryBlockInfo } from "./mindcGeneratorBase.js";
-import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType, isSharedPointerType } from "./mindcInfrastructure.js";
+import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType, isSharedPointerType, isHandleArrayType } from "./mindcInfrastructure.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
 /*
@@ -696,6 +696,13 @@ export class TypeInfo {
 		if (this.kind === 'struct' || this.kind === 'union') {
 			return this.isVolatile() || this.isStrictPointerImpl();
 		}
+		/*
+		An OPEN array is a handle: one register holding a packed line/offset,
+		not the elements. A struct can therefore keep it in a register like
+		any scalar member. A fixed array (`int a[4]`), a VLA and a `remote`
+		array still need memory.
+		*/
+		if (this.kind === 'array' && isHandleArrayType(this)) return false;
 		return ((typeof this.kind === 'object') && this.kind.isPointerImpl()) ||
 		 pointerImplementation.includes(this.kind) || this.isVolatile();
 	}
@@ -1727,7 +1734,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 					}
 				}
 				const memberTypeName = this.getTypeNameFromDeclarator(member);
-                const memberType = this.getTypeInfo(memberTypeName);
+				const memberType = this.typeInfoFromDeclarator(member);
                 
                 if (!memberType) {
                     this.addError(`Unknown member type '${memberTypeName}'`, member.location);
@@ -1764,6 +1771,63 @@ export class SemanticAnalyzer extends ASTVisitor {
                     return;
                 }
                 const memberByname = this.hasByNameQualifier(member);
+                /*
+                An open array member is a HANDLE: one cell that names an array
+                living elsewhere. A union overlays every member on the same
+                cells, and a remote array is reached through another processor
+                -- neither has a handle form here (yet).
+                */
+                const handleMember = memberType.kind === 'array' && isHandleArrayType(memberType);
+                if (handleMember) {
+                    /*
+                    `auto` asks for a representation chosen per instance. A
+                    handle already has exactly one (a packed cell), so the two
+                    cannot be combined -- refuse instead of letting the
+                    template pass try to specialize a handle.
+                    */
+                    const memberQualifiers = [
+                        ...(member?.type?.getAttribute?.('qualifiers') ?? []),
+                        ...((member?.type?.pointerQualifiers ?? []).flat()),
+                        ...(member?.getAttribute?.('qualifiers') ?? [])
+                    ];
+                    if (memberQualifiers.includes('auto')) {
+                        this.addError(
+                            `'${member.name}' is an 'auto' array handle member: 'auto' asks for a `
+                            + `representation chosen per instance, but a handle is already one cell`,
+                            member.location);
+                        return;
+                    }
+                    if (isUnion) {
+                        this.addError(
+                            `'${member.name}' is an array handle and cannot be a union member: `
+                            + `a handle names an array stored elsewhere, not a value a union can overlay`,
+                            member.location);
+                        return;
+                    }
+                    if ((memberType.qualifiers ?? []).includes('remote')
+                        || (memberType.pointerTo?.qualifiers ?? []).includes('remote')) {
+                        this.addError(
+                            `'${member.name}' is a remote array and cannot be a struct member: `
+                            + `a handle names a local helper line`,
+                            member.location);
+                        return;
+                    }
+                    if ((memberType.qualifiers ?? []).includes('shared')
+                        || (memberType.pointerTo?.qualifiers ?? []).includes('shared')) {
+                        this.addError(
+                            `'${member.name}' is a shared array handle: a handle names a local `
+                            + `helper, so its storage role is decided by the array it is bound to`,
+                            member.location);
+                        return;
+                    }
+                    if ((memberType.qualifiers ?? []).includes('const')) {
+                        this.addError(
+                            `'${member.name}' is a const array handle: a handle has to be bound `
+                            + `after the object exists, so it cannot be const`,
+                            member.location);
+                        return;
+                    }
+                }
                 
                 // 计算成员大小（所有基本类型大小为1）
                 const memberSize = this.calculateTypeSize(memberType);
@@ -1863,6 +1927,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                         null
                     );
                     memberInfo.namePointer = memberByname;
+                    memberInfo.isHandleMember = handleMember;
+                    memberInfo.handleReadonly = false;
+                    memberInfo.handleHasSliceOffset = false;
                     members.push(memberInfo);
                 } else {
                     // 结构体成员：按1字节对齐
@@ -1873,6 +1940,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                         null
                     );
                     memberInfo.namePointer = memberByname;
+                    memberInfo.isHandleMember = handleMember;
+                    memberInfo.handleReadonly = false;
+                    memberInfo.handleHasSliceOffset = false;
                     members.push(memberInfo);
                     currentOffset += memberSize;
                 }
@@ -2231,6 +2301,12 @@ export class SemanticAnalyzer extends ASTVisitor {
             case 'union':
                 return typeInfo.size || 1;
             case 'array':
+                /*
+                An open array is a handle: ONE cell, whatever the element type
+                is. `arraySize` is `[NaN]` for `int a[]`; multiplying by it
+                would make the whole struct layout NaN.
+                */
+                if (isHandleArrayType(typeInfo)) return 1;
                 if (typeInfo.arraySize) {
                     const elementSize = this.calculateTypeSize(typeInfo.pointerTo);
                     return elementSize * typeInfo.arraySize;
@@ -5173,12 +5249,65 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 * @param {DeclaratorNode} decl 
 	 */
 	getTypeNameFromDeclarator(decl) {
+		if (!decl) return null;
 		const simpleType = this.getTypeNameFromTypeNode(decl.type);
+		if (!simpleType) return null;
+		const dimensions = decl.arrayDimensions ?? decl.type?.arrayDimensions ?? [];
 		let suffix = '';
-		if (decl.arrayDimensions && decl.arrayDimensions.length) {
-			suffix = ' ' + decl.arrayDimensions.map(dim => `[${dim.value}]`).join('');
+		for (const dim of dimensions) {
+			/*
+			`int a[]` has NO expression node here. Reading `.value` off it used
+			to throw while building the diagnostic type name; an empty
+			dimension is the whole point of the spelling.
+			*/
+			if (!dim) {
+				suffix += ' []';
+				continue;
+			}
+			if (dim.type === 'VlaStar') {
+				suffix += ' [*]';
+				continue;
+			}
+			const folded = this.constantCaseValue(dim);
+			const shown = (folded === undefined)
+				? (dim.value ?? dim.name ?? '')
+				: folded;
+			suffix += ` [${shown}]`;
 		}
 		return simpleType + suffix;
+	}
+
+	/**
+	 * The `TypeInfo` a declarator describes, keeping every piece of syntactic
+	 * information a struct/union member carries.
+	 *
+	 * A member's `*`s and `[]`s live on the member node (the parser keeps the
+	 * specifier and the declarator apart), so rebuilding a text form and
+	 * parsing it again lost both: the open `[]` had no expression to print,
+	 * a constant bound printed as `undefined`, and a special type's pointer
+	 * (`device *p`) came back as the bare type. Feeding the pieces straight to
+	 * `typeInfoFromTypeNode` preserves the abstract declarator's shape.
+	 *
+	 * @param {any} decl A member/declarator node
+	 * @returns {TypeInfo?}
+	 */
+	typeInfoFromDeclarator(decl) {
+		if (!decl) return null;
+		const specifier = decl.type ?? null;
+		if (!specifier || specifier.isTypeInfo === true) {
+			return this.getTypeInfo(this.getTypeNameFromDeclarator(decl));
+		}
+		const node = Object.create(Object.getPrototypeOf(specifier));
+		Object.assign(node, specifier);
+		const specifierDepth = specifier.pointerDepth ?? 0;
+		const declaratorDepth = decl.pointerDepth ?? 0;
+		node.pointerDepth = specifierDepth + declaratorDepth;
+		node.pointerQualifiers = [
+			...(specifier.pointerQualifiers ?? []),
+			...(decl.pointerQualifiers ?? [])
+		];
+		node.arrayDimensions = decl.arrayDimensions ?? specifier.arrayDimensions ?? [];
+		return this.typeInfoFromTypeNode(node);
 	}
 
 	// 5th conversation
@@ -5817,6 +5946,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 				break;
 				
 			case '&': // 取地址操作
+				/*
+				A handle member is a NAME, not storage: `&q.data` would have to
+				point at the one cell that holds the packed helper, and a
+				pointer to a handle is not something this dialect supports.
+				The binding spelling is the assignment.
+				*/
+				if (node.argument?.type === 'MemberExpression'
+					&& node.argument.memberInfo?.isHandleMember === true) {
+					const owner = node.argument.children?.[0] ?? null;
+					const ownerName = owner?.name ?? 'object';
+					this.addError(
+						`Cannot take the address of the handle member `
+						+ `'${ownerName}.${node.argument.memberInfo.name}': it is a handle, `
+						+ `not storage. Bind it with `
+						+ `'${ownerName}.${node.argument.memberInfo.name} = someArray;'`,
+						node.location);
+					return;
+				}
 				// 检查操作数是否为左值
 				if (!this.isLValue(node.argument)) {
 					this.addError(`Cannot take address of non-lvalue`, node.location);
@@ -6895,14 +7042,14 @@ export class SemanticAnalyzer extends ASTVisitor {
         their right is just arithmetic and must not be mistaken for a binding.
         */
         if (leftType?.kind !== 'array') return false;
-        const left = this.symbolOfArrayExpression?.(node.left) ?? null;
-        const right = this.symbolOfArrayExpression?.(node.right) ?? null;
+        const left = this.arrayCellOf?.(node.left) ?? null;
+        const right = this.arrayCellOf?.(node.right) ?? null;
         /*
         A SLICE is an address inside another array, not an array with cells of
         its own: binding it is always a handle cell. This is checked before the
         array/array guard because `h = &a[i]` has a POINTER right side.
         */
-        if (left?.isUnboundHandle === true) {
+        if (this.isHandleCell(left)) {
             let reported = false;
             const slice = this.sliceOfArrayExpression(node.right, rightType,
                 (message, location) => {
@@ -6926,9 +7073,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                             node.location);
                         return true;
                     }
-                    this.makeSymbolReadonly(left);
+                    this.makeCellReadonly(left);
                 }
-                left.hasSliceOffset = true;
+                this.markCellSliceOffset(left);
                 return false;
             }
         }
@@ -6937,7 +7084,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         `b = g[i]` would have to copy the elements, and that spelling reads as
         a binding -- say so instead of emitting a copy that aliases nothing.
         */
-        if (left && left.isUnboundHandle !== true && leftType?.kind === 'array'
+        if (left && !this.isHandleCell(left) && leftType?.kind === 'array'
             && this.sliceOfArrayExpression(node.right, rightType, null)) {
             this.addError(
                 `Cannot assign a slice to '${left.name}': it has storage of its own, `
@@ -6980,7 +7127,7 @@ export class SemanticAnalyzer extends ASTVisitor {
                     node.location);
                 return true;
             }
-            if (left?.isUnboundHandle !== true) {
+            if (!this.isHandleCell(left)) {
                 this.addError(
                     `A conditional array value can only be bound to a handle cell, as in `
                     + `'int h[]; h = cond ? a : b;'`,
@@ -7001,11 +7148,11 @@ export class SemanticAnalyzer extends ASTVisitor {
                         node.location);
                     return true;
                 }
-                this.makeSymbolReadonly(left);
+                this.makeCellReadonly(left);
             }
             if (described.some(branch => branch.slice
                 || branch.symbol.hasSliceOffset === true)) {
-                left.hasSliceOffset = true;
+                this.markCellSliceOffset(left);
             }
             return false;
         }
@@ -7013,8 +7160,8 @@ export class SemanticAnalyzer extends ASTVisitor {
         An array assignment copies elements through the block/offset ABI; the
         fast "block is a building" form is only safe for plain indexed access.
         */
-        if (left) left.nativeBlockUnsafe = true;
-        if (right) right.nativeBlockUnsafe = true;
+        if (left?.symbol) left.symbol.nativeBlockUnsafe = true;
+        if (right?.symbol) right.symbol.nativeBlockUnsafe = true;
         const nameOf = side => side?.name ?? 'an array';
         /*
         An array PARAMETER whose type has an OPEN dimension (`int s[]`) arrives
@@ -7033,7 +7180,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         bound and reaches the caller's storage. Only the open case has no
         length to copy against.
         */
-        if (left?.kind === 'parameter' && this.hasOpenDimension(leftType)) {
+        if (left?.symbol?.kind === 'parameter' && this.hasOpenDimension(leftType)) {
             this.addError(
                 `Cannot assign to array parameter '${nameOf(left)}': it arrives as a handle `
                 + `BY VALUE, a copy of the caller's, so the assignment would only change this `
@@ -7054,8 +7201,8 @@ export class SemanticAnalyzer extends ASTVisitor {
         the inliner itself makes, which is why nothing the optimizer generates can
         run into this (the optimizer runs after this pass).
         */
-        if (left?.arrayAliasOf) {
-            const target = left.arrayAliasOf;
+        if (left?.symbol?.arrayAliasOf) {
+            const target = left.symbol.arrayAliasOf;
             this.addError(
                 `Cannot assign to '${nameOf(left)}': it is not an array of its own, it is `
                 + `'${target?.name ?? 'another array'}' itself. Write `
@@ -7063,8 +7210,8 @@ export class SemanticAnalyzer extends ASTVisitor {
                 node.location);
             return true;
         }
-        const leftImpl = this.arrayImplementationOf(left);
-        const rightImpl = this.arrayImplementationOf(right);
+        const leftImpl = left?.member ? 'handle' : this.arrayImplementationOf(left?.symbol);
+        const rightImpl = right?.member ? 'handle' : this.arrayImplementationOf(right?.symbol);
         const saidAs = impl => ({
             memory: 'an array in memory',
             handle: 'an array handle',
@@ -7081,7 +7228,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         of THIS processor, and they mean nothing on another one, so the same
         refusal as every other remote-to-local handle copy applies.
         */
-        if (left?.isUnboundHandle === true) {
+        if (this.isHandleCell(left)) {
             if (rightImpl === 'remote') {
                 this.addError(
                     `Cannot bind a remote array to '${nameOf(left)}': a handle packs helper `
@@ -7108,9 +7255,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                         + `read-only too`, node.location);
                     return true;
                 }
-                this.makeSymbolReadonly(left);
+                this.makeCellReadonly(left);
             }
-            if (right?.hasSliceOffset === true) left.hasSliceOffset = true;
+            if (right?.hasSliceOffset === true) this.markCellSliceOffset(left);
             return false;    // binding: the implementations may differ
         }
         /*
@@ -7155,6 +7302,71 @@ export class SemanticAnalyzer extends ASTVisitor {
             ?? this.currentScope?.lookup?.(node.name)
             ?? this.globalScope?.lookup?.(node.name)
             ?? null;
+    }
+
+    /**
+     * The HANDLE CELL an array-typed expression denotes.
+     *
+     * Two spellings hold a packed handle in one cell:
+     *
+     *   - a declared handle variable (`int h[];`), and
+     *   - a handle MEMBER (`struct S { int m[]; } q; q.m`).
+     *
+     * A member has no SymbolEntry -- the containing object owns the storage --
+     * so the member's `MemberInfo` is what carries the same state a handle
+     * symbol carries (`handleReadonly`, `handleHasSliceOffset`).
+     *
+     * Returns null for every other expression, including a plain array name
+     * (which is storage, not a handle) and a computed subscript.
+     *
+     * @param {any} node
+     * @returns {{symbol?: any, member?: any, node: any, name: string, type: any}|null}
+     */
+    arrayCellOf(node) {
+        const symbol = this.symbolOfArrayExpression(node);
+        if (symbol) {
+            return {
+                symbol,
+                node,
+                name: symbol.name,
+                type: symbol.myType?.() ?? null,
+                isUnboundHandle: symbol.isUnboundHandle === true,
+                isConst: symbol.isConst === true,
+                handleReadonly: symbol.handleReadonly === true,
+                hasSliceOffset: symbol.hasSliceOffset === true,
+                kind: symbol.kind,
+                arrayAliasOf: symbol.arrayAliasOf ?? null
+            };
+        }
+        if (node?.type !== 'MemberExpression' || node.getAttribute?.('computed') === true) {
+            return null;
+        }
+        const member = node.memberInfo ?? null;
+        if (member?.isHandleMember !== true) return null;
+        return {
+            symbol: null,
+            member,
+            node,
+            name: member.name,
+            type: node.dataType ?? member.type ?? null,
+            isUnboundHandle: true,
+            isConst: member.type?.isConst?.() === true,
+            handleReadonly: member.handleReadonly === true,
+            hasSliceOffset: member.handleHasSliceOffset === true,
+            kind: null,
+            arrayAliasOf: null
+        };
+    }
+
+    /**
+     * Whether a cell from `arrayCellOf` is the one that may be ASSIGNED a
+     * handle (an unbound handle variable or a handle member).
+     *
+     * @param {any} cell
+     * @returns {boolean}
+     */
+    isHandleCell(cell) {
+        return !!cell && (cell.isUnboundHandle === true || cell.member?.isHandleMember === true);
     }
 
     /**
@@ -7626,6 +7838,38 @@ export class SemanticAnalyzer extends ASTVisitor {
      * @param {SymbolEntry} symbol
      * @returns {void}
      */
+    /**
+     * Make a handle CELL read-only. A member has no SymbolEntry, so the
+     * promise lives on its MemberInfo instead.
+     *
+     * @param {any} cell A descriptor from `arrayCellOf`.
+     * @returns {void}
+     */
+    makeCellReadonly(cell) {
+        if (!cell) return;
+        if (cell.member) {
+            cell.member.handleReadonly = true;
+            return;
+        }
+        this.makeSymbolReadonly(cell.symbol ?? cell);
+    }
+
+    /**
+     * Remember that a handle CELL was bound to a slice, so every access has
+     * to add the packed start offset.
+     *
+     * @param {any} cell A descriptor from `arrayCellOf`.
+     * @returns {void}
+     */
+    markCellSliceOffset(cell) {
+        if (!cell) return;
+        if (cell.member) {
+            cell.member.handleHasSliceOffset = true;
+            return;
+        }
+        if (cell.symbol) cell.symbol.hasSliceOffset = true;
+    }
+
     makeSymbolReadonly(symbol) {
         if (!symbol) return;
         symbol.handleReadonly = true;
@@ -8615,17 +8859,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 * @returns {boolean}
 	 */
 	hasOpenDimension(type) {
-		if (!type || type.kind !== 'array') return false;
-		/*
-		A VLA has runtime dimensions, but it is not an open handle: its length
-		is carried in a hidden cell and its storage is memory. Treating it as
-		open would put it in a packed handle, where `arr[i][j]` has no row
-		stride to use.
-		*/
-		if (type.isVLA === true) return false;
-		const outer = (this.dimensionListOf(type) ?? [])[0];
-		return outer === undefined || outer === null
-			|| !Number.isFinite(Number(outer)) || Number(outer) <= 0;
+		return isHandleArrayType(type);
 	}
 
 	/**
@@ -8855,6 +9089,17 @@ export class SemanticAnalyzer extends ASTVisitor {
 			the packed handle and is asked for at run time. Folding it produced 0.
 			*/
 			const argNode = args[0];
+			/*
+			`lenof(q.data)` on a handle MEMBER: the length is in the packed
+			cell, which is a run-time value, exactly like a bound handle
+			variable. Leave the call for the generator.
+			*/
+			if (argNode.type === 'MemberExpression') this.visit(argNode);
+			if (this.arrayCellOf?.(argNode)?.member) {
+				node.dataType = this.getTypeInfo('int');
+				node.setAttribute('lenofOfMemberHandle', argNode);
+				return true;
+			}
 			if (argNode.type === 'Identifier') {
 				const sym = this.currentScope?.lookup(argNode.name) ?? null;
 				const symType = sym?.myType?.() ?? null;
@@ -9456,6 +9701,25 @@ export class SemanticAnalyzer extends ASTVisitor {
             */
             const argSymbol = arg.type === 'Identifier' ? this.currentScope.lookup(arg.name) : null;
             const argType = argSymbol ? argSymbol.myType?.() : (arg.dataType ?? null);
+            /*
+            A handle member travels as ONE packed word. A SIZED array
+            parameter (`int s[4]`) is read as a block/offset pointer, so
+            handing it a handle would read the packed helper as an address.
+            An open dimension (`int s[]`) is the form that takes a handle.
+            */
+            const argCell = this.arrayCellOf(arg);
+            if (argCell?.member && paramType.kind === 'array'
+                && !this.hasOpenDimension(paramType)) {
+                const element = this.innermostArrayElementOf(paramType) ?? null;
+                const elementName = element?.name ? `${element.name} ` : '';
+                this.addError(
+                    `Cannot pass the handle member '${argCell.name}' to '${paramSymbol.name}': `
+                    + `the parameter is a sized array ('${this.typeToString(paramType)}'), so `
+                    + `the callee reads a block/offset pointer. Declare it with an open `
+                    + `dimension ('${elementName}${paramSymbol.name}[]')`,
+                    arg.location);
+                return;
+            }
             /*
             `slice(x, ...)` is a HANDLE: one cell with the helper entry points
             and the length inside it. A pointer slot has nowhere to put that --
@@ -11984,6 +12248,26 @@ export class SemanticAnalyzer extends ASTVisitor {
 	visitInitializerList(node, param) {
 		if (param?.givenType) {
 			this.applyInitializerDesignators(node, param.givenType, param.compoundLiteral === true);
+		}
+		/*
+		A handle member is bound AFTER the containing object exists (`q.data =
+		devs;`) because the packed helper line belongs to the array being
+		bound. An initializer list fills members with VALUES, and there is no
+		value here to put in the handle cell. Refuse it here rather than
+		emitting a copy of the array's address as if it were a handle.
+		*/
+		const initType = param?.givenType ?? null;
+		if (initType && (initType.kind === 'struct' || initType.kind === 'union')) {
+			const handleMember = (initType.members ?? []).find(
+				member => member.isBitfieldStorage !== true && member.isHandleMember === true);
+			if (handleMember) {
+				this.addError(
+					`A handle member cannot be initialized by an initializer list: `
+					+ `'${handleMember.name}' has to be bound after the object exists, as in `
+					+ `'object.${handleMember.name} = someArray;'`,
+					node.location);
+				return;
+			}
 		}
 		const declaratorTypes = ['VariableDeclarator', 'Declarator'];
 		node.dataType = this.typeTable.get('null_t').duplicate();	// size might be modified

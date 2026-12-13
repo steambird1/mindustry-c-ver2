@@ -119,6 +119,7 @@ open. What remains is the known gaps recorded in §6 and `testers/INFO.md`.
 | unified byname name packets (§7.58) | **partial**; register structs (flat or nested, including device/string_t), ordinary/shared pointer members and `byname` pointer members use name packets, arrays still rejected | §7.58 |
 | C99 VLA (§7.59) | **partial**; parameter and recursive function-scope VLAs, `[*]` prototype parameters, function-scope VLA typedefs, multidimensional runtime strides, runtime stack allocation, runtime `sizeof`/`lenof`; block/loop VLAs and inner `[*]` remain out of scope | §7.59 |
 | slice views (§7.60) | **done**; `g[i]` for memory, embedded and encoded, `slice(x,start[,end])` intrinsic, handle reslicing, direct subscripts, read-only propagation; `&a[i]`/`a+i` remain memory-only; tests t298/t299 and t327–t329 + negatives | §7.60, §7.66 |
+| open-dimension array struct members (§7.3) | **done**; `struct S { int data[]; }` is a 1-cell handle in both register and memory structs, bound by `q.data = arr;`; `q.data[i]`, `lenof(q.data)`, open-dimension parameter passing, conditional binding and multidim flattening work; `&q.data`/`vecalias(&q.data,…)`/`slice(q.data,…)`/initializer lists/union/remote/shared/const/`auto` are refused; tests t381/t382 + negatives | §7.3 |
 | `m = remote(@this, r)` (§6) | **done** �?`be3aeb8`, `negative/remote_as_value_refused.c`; `remote()` is a binding form and is refused as a value | §7.3, §6 |
 | §4 harness debt | **closed** — `2dc683e` fixed the roots; §4.4's note was stale | §4 |
 

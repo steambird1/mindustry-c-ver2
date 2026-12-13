@@ -387,6 +387,7 @@ a = mem;          // 绑定；之后 a[2] 访问 mem[2]
 - **数组到数组的赋值**（两边都是真实数组存储）是逐元素复制，等价于 `veccpy`；不是 C 的“数组退化为指针”。
 - `vecalias(&a, b)` 是 `a = b;` 的绑定形式；`veccpy(a, b)` 是显式逐元素复制。
 - 句柄不能跨处理器直接传递（它打包的 helper 行号是本处理器的），`a = @this;` 会被拒绝。
+- 结构体也可以有句柄成员：`struct Q { int data[]; int n; };` 的 `data` 是 1 个 cell 的句柄，内存结构和寄存器结构都支持。成员必须在对象存在后绑定（`q.data = mem;`），之后 `q.data[i]`、`lenof(q.data)`、传给开放维度参数（`int s[]`）和条件绑定都可用；`&q.data`、`vecalias(&q.data, ...)`、`slice(q.data, ...)`、初始化列表以及 union/remote/shared/const 句柄成员暂不支持。
 
 ### 7.4 数组参数
 

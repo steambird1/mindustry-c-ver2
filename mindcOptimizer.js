@@ -2649,9 +2649,17 @@ export class Optimizer extends ASTVisitor {
 	 * @returns {void}
 	 */
 	discardArrayBoundToHandle(left, right) {
-		if (left?.type !== 'Identifier') return;
-		const target = this.currentScope.lookup(left.name);
-		if (target?.isUnboundHandle !== true) return;
+		/*
+		Two spellings of a handle cell: a declared handle variable and a
+		handle MEMBER (`q.data = src;`). Both make `src` reachable under a
+		second name, so a constant array must stop being folded into a table
+		with no storage for writes through the handle to land in.
+		*/
+		const isHandleMember = left?.type === 'MemberExpression'
+			&& left.memberInfo?.isHandleMember === true;
+		const target = left?.type === 'Identifier'
+			? this.currentScope.lookup(left.name) : null;
+		if (target?.isUnboundHandle !== true && !isHandleMember) return;
 		const source = this.baseSymbolOf(right);
 		if (this.isFoldableArray(source)) this.invalidateConstantArray(source);
 	}
@@ -10005,6 +10013,15 @@ export class Optimizer extends ASTVisitor {
 				
 			case 'MemberExpression':
 				clone.setAttribute('computed', node.getAttribute('computed') || false);
+				/*
+				`memberInfo` is a FIELD, not an attribute, so an inlined body
+				lost it -- and then `q.data = src` was no longer recognised as
+				a handle member: it fell back to an element copy that looped
+				over the handle's (zero) length. The member's own state
+				(`isHandleMember`, read-only and slice-offset flags) has to
+				survive cloning for the same reason.
+				*/
+				clone.memberInfo = node.memberInfo ?? null;
 				break;
 
 			case 'CastExpression':
