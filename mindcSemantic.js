@@ -1769,8 +1769,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                 const memberSize = this.calculateTypeSize(memberType);
 
                 /*
-                Bitfields: unsigned, 1..52 bits, packed LSB-first into one cell.
-                A zero-width field ends the current storage cell; more than 52
+                Bitfields: 1..52 bits, packed LSB-first into one cell. A
+                `bool` field is 1 bit (`_Bool` is one bit wide in C). A
+                zero-width field ends the current storage cell; more than 52
                 bits starts a new one. The cell itself is a synthetic member so
                 copy/zero/serialisation see the raw storage, while the visible
                 bitfield members carry storageName/bitOffset/bitWidth.
@@ -1794,6 +1795,18 @@ export class SemanticAnalyzer extends ASTVisitor {
                         bitGroupUsed = 0;
                         return;
                     }
+                    /*
+                    C's `_Bool` is one bit wide, so `bool b : 2` is a
+                    constraint violation ("width of 'b' exceeds its type" in
+                    GCC). Reject it instead of quietly giving the field a
+                    second bit it cannot use.
+                    */
+                    if (memberType.name === 'bool' && width > 1) {
+                        this.addError(
+                            `A bool bitfield is limited to 1 bit (got ${width})`,
+                            member.location);
+                        return;
+                    }
                     if (width > 52) {
                         this.addError(`A bitfield is limited to 52 bits (got ${width})`, member.location);
                         return;
@@ -1815,7 +1828,20 @@ export class SemanticAnalyzer extends ASTVisitor {
                     bit.storageName = storageName;
                     bit.bitOffset = bitGroupUsed;
                     bit.bitWidth = width;
-                    bit.isSigned = memberType.name === 'signed';
+                    /*
+                    Only an explicitly written `signed` sign-extends. The
+                    parser folds the words onto one type name, and `signed
+                    char` has to stay `char` (that is what makes a char array
+                    a string), so the word is read back from the specifier
+                    instead of from the folded name. Plain `int` / `char` /
+                    `short` / `long` stay unsigned: that is the documented
+                    choice of this dialect, and the packed structs in the
+                    test suite rely on it (`int a : 3` holding 6).
+                    */
+                    const declaredSign = member.type?.getAttribute?.('signedness');
+                    bit.isSigned = declaredSign
+                        ? declaredSign === 'signed'
+                        : memberType.name === 'signed';
                     bit.namePointer = memberByname;
                     members.push(bit);
                     bitfieldStorages[bitfieldStorages.length - 1].bitfieldMembers.push(bit);

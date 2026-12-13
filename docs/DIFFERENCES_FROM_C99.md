@@ -43,7 +43,7 @@ void main() {
 | `printf` / `scanf` / `FILE` / `malloc` / `free` / `str*` 等 | `printf` 是编译器内建（格式串必须是字面量；支持 `%d/%i/%u/%f/%s/%%`；v150+ 用 `format`，低版本逐段用 `print`；常量参数编译期格式化，运行时整数宽度/显式精度浮点/v150+ 字符串宽度精度可用）；`assert` 也是内建；`scanf`、`FILE`、动态分配不提供；`strlen`/`strcpy`/`strcat`/`strcmp` 由 `include/string.h` 按 `char*` 提供。见 [STANDARD_LIBRARY.md](STANDARD_LIBRARY.md)。 |
 | `setjmp` / `longjmp`、信号、线程、文件 | 不提供。 |
 | 联合体（`union`） | **布局已支持**：所有成员 offset 0、大小为最大成员；多成员 union 目前强制放内存。跨不同类型读取是**数值别名**，不是 C 的字节级 bitcast。union 内位域暂不支持。 |
-| 位域（bit-field） | **unsigned/signed 已支持**：按声明顺序 LSB-first 打包，每 cell 最多 52 bit；写入按宽度掩码，signed 读取做符号扩展。`&bitfield` 会被拒绝；寄存器和内存结构体的初始化列表都支持位域打包。 |
+| 位域（bit-field） | 按声明顺序 LSB-first 打包，每 cell 最多 52 bit；写入按宽度掩码。**只有声明里显式写了 `signed` 的字段读取时做符号扩展**（`signed`、`signed int`、`signed char`、`signed long` 都算）；裸 `int`/`char`/`short`/`long` 和 `unsigned` 一律按无符号读——这是本方言的约定，宿主 GCC 则把裸 `int` 位域当有符号。`bool` 位域合法，但宽度只能是 1（`_Bool` 只有 1 个值位）。`&bitfield` 会被拒绝；寄存器和内存结构体的初始化列表都支持位域打包。 |
 | `char` 作为小整数 | **已支持**：`char c = 'A';` 和 `char c = 65;` 都得到 65，`char` 通常参与数值运算。没有 8 位宽度、回绕或有符号性；所有标量都是 1 个 cell。 |
 | `auto` 类型推断 | 不支持 `auto x = ...;`。`auto` 是限定符/存储类，只用于 `auto device`、`auto` 参数/结构体成员等，见 §6。 |
 | 函数原型 | **支持**：`int f(int);` 让调用可以出现在定义之前；原型和定义按参数类型合并为同一条目，重复原型允许，返回类型不一致或重复定义报错。从未调用的原型可以没有定义；调用了却没有定义会报 “declared but never defined”。`auto` 函数的原型并入模板条目，只有定义展开具体版本。 |
@@ -65,6 +65,8 @@ void main() {
 
 `int`、`char`、`float`、`double`、`long`、`short`、`signed`、`unsigned`、`bool`、`void` 都可以作为类型名。所有**基本标量**在 Mindustry 里都占 1 个单元/寄存器；不要按宿主机的 32/64 位去理解它们。`char` 是普通的 1-cell 数值/字符类型；原生 Mindustry 字符串是独立的 `string_t`。
 
+基本类型也支持 C 的多词写法，词的**顺序随意**：`unsigned int`、`unsigned long`、`unsigned long long`、`long long int`、`signed char`、`short int`、`long double`、`int unsigned` …… 组合之后仍然只是一种 1-cell 基本类型，词的多少不改变宽度、回绕或运算。内部会把这些词折叠成一个类型名（类型系统只认这一个名字）：`char` 和 `double` 保留（`signed char`/`unsigned char` → `char`，`long double` → `double`）；出现 `signed`/`unsigned` 时取它（`unsigned long` → `unsigned`、`signed short` → `signed`）；否则取 `long`/`short`/`int`（`long long` → `long`）。非法组合——`long float`、`long char`、`signed unsigned`、三个 `long`、`unsigned bool` 等——报 `Invalid type specifier '...'`。
+
 ```c
 int a = 1;
 char c = 'A';       // 65
@@ -72,6 +74,10 @@ string_t s = "hi";  // 1-cell Mindustry string
 float b = 2.5;
 double d = 3.5;
 bool ok = true;
+unsigned int flags = 0;
+unsigned long long addr = 0;
+signed char delta = -1;
+long double ratio = 1.5;
 ```
 
 ### 3.2 Mindustry 专用类型

@@ -20,12 +20,12 @@ Reproduce the baselines from `testers/unit_tests`:
 
 | runner | result |
 |---|---|
-| `node ../tools/check.mjs` | 381 passed, 0 failed (310 shape assertions, 1708 pragma-invariance runs) |
-| `node ../tools/negative.mjs` | 178 passed, 0 failed |
+| `node ../tools/check.mjs` | 390 passed, 0 failed (315 shape assertions, 1752 pragma-invariance runs) |
+| `node ../tools/negative.mjs` | 202 passed, 0 failed |
 | `node ../tools/nomem.mjs` | 18 passed, 0 failed |
 | `node ../tools/loadorder.mjs` | 15 passed, 0 failed, 2 exempt |
 | `node ../tools/layout.mjs` | 8 passed, 0 failed |
-| `node ../tools/runall.mjs` | 267/275 — the 8 misses are reported as known gaps, not failures |
+| `node ../tools/runall.mjs` | 268/276 — the 8 misses are reported as known gaps, not failures |
 
 The two invariants any new work has to keep:
 

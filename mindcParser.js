@@ -45,6 +45,76 @@ const TYPE_QUALIFIER_TOKENS = [
 	TokenType.SHARED, TokenType.REMOTE
 ];
 
+/**
+ * Keywords that may share one basic type specifier (`unsigned long long`).
+ * They are folded onto ONE name by `canonicalBasicType()`: every basic scalar
+ * here is a single cell, so the words only matter as spellings.
+ */
+const BASIC_TYPE_TOKENS = [
+	TokenType.VOID, TokenType.BOOL, TokenType.CHAR, TokenType.SHORT,
+	TokenType.INT, TokenType.LONG, TokenType.FLOAT, TokenType.DOUBLE,
+	TokenType.SIGNED, TokenType.UNSIGNED
+];
+
+/**
+ * Fold a run of basic type keywords into the one-word name the type table
+ * uses.
+ *
+ * `unsigned long` and `long` are the same cell at run time
+ * (`docs/DIFFERENCES_FROM_C99.md` §3.1), so the choice between the two names
+ * is cosmetic -- except where a word is observable. `char` must survive
+ * (`char*` / `char[]` are this dialect's string forms), and `signed` /
+ * `unsigned` must survive because bitfield sign extension reads them.
+ *
+ * The order of the words does not matter: C allows `unsigned long int`,
+ * `long unsigned`, `int unsigned`, and all of them mean one thing.
+ *
+ * @param {string[]} words The keywords, in source order
+ * @returns {string|null} The folded name, or `null` if the words do not form
+ *   a valid C type specifier (`long float`, `signed unsigned`, `long char`,
+ *   three `long`s, ...).
+ */
+function canonicalBasicType(words) {
+	const count = word => words.filter(w => w === word).length;
+	const has = word => count(word) > 0;
+	const n = words.length;
+
+	// `void` and `bool` (C's `_Bool`) are complete on their own.
+	if (has('void')) return n === 1 ? 'void' : null;
+	if (has('bool')) return n === 1 ? 'bool' : null;
+
+	if (has('char')) {
+		if (n === 1) return 'char';
+		// `signed char` / `unsigned char`: keep `char`, the interesting half.
+		return (n === 2 && (has('signed') || has('unsigned'))) ? 'char' : null;
+	}
+	if (has('float')) return n === 1 ? 'float' : null;
+	if (has('double')) {
+		if (n === 1) return 'double';
+		return (n === 2 && has('long')) ? 'double' : null;
+	}
+
+	// Integer specifiers: [signed|unsigned] [short|long [long]] [int], in any
+	// order. Anything left over means a word that does not belong there.
+	if (has('long') && has('short')) return null;
+	if (count('long') > 2) return null;
+	if (count('short') > 1 || count('int') > 1) return null;
+	if (count('signed') > 1 || count('unsigned') > 1) return null;
+	if (has('signed') && has('unsigned')) return null;
+	const used = count('long') + count('short') + count('int')
+		+ count('signed') + count('unsigned');
+	if (used !== n) return null;
+
+	// `signed`/`unsigned` win the fold: they are the only words the backend
+	// reads (`signed` sign-extends bitfields), so dropping them for a `long`
+	// that means the same cell would lose information.
+	if (has('unsigned')) return 'unsigned';
+	if (has('signed')) return 'signed';
+	if (has('long')) return 'long';
+	if (has('short')) return 'short';
+	return 'int';
+}
+
 function describeExpectedToken(type, value = null) {
 	if (value !== null && value !== undefined) return `'${value}'`;
 	return TOKEN_DISPLAY[type] ?? String(type);
@@ -636,6 +706,44 @@ export class Parser {
         return member;
     }
 
+	/**
+	 * Finish a basic type specifier after its first keyword was consumed.
+	 *
+	 * Both `parseTypeSpecifier()` and `parseCastExpression()` used to read ONE
+	 * keyword and leave the rest to the declarator, so every multi-word
+	 * spelling (`unsigned int`, `long long`, `signed char`) stopped at the
+	 * second word and the declaration failed with "Expected variable name".
+	 * Take the rest of the run here and fold it onto one name.
+	 *
+	 * The folded name is what `TypeInfo` is keyed by, so `signed char` becomes
+	 * `char` (which is what keeps a char array a string). The word is not
+	 * thrown away entirely: it is recorded on the node as `signedness`, the
+	 * one place the backend reads it (bitfield sign extension).
+	 *
+	 * @param {any} typeNode The TypeSpecifier node being built
+	 * @param {any} first The already-consumed first keyword token
+	 */
+	foldBasicTypeSpecifier(typeNode, first) {
+		const words = [first.value];
+		while (BASIC_TYPE_TOKENS.includes(this.getCurrentToken()?.type)) {
+			words.push(this.consumeToken().value);
+		}
+		const folded = canonicalBasicType(words);
+		if (folded === null) {
+			this.addError(`Invalid type specifier '${words.join(' ')}'`, first.location);
+			/*
+			Carry on with a legal name: the error is recorded already, and
+			returning null here would turn one mistake into a cascade of
+			"Expected variable name" / "Expected ';'" messages.
+			*/
+			typeNode.typeName = 'int';
+			return;
+		}
+		typeNode.typeName = folded;
+		if (words.includes('signed')) typeNode.setAttribute('signedness', 'signed');
+		else if (words.includes('unsigned')) typeNode.setAttribute('signedness', 'unsigned');
+	}
+
 	// (This function has manual changes!!!)
 	// (Major manual change: support for pointer -- the former ones are really awful !!!)
     parseTypeSpecifier() {
@@ -727,11 +835,24 @@ export class Parser {
                     this.parseStructOrUnionType(typeNode);
                 } else if (token.type === TokenType.ENUM) {
                     this.parseEnumType(typeNode);
+                } else {
+                    /*
+                    `unsigned long`, `long long`, `signed char`: the first
+                    keyword was consumed just above, so take the rest of the
+                    run and fold it onto this one name.
+                    */
+                    this.foldBasicTypeSpecifier(typeNode, token);
                 }
                 
 				checkSpecialTypes = false;
 				doneTypeFetch = true;
-                //return typeNode;
+                /*
+                One specifier only. The loop used to keep going, which is why
+                `int long` happened to work while `long int` did not -- and
+                why `unsigned struct S x` would silently become `struct S x`
+                once the basic words are folded. Stop at the first match.
+                */
+                break;
             }
         }
 
@@ -2532,6 +2653,9 @@ export class Parser {
 						this.parseStructOrUnionType(typeNode);
 					} else if (token.type === TokenType.ENUM) {
 						this.parseEnumType(typeNode);
+					} else {
+						// `(unsigned int)` / `(long long)` / `(signed char)`
+						this.foldBasicTypeSpecifier(typeNode, token);
 					}
 					break;
 				}
