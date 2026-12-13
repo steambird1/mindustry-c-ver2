@@ -5941,7 +5941,12 @@ export class SemanticAnalyzer extends ASTVisitor {
 				break;
 				
 			case '!': // 逻辑非
-				node.dataType = this.typeTable.get('int'); // 返回int类型（0或1）
+				/*
+				Logical negation produces a truth value, like the comparison
+				and `&&` / `||` operators. It used to be `int`, which made
+				`if (!v)` look like a condition of the wrong type.
+				*/
+				node.dataType = this.typeTable.get('bool');
 				break;
 				
 			case '++': case '--': // 递增递减
@@ -11393,15 +11398,54 @@ export class SemanticAnalyzer extends ASTVisitor {
 			 : this.getTypeInfo(funcSymbol.type.returnType);
 	}
 
+	/**
+	 * Whether a value of this type can be tested for truth.
+	 *
+	 * C lets any scalar be a condition, so numbers, characters, handles and
+	 * one-word pointers/handles are accepted here. Two-word values (an
+	 * ordinary pointer, a fixed-size array) need an explicit `null` test:
+	 * the truth test can only look at one word.
+	 *
+	 * @param {TypeInfo|string|null} type
+	 * @returns {boolean}
+	 */
+	isConditionValueType(type) {
+		const info = (typeof type === 'string') ? this.getTypeInfo(type) : type;
+		if (!info) return true;
+
+		if (info.kind === 'struct' || info.kind === 'union'
+			|| info.kind === 'function') return false;
+		if (info.name === 'void') return false;
+
+		if (info.kind === 'pointer' || info.kind === 'array') {
+			return widthOfType(info) === 1;
+		}
+		return true;
+	}
+
+	/**
+	 * Warn when a condition cannot be tested for truth.
+	 *
+	 * @param {ASTNode?} test
+	 * @param {string} [label='Condition expression']
+	 */
+	checkCondition(test, label = 'Condition expression') {
+		const type = this.getExpressionType(test);
+		if (!type || this.isConditionValueType(type)) return;
+
+		const shown = this.typeToString(type);
+		const message = (type.kind === 'pointer' || type.kind === 'array')
+			? `${label} of type '${shown}' spans two words; `
+				+ `compare it with null explicitly (e.g. 'p != null')`
+			: `${label} of type '${shown}' has no truth value`;
+		this.addWarning(message, test.location);
+	}
+
 	// !! Has manual changes !!
     visitIfStatement(node) {
         this.visit(node.test);
-        
-        // 检查条件表达式类型
-        const testType = this.getExpressionType(node.test);
-        if (testType && testType.name !== 'bool') {
-            this.addWarning(`Condition expression should be of type 'bool'`, node.test.location);
-        }
+
+        this.checkCondition(node.test, 'Condition expression');
 
         this.visit(node.consequent);
         if (node.alternate) {
@@ -11416,10 +11460,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 	 */
 	visitConditionalExpression(node) {
 		this.visit(node.test);
-		const testType = this.getExpressionType(node.test);
-		if (testType && testType.name !== 'bool') {
-            this.addWarning(`Condition expression should be of type 'bool'`, node.test.location);
-        }
+		this.checkCondition(node.test, 'Condition expression');
 		this.visit(node.consequent);
 		this.visit(node.alternate);
 		const consequentType = this.getExpressionType(node.consequent);
@@ -11690,12 +11731,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 
     visitWhileStatement(node) {
         this.visit(node.test);
-        
-        // 检查条件表达式类型
-        const testType = this.getExpressionType(node.test);
-        if (testType && testType.name !== 'bool') {
-            this.addWarning(`Loop condition should be of type 'bool'`, node.test.location);
-        }
+
+        this.checkCondition(node.test, 'Loop condition');
 
         this.visitLoopBody(node.body);
     }
@@ -11703,10 +11740,7 @@ export class SemanticAnalyzer extends ASTVisitor {
     visitDoWhileStatement(node) {
         this.visitLoopBody(node.body);
         this.visit(node.test);
-        const testType = this.getExpressionType(node.test);
-        if (testType && testType.name !== 'bool') {
-            this.addWarning(`Loop condition should be of type 'bool'`, node.test.location);
-        }
+        this.checkCondition(node.test, 'Loop condition');
     }
 
 	// FOR LOOP DOESN'T HAVE ITS SCOPE
@@ -11719,10 +11753,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         if (node.init) this.visit(node.init);
         if (node.test) {
             this.visit(node.test);
-            const testType = this.getExpressionType(node.test);
-            if (testType && testType.name !== 'bool') {
-                this.addWarning(`Loop condition should be of type 'bool'`, node.test.location);
-            }
+            this.checkCondition(node.test, 'Loop condition');
         }
         if (node.update) this.visit(node.update);
         this.visitLoopBody(node.body);
@@ -12051,6 +12082,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                         return ptrType;
                     }
                     return null;
+                } else if (node.operator === '!') {
+                    // 逻辑非的结果是布尔值（与比较、&&、|| 一致）
+                    return this.getTypeInfo('bool');
                 }
                 // 其他一元操作符
 				/*

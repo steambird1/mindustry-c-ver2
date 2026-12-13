@@ -15,6 +15,8 @@ Annotations a test file may carry in comments:
                                      matching this (repeatable)
   /* EMIT-NOT: <regex> *​/           the generated code MUST NOT contain such
                                      a line (repeatable)
+  /* WARN: <regex> *​/                a warning MUST match this (repeatable)
+  /* WARN-NOT: <regex> *​/            no warning may match this (repeatable)
   /* NO-INVARIANT *​/                skip the pragma-invariance run below
   /* NO-INVARIANT: optimize(array) *​/   skip only these pragmas
   /* VERSION: 148 *​/                compile for an older target version
@@ -90,6 +92,22 @@ for (const f of files) {
 		try { re = new RegExp(pat); } catch { problems.push(`     bad EMIT-NOT regex: ${pat}`); continue; }
 		const hit = codeLines.find(l => re.test(l));
 		if (hit) problems.push(`     EMIT-NOT matched: /${pat}/ -> ${hit}`);
+	}
+
+	// ---- warning assertions ----
+	const warnings = r.warnings ?? [];
+	for (const pat of annotationsOf(src, 'WARN')) {
+		shapeChecked++;
+		let re;
+		try { re = new RegExp(pat); } catch { problems.push(`     bad WARN regex: ${pat}`); continue; }
+		if (!warnings.some(w => re.test(w))) problems.push(`     WARN not found: /${pat}/`);
+	}
+	for (const pat of annotationsOf(src, 'WARN-NOT')) {
+		shapeChecked++;
+		let re;
+		try { re = new RegExp(pat); } catch { problems.push(`     bad WARN-NOT regex: ${pat}`); continue; }
+		const hit = warnings.find(w => re.test(w));
+		if (hit) problems.push(`     WARN-NOT matched: /${pat}/ -> ${hit}`);
 	}
 
 	// ---- pragma invariance ----
