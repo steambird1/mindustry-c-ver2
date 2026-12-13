@@ -148,7 +148,11 @@ persistent int state[8] = noinit;
 - 值和内存/寄存器里原有的内容一致；读之前不写是未指定的；
 - 寄存器和内存对象都可以用；寄存器数组只是跳过逐元素写入；
 - 不能和初值列表、`const`、`extern` 同时使用；
-- `encoded` / lookup 这类常量数组没有启动初始化可跳过；
+- 需要指定数组布局时，把 `noinit` 写成 `array("...", noinit)` 的第二个参数（见 §7.2）：
+  `int reg[4] = array("embedded_divided", noinit);`；
+- `encoded` 表本身就是常量内容，没有启动写入可跳过，`array("encoded", noinit)` 会报错；
+  显式 `embedded_lookup*` 则允许 `noinit`，它跳过元素寄存器的写入；
+- 数组维度仍然必须给出或能从初值列表推导，`noinit` 不能提供长度；
 - 优化器不能假设 `noinit` 对象的初值为 0。
 
 `noinit` 不提供生命周期保证：寄存器在程序重启时可能保留值，但处理器重建后会重置；要跨重建保留，使用内存 + `persistent`。
@@ -336,7 +340,20 @@ int enc[4] = array("encoded", {1, 2, 3, 4});
 | `embedded_lookup_item` / `_liquid` / `_unit` / `_block` | 显式指定 lookup 表类别，跨处理器时尤其有用。 |
 | `encoded` | 整个常量数组编码成 base-57 字符串表；v150+；只读，可作为只读 handle 和 slice 的来源，写入/`veccpy` 目标会被拒绝。 |
 
-`array("...")` 必须给字符串字面量；`encoded` 必须同时给内容列表。具体布局也可能因为“内存不够/指令预算”回退或换用别的实现；`#pragma optimize(array)` 打开自动布局选择，显式 `array()` 请求优先。
+`array("...")` 必须给字符串字面量；`encoded` 必须同时给内容列表。第二个参数可以是初值列表，也可以是 `noinit`，两者只能选一个：
+
+```c
+int reg[4] = array("embedded_divided", noinit);
+int table[4] = array("embedded_lookup_item", noinit);
+```
+
+- `array("...", noinit)` 保留布局请求并跳过全部启动写入（包括 lookup 元素寄存器的写入），语义与 `= noinit` 相同；
+- `array("encoded", noinit)` 会被拒绝：编码表本身就是常量内容，没有启动写入可跳过；
+- `noinit` 只在 `array(...)` 的第二个参数位置是合法表达式；`noinit + 1` 等写法仍是语法错误；
+- `noinit` 不提供数组长度：`int a[] = array("embedded_divided", noinit)` 无法推导维度，会报错；
+- `noinit` 仍然不能与 `const`、`extern` 或初值列表一起使用。
+
+具体布局也可能因为“内存不够/指令预算”回退或换用别的实现；`#pragma optimize(array)` 打开自动布局选择，显式 `array()` 请求优先。
 - `embedded_divided` 支持单 cell 元素、`byname` 指针元素和由单寄存器叶子（单 cell、`byname` 指针、位域 storage cell、嵌套 registry struct）组成的 flat struct 元素。struct 元素按 `<array>_<i>.<leaf>` 命名；位域字段共享 `<array>_<i>.__bitsN`，`byname` 成员是 `<array>_<i>.p`。
 - `embedded_lookup` 支持单 cell 元素和**单寄存器 packed struct**（`registerElementLayoutOf(...).components === 1`，例如 9 个 5-bit 位域共 45 bit）。元素本身就是 content 名字寄存器，成员位域直接在它上面 extract。`encoded` 仍只支持单 cell。普通指针（block/pos）、union、含数组或需要 memory 的 struct 元素使用 memory 布局；多寄存器 struct 使用 `embedded_divided`，显式 lookup 会拒绝。多寄存器 struct 元素支持常量/动态下标；但作为非内联 open handle 传递暂不支持。
 - lookup 数组的 handle helper 使用 `lookup` + `sensor` + `read/write`，不会展开 select 名字链；本地和 remote lookup 都适用。

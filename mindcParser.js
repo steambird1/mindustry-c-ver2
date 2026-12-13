@@ -1478,9 +1478,68 @@ export class Parser {
             declarator.noInitLocation = token.location;
             return null;
         }
-        const initializer = this.parseExpression();
+        /*
+        `array("impl", noinit)` carries an initializer DIRECTIVE where the
+        second argument normally carries an initializer list. `noinit` is kept
+        out of `parseExpression` everywhere else, so the array directive is
+        recognized here, where that one extra position is known. Requiring a
+        string literal right after `(` also keeps a user function named
+        `array` on the ordinary call path.
+        */
+        const arrayDirective = this.matchToken(TokenType.IDENTIFIER, 'array')
+            && this.matchTokenTypeAt(this.currentTokenIndex + 1, [TokenType.LEFT_PAREN])
+            && this.matchTokenTypeAt(this.currentTokenIndex + 2, [TokenType.STRING]);
+        const initializer = arrayDirective
+            ? this.parseArrayDirectiveInitializer(declarator)
+            : this.parseExpression();
         if (initializer) initializer.parent = declarator;
         return initializer;
+    }
+
+    /**
+     * Parse `array("<implementation>"[, {...} | noinit])` in a declarator
+     * initializer.
+     *
+     * The result is the same `FunctionCall` the ordinary expression parser
+     * would have built, so `consumeArrayDirective` keeps seeing the shape it
+     * always did. The difference is only that the second argument may be the
+     * `noinit` directive: it is recorded on the declarator and not added to
+     * the argument list, because it is not a value.
+     *
+     * @param {any} declarator
+     * @returns {any}
+     */
+    parseArrayDirectiveInitializer(declarator) {
+        const nameToken = this.consumeToken();
+        const callee = ASTBuilder.identifier(nameToken.value);
+        callee.location = nameToken.location;
+        const call = ASTBuilder.functionCall(callee);
+        call.location = nameToken.location;
+        callee.parent = call;
+
+        this.expectToken(TokenType.LEFT_PAREN);
+        let argumentIndex = 0;
+        if (!this.matchToken(TokenType.RIGHT_PAREN)) {
+            while (true) {
+                if (argumentIndex === 1 && this.matchToken(TokenType.NOINIT)) {
+                    const token = this.consumeToken();
+                    declarator.noInit = true;
+                    declarator.noInitLocation = token.location;
+                    call.setAttribute('noInitInitializer', true);
+                } else {
+                    const arg = this.parseExpression();
+                    if (arg) {
+                        call.arguments.push(arg);
+                        arg.parent = call;
+                    }
+                }
+                argumentIndex++;
+                if (!this.matchToken(TokenType.COMMA)) break;
+                this.consumeToken();
+            }
+        }
+        this.expectToken(TokenType.RIGHT_PAREN);
+        return call;
     }
 
     parseCompoundStatement() {

@@ -8,6 +8,10 @@ boundary: `#pragma optimize(array)` may choose a register layout, but never
 */
 /* EXPECT: 1 2 3 4 */
 /* EMIT-NOT: __encoded */
+/* Automatic lookup is reserved for constant arrays: a mutable noinit array
+   must not be put in content registers. */
+/* EMIT-NOT: ^set copper  */
+/* EMIT-NOT: ^set lead  */
 #pragma optimize(array)
 // MEMORY: bank1=64:private, bank2=64:shared:1
 auto device message1;

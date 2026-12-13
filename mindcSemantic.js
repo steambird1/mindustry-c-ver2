@@ -2971,12 +2971,13 @@ export class SemanticAnalyzer extends ASTVisitor {
 					this.addError(`'${declarator.name}' cannot use '= noinit'`,
 						noInitLocation);
 				}
-				if (requestedImpl === 'encoded'
-					|| (requestedImpl && requestedImpl.startsWith('lookup'))) {
-					this.addError(`'${declarator.name}' uses a constant array representation `
-						+ `and has no startup initialization to skip`,
-						noInitLocation);
-				}
+				/*
+				The layout-specific half of the check lives in
+				`consumeArrayDirective`: that is where `array("...")` is read,
+				and it runs after this point. `encoded` has no startup write to
+				skip; a `lookup` table does write its element registers, so it
+				accepts `noinit` when the layout is asked for explicitly.
+				*/
 			}
 			
 			// 检查是否为全局变量
@@ -3980,6 +3981,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 		const list = this.initializerListOf(declarator.initializer);
 		if (!list) {
 			/*
+			An `array("...")` initializer is a LAYOUT directive, not an array
+			being bound. Without values (`array("impl")` or
+			`array("impl", noinit)`) there is nothing to count and no other
+			array to take a length from, so an open dimension has no source.
+			*/
+			if (declarator.initializer?.type === 'FunctionCall'
+				&& declarator.initializer.callee?.name === 'array') {
+				this.addError(
+					`Cannot deduce dimension 1 of array '${declarator.name}': `
+					+ `array("...") gives a layout, not a length; write one or `
+					+ `supply the values`,
+					declarator.location);
+				for (let i = 0; i < dims.length; i++) {
+					if (!dims[i]) dims[i] = ASTBuilder.numericLiteral(1);
+				}
+				return;
+			}
+			/*
 			`int s[] = r;`: the length is not written and not countable, but it
 			does not have to be -- the array being bound already has one, and `s`
 			can take it. The dimension is left OPEN here (`NaN`, exactly as a
@@ -4130,7 +4149,46 @@ export class SemanticAnalyzer extends ASTVisitor {
 				initializer.location);
 			return;
 		}
+		/*
+		The second argument is an initializer DIRECTIVE: a list of values, or
+		`noinit`. Anything else has no place in this compile-time request.
+		*/
+		const noInitInitializer = initializer.getAttribute?.('noInitInitializer') === true;
+		if (args.length >= 2 && args[1].type !== 'InitializerList') {
+			this.addError(
+				`The second parameter of array() must be an initializer list or noinit`,
+				initializer.location);
+			declarator.initializer = null;
+			return;
+		}
 		const contents = (args.length >= 2 && args[1].type === 'InitializerList') ? args[1] : null;
+		/*
+		`noinit` and a list occupy the same position: one asks for no startup
+		write, the other supplies the values to write. Asking for both is a
+		contradiction, not a merge.
+		*/
+		if (noInitInitializer && contents) {
+			this.addError(
+				`array() cannot take both an initializer list and noinit: `
+				+ `'${declarator.name}' would both write and skip the values`,
+				initializer.location);
+			declarator.initializer = null;
+			return;
+		}
+		/*
+		An encoded table IS its contents: there is no startup write to skip, so
+		`array("encoded", noinit)` contradicts itself. A lookup table, on the
+		other hand, stores its elements in named registers and does write them
+		at startup, so `noinit` is meaningful there.
+		*/
+		if (requested === 'encoded' && noInitInitializer) {
+			this.addError(
+				`'${declarator.name}' uses the encoded constant table and has no `
+				+ `startup initialization to skip`,
+				declarator.noInitLocation ?? initializer.location);
+			declarator.initializer = null;
+			return;
+		}
 		/*
 		An encoded array is READ with the v150 string instructions: a dynamic
 		subscript emits `read "<base-57 table>" index`. Choosing the layout
@@ -4215,6 +4273,12 @@ export class SemanticAnalyzer extends ASTVisitor {
 				this.arrayDimensionsOf(symbol.myType?.())[0] ?? 0, initializer.location);
 		}
 		declarator.initializer = contents;
+		/*
+		`hasInitializer` was recorded from the `array(...)` call before this
+		directive was consumed; `noinit` writes nothing, so the manifest has to
+		say so too.
+		*/
+		if (noInitInitializer && symbol) symbol.hasInitializer = false;
 		if (contents) {
 			this.recordArrayInitialValues(symbol, contents, requested === 'encoded',
 				initializer.location);

@@ -130,7 +130,7 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 | `sizeof(type_or_expr)` | 占用的内存单元数（运算符）。 |
 | `void vecalias(int *dst, int src[])` | 把句柄单元绑定到数组；`dst` 要写成 `&a`。 |
 | `void veccpy(int dst[N], int src[M])` | 逐元素复制，复制 `min(N,M)` 个元素。 |
-| `array("layout", {...})` | 数组初始化时的布局请求，见语言文档 §7.2。 |
+| `array("layout", {...} \| noinit)` | 数组初始化时的布局请求；第二个参数可以是初值列表或 `noinit`，见语言文档 §7.2。 |
 | `byname(&x)` | 请求名字指针，见语言文档 §8。 |
 | `remote(processor, name)` | 绑定另一个处理器上的变量/数组/指针，见语言文档 §9。 |
 

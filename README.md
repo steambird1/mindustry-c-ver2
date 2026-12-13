@@ -129,7 +129,11 @@ For grammar introduction (about the features unique to Mindustry-C) and examples
   and ordering are the program's responsibility, as with `remote`. Private and
   shared blocks have independent chains and role-relative `(int)p` bases.
 - `= noinit` on a declarator skips all startup initialization:
-  `int buf[64] = noinit;`, `shared int buf[64] = noinit;`.
+  `int buf[64] = noinit;`, `shared int buf[64] = noinit;`. An explicit array
+  layout can be requested at the same time with
+  `array("<layout>", noinit)`, for example
+  `int reg[64] = array("embedded_divided", noinit);`. `encoded` has no startup
+  write to skip and rejects the combination.
 - Memory blocks, function stack, recursion (memory-heavy), `asm`, and raw
   Mindustry instructions.
 - Optimizer: constant folding, loop simulation, constant switch folding,
