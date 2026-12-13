@@ -12835,7 +12835,13 @@ export class SemanticAnalyzer extends ASTVisitor {
         const comparisonOps = ['==', '!=', '<', '<=', '>', '>='];
 		const specialComparisonOps = ['==', '!='];
         const logicalOps = ['&&', '||'];
-        const bitwiseOps = ['&', '|', '^', '<<', '>>'];
+        /*
+        `bool` is an integer type in C, so `&`, `|` and `^` are legal on it
+        (the operands are promoted to `int`). The shifts stay integer-only:
+        a shifted truth value has no useful meaning here.
+        */
+        const bitwiseOps = ['&', '|', '^'];
+        const shiftOps = ['<<', '>>'];
 		const pointerCompatible = ['pointer', 'array'];
 
 		// No operator is allowed for struct / union
@@ -12881,8 +12887,12 @@ export class SemanticAnalyzer extends ASTVisitor {
             return this.isLogicalType(leftType.name) && this.isLogicalType(rightType.name);
         }
 
-        // 位运算符要求整型
+        // 位运算符：`&`/`|`/`^` 接受 bool（C 会把它整型提升），移位仍要求整型
         if (bitwiseOps.includes(operator)) {
+            return (this.isIntegerType(leftType.name) || leftType.name === 'bool')
+                && (this.isIntegerType(rightType.name) || rightType.name === 'bool');
+        }
+        if (shiftOps.includes(operator)) {
             return this.isIntegerType(leftType.name) && this.isIntegerType(rightType.name);
         }
 
@@ -12947,6 +12957,20 @@ export class SemanticAnalyzer extends ASTVisitor {
 		if (pointerOps.includes(operator)) {
 			if (leftType.kind === 'pointer') return leftType;
 			if (rightType.kind === 'pointer') return rightType;
+		}
+		/*
+		`bool & bool`, `bool | bool` and `bool ^ bool` keep the result `bool`.
+		C promotes both operands to `int`, but this dialect does not model
+		integer promotion (`char | char` is `char` too), and a `bool` result
+		avoids a redundant normalisation on `bool x = a & b;`. A MIXED
+		`bool`/integer pair still yields `int`: the bitwise value is not
+		necessarily 0/1.
+		*/
+		if (['&', '|', '^'].includes(operator)
+			&& (leftType.name === 'bool' || rightType.name === 'bool')) {
+			return (leftType.name === 'bool' && rightType.name === 'bool')
+				? this.typeTable.get('bool')
+				: this.typeTable.get('int');
 		}
         return leftType;
     }
