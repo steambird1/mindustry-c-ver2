@@ -2863,37 +2863,6 @@ export class SemanticAnalyzer extends ASTVisitor {
 				if (this.currentFunction) this.currentFunction.hasDynamicStack = true;
 			}
 
-			/*
-			Peel off pointers and array layers. A struct/union has no "single"
-			type underneath it, so the recursion stops there -- otherwise the
-			walk would run off the end into `null`.
-			*/
-			const extractToBottom = /**
-			@param {TypeInfo} extr
-			@returns {TypeInfo}
-			*/ extr => {
-				if (!extr || !extr.isTypeInfo) return extr;
-				if (!extr.isStrictPointerImpl()) return extr;
-				const single = extr.extractSingle?.() ?? null;
-				if (!single || single === extr) return extr;
-				return extractToBottom(single);
-			};
-
-			/*
-			Only warn when the variable really ends up in memory: an array that
-			was asked for a register layout (array("embedded...") / "encoded")
-			holds its elements there, where a device is perfectly fine.
-			*/
-			const requestedImpl = declarator.getAttribute?.('arrayImplementation') ?? null;
-			const staysInRegisters = !!requestedImpl && requestedImpl !== 'traditional';
-			/*
-			A content_t array is given the embedded layout below (see
-			`enforceContentArrayLayout`) when nothing was requested, so the
-			"cannot be stored in memory" warning would be about a layout the
-			array does not use. Memory/encoded requests are refused there.
-			*/
-			const contentArray = finalType.kind === 'array'
-				&& this.innermostArrayElementOf?.(finalType)?.name === 'content_t';
 			const incompleteByValue = t => {
 				if (!t || !t.isTypeInfo) return false;
 				if (t.incomplete === true) return true;
@@ -2904,9 +2873,6 @@ export class SemanticAnalyzer extends ASTVisitor {
 				this.addError(`Variable '${declarator.name}' has incomplete type '${finalType.toString()}'`,
 					declarator.location ?? node.location);
 				return;
-			}
-			if (!contentArray && !staysInRegisters && (finalType.qualifiers.some(q => warningStorages.includes(q)) || warningKinds.includes(finalType.kind)) && warningTypes.includes(extractToBottom(finalType).name)) {
-				this.addWarning(`Variable ${declarator.name} (with type ${varType.toString()}) cannot be stored in memory`, declarator.location);
 			}
 
             // 创建变量符号
@@ -3062,6 +3028,38 @@ export class SemanticAnalyzer extends ASTVisitor {
 			is the default, and an explicit memory/encoded request is refused.
 			*/
 			this.enforceContentArrayLayout(declarator, varSymbol, finalType);
+			/*
+			`device`/`content_t` cannot survive a trip through memory, so warn
+			when the variable really ends up there. The layout is only known
+			NOW: `array("embedded...")` is consumed above, and
+			`enforceContentArrayLayout` may have defaulted a content array to
+			the register layout. A `volatile` object is forced into memory
+			whatever was requested (the generator gives volatile precedence),
+			so it does not count as staying in registers.
+			*/
+			const extractToBottom = /**
+			@param {TypeInfo} extr
+			@returns {TypeInfo}
+			*/ extr => {
+				if (!extr || !extr.isTypeInfo) return extr;
+				if (!extr.isStrictPointerImpl()) return extr;
+				const single = extr.extractSingle?.() ?? null;
+				if (!single || single === extr) return extr;
+				return extractToBottom(single);
+			};
+			const requestedImpl = varSymbol.requestedArrayImplementation ?? null;
+			const staysInRegisters = varSymbol.isVolatile !== true
+				&& !!requestedImpl && requestedImpl !== 'traditional';
+			/*
+			A content_t array is given the embedded layout above when nothing
+			was requested, so the warning would be about a layout the array
+			does not use. Memory/encoded requests are refused there.
+			*/
+			const contentArray = finalType.kind === 'array'
+				&& this.innermostArrayElementOf?.(finalType)?.name === 'content_t';
+			if (!contentArray && !staysInRegisters && (finalType.qualifiers.some(q => warningStorages.includes(q)) || warningKinds.includes(finalType.kind)) && warningTypes.includes(extractToBottom(finalType).name)) {
+				this.addWarning(`Variable ${declarator.name} (with type ${finalType.toString()}) cannot be stored in memory`, declarator.location);
+			}
 			/*
 			`int *byname r` -- the pointer holds a NAME, so `*r` is
 			`read / write @this <the name>`. Written on the declaration it is an
