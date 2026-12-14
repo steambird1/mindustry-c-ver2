@@ -73,6 +73,32 @@ const r = await c.compile();               // { success, code, errors, warnings,
 **用 `cell1` 还是 `bank1` 不影响优化结果**——两者都只是名字，测试用的
 `runsim.mjs` 传的是 `bank1`。
 
+### 命令行（`mindc-cli.mjs`）
+
+根目录的 `mindc-cli.mjs` 是 Node 宿主层，**没有 `package.json`**（根目录的
+`.js` 是 ES module，靠 Node 22.7+ 的语法探测加载）：
+
+```powershell
+node mindc-cli.mjs -m cell1=64 program.c              # 代码写到 stdout
+node mindc-cli.mjs -m cell1=64 program.c -o program.mlog
+node mindc-cli.mjs a.c b.c --out-dir build --check-layout
+node mindc-cli.mjs --json program.c                   # 机器可读报告
+```
+
+- **默认不链接任何内存块。** 需要内存的程序必须显式 `-m name=size[:private|shared[:stableId]]`；
+  IDE 的默认是 `cell1=64`，但 CLI 不替程序做这个决定。
+- **一个输入 = 一个处理器程序。** 多个输入各自编译、各自产出 `.mlog`，**不会链接成一个程序**。
+  多输入必须给 `--out-dir`；`--memory-for <input>=...` 可以覆盖单个程序的内存块。
+- `--check-layout` 以第一个输入为基准比对 shared manifest；不一致退出 `4`。
+  它只覆盖 `shared` 块/对象，不校验 `remote` 名字。
+- 退出码：`0` 成功、`1` 编译错误、`2` 用法/IO、`3` 编译器内部异常、`4` 共享布局不一致。
+- 宿主的两个关键适配都在这个文件里：`fetch('/include/...')` 映射到仓库 `include/`
+  （加 `-I` 目录），`#include "*.js"` 预扫后从磁盘 import 并把该行改成注释以保住行号。
+  嵌套 include 仍然只会被当作 `/include/<文件名>` 解析，无法相对“包含者”所在目录。
+- `#include "*.js"` 只在主源文件里预扫。写在头文件里的 `.js` include 会走词法器
+  自己的 `import('/include/...')`，在 Node 里无法解析，报 `Cannot open included file`
+  （`include/archon.h` 就是这种写法；请直接 `#include "archon.js"`）。
+
 ## 跑测试
 
 **所有 runner 都必须从 `testers/unit_tests` 目录启动**，因为它们按相对路径读用例目录。
@@ -84,6 +110,7 @@ node ..\tools\negative.mjs     # 51 个必须编译失败的用例
 node ..\tools\nomem.mjs        # 7 个不链接内存块的用例
 node ..\tools\loadorder.mjs    # 12 个模块入口的加载顺序
 node ..\tools\runall.mjs       # 101 个「能编译能跑完」的用例
+node ..\tools\cli.mjs          # 命令行工具的参数、退出码、输出与 JSON
 ```
 
 用例的注解（`EXPECT:` / `EMIT:` / `MESSAGE:` …）由 `testers/tools/annotations.mjs`

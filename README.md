@@ -57,6 +57,41 @@ Or [if you want to make it 100% steambird-made](https://github.com/steambird1/Mi
 
 For grammar introduction (about the features unique to Mindustry-C) and examples, see the documentation links above and the `testers` directory.
 
+## Command-line compiler
+
+`mindc-cli.mjs` compiles a program from a terminal. It needs Node.js 22.7 or
+newer (the repository's `.js` modules are ES modules and there is no
+`package.json` to declare that); no installation step is required.
+
+```
+node mindc-cli.mjs -m cell1=64 program.c -o program.mlog
+node mindc-cli.mjs program.c                 # generated code to stdout
+node mindc-cli.mjs --json program.c          # machine-readable report
+node mindc-cli.mjs --help
+```
+
+There is no default memory block: a program that needs memory must be given
+`-m name=size[:private|shared[:stableId]]`. The browser IDE defaults to
+`cell1` with 64 cells, but the CLI does not decide that for a program. `-I`
+adds header and extension search directories; `#include "*.js"` extensions are
+loaded from disk automatically.
+
+One input is one processor program. Several inputs are compiled independently
+and are never linked into one program:
+
+```
+node mindc-cli.mjs a.c b.c --out-dir build --check-layout
+```
+
+Each program gets its own `.mlog`. `--check-layout` compares the shared-memory
+manifest of every program against the first input and exits with code `4` when
+they disagree; this is the only cross-program fact the compiler can check
+statically (`remote` targets are runtime names). `--memory-for <input>=<blocks>`
+replaces the memory blocks of one program.
+
+Exit codes: `0` success, `1` compile error, `2` usage/IO, `3` internal
+compiler error, `4` shared layout mismatch.
+
 ## Features about Mindustry-C
 
 - C-like core: functions, structs, pointers, arrays, `typedef`,

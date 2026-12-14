@@ -106,3 +106,90 @@ export function makeDiagnostic(info) {
 	if (info.details !== undefined) diagnostic.details = info.details;
 	return diagnostic;
 }
+
+/*
+Plain-data copies for boundaries that cannot carry AST objects: the Web Worker
+message port and the command-line JSON report. `range` and `related` may point
+at the AST that produced the diagnostic, so a diagnostic that is fine inside
+the compiler still fails `structuredClone` / `JSON.stringify` if it is sent
+across as-is.
+*/
+
+/**
+ * Copy a source range without dragging along AST nodes.
+ * @param {any} range
+ * @returns {{start: object, end: object}?}
+ */
+export function sanitizeRange(range) {
+	if (!range || !range.start) return null;
+	const point = value => {
+		const result = {};
+		if (value && value.line !== undefined) result.line = value.line;
+		if (value && value.column !== undefined) result.column = value.column;
+		if (value && value.index !== undefined) result.index = value.index;
+		return result;
+	};
+	return { start: point(range.start), end: point(range.end ?? range.start) };
+}
+
+/**
+ * Keep the structured diagnostic fields while stripping AST objects and
+ * cycles.
+ *
+ * @param {any[]} list
+ * @returns {object[]}
+ */
+export function sanitizeDiagnostics(list) {
+	if (!Array.isArray(list)) return [];
+	const result = [];
+	for (const item of list) {
+		if (!item) {
+			result.push({ message: `${item}` });
+			continue;
+		}
+		if (typeof item === 'string') {
+			result.push({ message: item });
+			continue;
+		}
+		const entry = {};
+		try {
+			entry.message = (item.message === undefined || item.message === null)
+				? String(item) : String(item.message);
+		} catch (error) {
+			entry.message = '（错误信息无法序列化）';
+		}
+		for (const key of ['severity', 'stage', 'code', 'line', 'column',
+			'endLine', 'endColumn', 'index', 'source', 'sourceLine', 'caret']) {
+			if (item[key] !== undefined && item[key] !== null) entry[key] = item[key];
+		}
+		const range = sanitizeRange(item.range);
+		if (range) entry.range = range;
+		if (Array.isArray(item.related)) {
+			entry.related = item.related.map(related => {
+				const copy = { message: String(related?.message ?? related ?? '') };
+				for (const key of ['line', 'column', 'endLine', 'endColumn', 'index']) {
+					if (related?.[key] !== undefined && related?.[key] !== null) {
+						copy[key] = related[key];
+					}
+				}
+				const relatedRange = sanitizeRange(related?.range);
+				if (relatedRange) copy.range = relatedRange;
+				if (related?.source !== undefined) copy.source = String(related.source);
+				return copy;
+			});
+		}
+		if (Array.isArray(item.hints)) {
+			entry.hints = item.hints.map(hint => ({
+				message: String(hint?.message ?? hint ?? '')
+			}));
+		}
+		if (item.fix) {
+			const fixRange = sanitizeRange(item.fix.range);
+			if (fixRange) {
+				entry.fix = { range: fixRange, text: String(item.fix.text ?? '') };
+			}
+		}
+		result.push(entry);
+	}
+	return result;
+}

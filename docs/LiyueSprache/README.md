@@ -18,6 +18,29 @@ Mindustry-C 不需要安装。你只需要下载 `main.html` 和所有 JavaScrip
 
 建议保持网络连接，因为 `main.html` 中使用了来自 CDN 的 Bootstrap 以实现界面。
 
+## 命令行编译器
+
+根目录的 `mindc-cli.mjs` 可以在终端里编译程序，需要 Node.js 22.7 或更新版本（仓库里的 `.js` 是 ES module，而且没有 `package.json` 声明这一点），不需要安装任何依赖。
+
+```
+node mindc-cli.mjs -m cell1=64 program.c -o program.mlog
+node mindc-cli.mjs program.c                 # 生成的代码写到 stdout
+node mindc-cli.mjs --json program.c          # 机器可读报告
+node mindc-cli.mjs --help
+```
+
+命令行**默认不链接内存块**：需要内存的程序必须显式写 `-m name=size[:private|shared[:stableId]]`。浏览器 IDE 默认使用 64 格的 `cell1`，但 CLI 不替程序做这个决定。`-I` 可以追加头文件和扩展的搜索目录；`#include "*.js"` 扩展会自动从磁盘加载。
+
+**一个输入就是一个处理器程序。** 多个输入会各自编译、各自产出 `.mlog`，不会链接成一个程序：
+
+```
+node mindc-cli.mjs a.c b.c --out-dir build --check-layout
+```
+
+`--check-layout` 会以第一个输入为基准，逐个比对其它程序的共享内存 manifest；不一致时退出码为 `4`。这是编译器唯一能静态检查的跨程序事实（`remote` 的目标是运行期名字）。`--memory-for <输入>=<块列表>` 可以覆盖单个程序的内存块。
+
+退出码：`0` 成功、`1` 编译错误、`2` 用法/IO、`3` 编译器内部异常、`4` 共享布局不一致。
+
 ## Mindustry-C 特性
 
 - C 核心：函数、结构体、指针、数组、`typedef`、
