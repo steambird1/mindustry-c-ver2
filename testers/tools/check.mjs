@@ -159,3 +159,9 @@ for (const f of files) {
 	}
 }
 console.log(`\n${pass} passed, ${fail} failed  (${shapeChecked} shape assertions, ${invarianceChecked} pragma-invariance runs)`);
+/*
+A failing test must fail the RUNNER. Without this the summary above is the only
+trace of a broken case, and anything that only looks at the exit status (CI, a
+pre-commit hook, a shell `&&` chain) sees success.
+*/
+process.exitCode = fail === 0 ? 0 : 1;

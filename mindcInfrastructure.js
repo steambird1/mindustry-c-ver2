@@ -1289,12 +1289,23 @@ export class VariableRet extends Instruction {
 	/**
 	 * Whether this value may simply be *renamed* to another name instead of being
 	 * copied: that is allowed only for values that own their storage (temporary
-	 * symbols) and whose name is not protected (`disallowReplacement`).
+	 * symbols), whose name is not protected (`disallowRename`), and whose name
+	 * really occurs in their own instructions. (`disallowReplacement` is NOT
+	 * part of it: producers write it for every storage/view reference, and a
+	 * temporary that carries it is still a value that may be renamed -- see the
+	 * comment in `buildRet`.)
+	 *
+	 * The last condition is not a heuristic: `rename()` works by replacing the
+	 * name inside those instructions, so a value that never mentions its own
+	 * name (a constant index into a register array, a symbol read, `&st`) would
+	 * be renamed into nothing at all. Such a value has to be copied explicitly.
 	 * @returns {boolean}
 	 */
 	get canRename() {
 		if (this instanceof ImmediateRet) return false;
-		return this.temporary && this.getAttribute('disallowRename') !== true;
+		if (!this.temporary) return false;
+		if (this.getAttribute('disallowRename') === true) return false;
+		return this.mentionsName(this.instructionReturn);
 	}
 
 	/**
@@ -1326,6 +1337,24 @@ export class VariableRet extends Instruction {
 	storeTo(target, temporary = true) {
 		const name = nameOf(target);
 		const value = this.get();
+		/*
+		A registry struct is a GROUP of registers, not one word: copying it is
+		`copyStruct` (one `set` per member). `rename()` falls back to this for
+		every value that cannot be renamed, so the fallback has to be correct for
+		every kind of value -- a plain `set <target> <source>` would claim the
+		copy happened while every member stayed unset.
+		*/
+		if (value.type && ['struct', 'union'].includes(value.type.kind)
+			&& value.type.isRegStruct?.()) {
+			const gen = this.glob.generator;
+			if (!gen || typeof gen.copyStruct !== 'function') {
+				throw new InfrastructureNotImplementedExpection(
+					`copy of registry struct '${value.instructionReturn}' without a generator`);
+			}
+			return new RegistryStructRet(this.glob,
+				[value.instructions, gen.copyStruct(name, value.name, value.type, value.type)],
+				name, value.type, temporary);
+		}
 		if (value.width >= 2) {
 			return new RefPointerRet(this.glob, [
 				value.instructions,
@@ -2686,6 +2715,13 @@ export class RegistryStructRet extends StructRefRet {
 			const ret = new NameStructPointerRet(this.glob, this.instructions,
 				`${this.instructionReturn}__ptr`, this.type, true);
 			ret.sourceBase = this.instructionReturn;
+			/*
+			The value IS the set of names, all known at compile time: there is
+			nothing to copy and nothing to produce. Saying so keeps `materialize`
+			from trying to copy the packet as if it were an address pair (it has
+			no `<name>_block` / `<name>_pos`).
+			*/
+			ret.setAttribute('isSymbolic', true);
 			return ret;
 		}
 		throw new InfrastructureNotImplementedExpection(
@@ -3484,7 +3520,14 @@ class SelectedRegisterRet extends VariableRet {
  */
 class DynamicStructRef extends RegistryStructRet {
 	constructor(glob, instructions, array, operand, type, path = []) {
-		super(glob, instructions, array.name, type, true, null);
+		/*
+		The value does NOT live in `array.name` yet: reading this element means
+		materializing it first (`get()`), which is what builds the `select` chain
+		and owns the resulting temporary. Claiming `temporary` here let a
+		consumer "rename" the array's base name, which emits nothing -- or worse,
+		renames the index computation.
+		*/
+		super(glob, instructions, array.name, type, false, null);
 		this.array = array;
 		this.operand = operand;
 		this.path = path;
@@ -7336,6 +7379,13 @@ export function ExportRet(glob, inst, type = null) {
 			return new ImmediateRet(glob, inst.instructionReturn, type ?? inst.type, attrs('builtinConstant') === true);
 		}
 		const protectedValue = buildRet(glob, inst, type, width, throughPointer, temporary, relevant);
+		/*
+		`disallowReplacement` is NOT the rename gate: producers write it for
+		every storage/view reference ("my name must not be substituted"), while
+		directly built values (`&a`, an array handle) are `temporary` and are
+		meant to be renamed. The rename gate is this separate flag, and the
+		mentions check in `VariableRet.canRename`.
+		*/
 		protectedValue.setAttribute('disallowRename', true);
 		protectedValue.setAttribute('isSymbolic', true);
 		return protectedValue;

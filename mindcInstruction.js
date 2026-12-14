@@ -381,6 +381,69 @@ export class Instruction extends AttributeClass {
 		});
 		return currentSize;
 	}
+
+	/**
+	 * Whether `name` occurs anywhere in the code these instructions emit.
+	 *
+	 * This is exactly the question `replace_variable` can answer: it rewrites
+	 * occurrences of a name in its own instruction text. A name that occurs
+	 * NOWHERE therefore cannot be renamed -- the call would emit nothing at
+	 * all, which is how `struct S s = { arr[2].x }` used to lose the value.
+	 *
+	 * @param {string?} name
+	 * @returns {boolean}
+	 */
+	mentionsName(name) {
+		if (name === null || name === undefined || name === '') return false;
+		const needle = `${name}`;
+		const seen = new Set();
+		/**
+		 * @param {any} item
+		 * @returns {boolean}
+		 */
+		const scan = item => {
+			if (item === null || item === undefined) return false;
+			if (Array.isArray(item)) return item.some(scan);
+			if (typeof item !== 'object' || seen.has(item)) return false;
+			seen.add(item);
+			if (typeof item.content === 'string' && item.content.includes(needle)) return true;
+			if (item.instructionReturn === needle) return true;
+			return Array.isArray(item.instructions) && item.instructions.some(scan);
+		};
+		return Array.isArray(this.instructions) && this.instructions.some(scan);
+	}
+
+	/**
+	 * Whether this value is a FRESH value: renaming its name to another name is
+	 * a pure alias (nothing is emitted) and means the same thing.
+	 *
+	 * A value may only be renamed when it is not a protected storage reference
+	 * (`disallowReplacement`) and its name really occurs in its own instructions
+	 * (see `mentionsName`). A constant, a bare storage register such as
+	 * `arr_0.x`, or an instruction list that never mentions its own name is NOT
+	 * a fresh value: assigning it has to emit an explicit copy.
+	 *
+	 * `VariableRet` overrides this with the stronger notion it has (the
+	 * `temporary` flag); this getter is what the legacy `Instruction`-based
+	 * visitors use, where "temporary" is carried by the `isTemporary` attribute.
+	 *
+	 * @returns {boolean}
+	 */
+	get canRename() {
+		if (this.getAttribute('disallowReplacement') === true) return false;
+		if (this.getAttribute('disallowRename') === true) return false;
+		const name = this.instructionReturn;
+		if (!name) return false;
+		/*
+		A constant is never a name: renaming one has no meaning even if the
+		literal happens to occur in the emitted text. (Mirrors `isImmediateName`
+		in mindcInfrastructure.js, kept local because that module imports this
+		one -- a real import here would close the cycle.)
+		*/
+		if (name === 'null' || name === 'true' || name === 'false') return false;
+		if (/^-?[0-9]/.test(name) || name[0] === '@' || name[0] === '"') return false;
+		return this.mentionsName(name);
+	}
 }
 
 export class SingleInstruction extends Instruction {

@@ -2017,7 +2017,13 @@ export class CodeGenerator extends ASTVisitor {
 		for (let i = 0; i < 3 && value?.getAttribute?.('isPackedStructSlot'); i++) {
 			value = value.get();
 		}
-		if (value?.getAttribute?.('isRemoteStruct') || value?.getAttribute?.('isPackedStruct')) {
+		if (value?.getAttribute?.('isRemoteStruct') || value?.getAttribute?.('isPackedStruct')
+			|| value?.getAttribute?.('isDynamicStruct')) {
+			/*
+			A dynamically subscripted register-struct element is not a value until
+			its leaves have been selected; handing `array.name` on as if it were
+			the element makes a later copy read `arr.x` instead of `arr_i.x`.
+			*/
 			value = value.get();
 		}
 		return this.convertInstructionForReading(value,
@@ -2821,7 +2827,14 @@ export class CodeGenerator extends ASTVisitor {
 				stmt.concat(result);
 				stmt.concat(InstructionBuilder.op('notEqual', '__return',
 					result.instructionReturn, 0));
-			} else if (result.getAttribute('isTemporary')) {
+			} else if (result.canRename) {
+				/*
+				A fresh temporary can be renamed straight into `__return`. Anything
+				else (a symbol read, a storage register, a value delivered by an
+				address) has to be copied explicitly -- renaming a name that occurs
+				nowhere would leave `__return` unwritten, exactly the way an
+				initializer member used to lose its value.
+				*/
 				stmt.concat(result.replace_variable('__return', result.instructionReturn));
 			} else {
 				stmt.concat(result);
@@ -4768,21 +4781,6 @@ export class CodeGenerator extends ASTVisitor {
 					const target = new BoolRet(this.glob, [], currentTarget, current.type, true);
 					result.concat(target.set(ExportRet(this.glob, ret,
 						node.children[i].dataType ?? current.type)));
-				} else if (ret.getAttribute('disallowReplacement')) {
-					result.concat(ret);
-					/*
-					A value delivered by ADDRESS (`S s = { arr[2], 7 };`) has
-					no `<value>.x` registers, so the member copy has to read
-					through it. The flag is set along with the one that sent us
-					down this branch in the first place.
-					*/
-					const sourceByPointer = this.generatingBootInitializer !== true
-						&& (ret instanceof PointerRet
-							|| ret.getAttribute?.('isPointerAccess') === true
-							|| ret.getAttribute?.('isPointer') === true);
-					result.concat(this.copyObject(currentTarget, 
-						ret.instructionReturn, current.type, node.children[i].dataType,
-						true, sourceByPointer));
 				} else if (current.type?.kind === 'pointer' && !isNamePointerType(current.type)) {
 					/*
 					A register struct keeps a normal pointer member as TWO
@@ -4793,8 +4791,34 @@ export class CodeGenerator extends ASTVisitor {
 					result.concat(ret);
 					result.concat(this.copyObject(currentTarget, ret.instructionReturn,
 						current.type, node.children[i].dataType));
-				} else {
+				} else if (ret.canRename && ret.getAttribute('disallowReplacement') !== true) {
+					/*
+					The value is a fresh temporary: renaming it into the member is
+					a pure alias and costs nothing.
+					`disallowReplacement` excludes a reference to existing storage
+					(memory element, `&st`): its instructions may mention the name,
+					but renaming would rewrite the REFERENCE, not define the member.
+					*/
 					result.concat(ret.replace_variable(currentTarget, ret.instructionReturn));
+				} else {
+					/*
+					Everything else has to be copied explicitly. That covers
+					  - a value delivered by ADDRESS (`arr[2]`, `ps->p`), which has
+					    no `<value>.x` registers to read,
+					  - a STORAGE register with no code of its own (`arr[2].x` of a
+					    register array, a member of a register struct), whose name
+					    `replace_variable` would never find -- the old code emitted
+					    nothing at all and the member stayed unset,
+					  - a constant.
+					*/
+					result.concat(ret);
+					const sourceByPointer = this.generatingBootInitializer !== true
+						&& (ret instanceof PointerRet
+							|| ret.getAttribute?.('isPointerAccess') === true
+							|| ret.getAttribute?.('isPointer') === true);
+					result.concat(this.copyObject(currentTarget,
+						ret.instructionReturn, current.type, node.children[i].dataType,
+						true, sourceByPointer));
 				}
 			}
 			result.set_returns(tmpVar);
