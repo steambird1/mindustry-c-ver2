@@ -1535,18 +1535,26 @@ export class Lexer {
                     });
                 }
                 const expandedArgs = {};
-                const macros = {...this.macros};
-                delete macros[value];
-                const variadicMap = {...this.macroVariadic};
-                delete variadicMap[value];
+                /*
+                Arguments are prescanned with the macro still ENABLED: C only
+                suppresses the macro being replaced while its replacement list
+                is rescanned. Deleting `value` here too left a nested call in
+                an argument unexpanded -- `D(D(3))` with
+                `#define D(x) x*F(x)` became `D(3)*D(3)-2`, leaving an
+                ordinary identifier `D` for the semantic pass to trip over.
+                */
+                const rescanMacros = {...this.macros};
+                delete rescanMacros[value];
+                const rescanVariadic = {...this.macroVariadic};
+                delete rescanVariadic[value];
                 for (const [name, raw] of Object.entries(args)) {
                     if (name === '__VA_ARGS__') {
                         expandedArgs[name] = raw;
                         continue;
                     }
                     try {
-                        const argLexer = new Lexer(String(raw), macros, false,
-                            this.macroParams, this.lexerOptions, variadicMap);
+                        const argLexer = new Lexer(String(raw), this.macros, false,
+                            this.macroParams, this.lexerOptions, this.macroVariadic);
                         const argResult = await argLexer.tokenize();
                         expandedArgs[name] = argResult.tokens
                             .filter(token => token.type !== TokenType.EOF)
@@ -1558,8 +1566,8 @@ export class Lexer {
                 }
                 const body = this.macros[value];
                 const expanded = this.expandMacroText(body, args, expandedArgs, body.includes('##'));
-                const macroProcessor = new Lexer(expanded, macros, false,
-                    this.macroParams, this.lexerOptions, variadicMap);
+                const macroProcessor = new Lexer(expanded, rescanMacros, false,
+                    this.macroParams, this.lexerOptions, rescanVariadic);
                 const macroResult = await macroProcessor.tokenize();
                 this.tokens.push(...macroResult.tokens.filter(token => token.type != TokenType.EOF));
                 this.errors.push(...macroResult.errors);

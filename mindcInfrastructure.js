@@ -188,7 +188,24 @@ export function isHandleArrayType(type) {
 	const list = Array.isArray(dims) ? dims : [dims];
 	const outer = list[0];
 	if (outer === undefined || outer === null) return true;
-	const numeric = Number(outer?.node ?? outer?.value ?? outer);
+	/*
+	`arraySize` holds either a number or the AST node the declarator wrote
+	(`n`, `4`, `n + 1`, ...). It must never be turned into a number by
+	`Number(node)`: that calls the node's `toString()`, which reaches for a
+	source location and throws when the dimension was synthesised or the
+	declaration was already rejected. An AST node that is not a numeric
+	literal is an unknown/open dimension, the same answer as NaN below.
+	*/
+	const numericOf = item => {
+		if (typeof item === 'number') return item;
+		if (typeof item === 'string') return item.trim() === '' ? NaN : Number(item);
+		if (!item || typeof item !== 'object') return NaN;
+		if (typeof item.value === 'number') return item.value;
+		if (typeof item.value === 'string') return item.value.trim() === '' ? NaN : Number(item.value);
+		if (item.node !== undefined && item.node !== item) return numericOf(item.node);
+		return NaN;
+	};
+	const numeric = numericOf(outer?.node ?? outer?.value ?? outer);
 	return !Number.isFinite(numeric) || numeric <= 0;
 }
 

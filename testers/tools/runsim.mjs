@@ -178,6 +178,7 @@ export async function simulate(pathOrSource, memoryBlocks, extraAttributes = {},
 	const { result, memoryBlocks: blocks } = await compileAndRun(source, memoryBlocks, extraAttributes);
 	if (!result.success) {
 		return { success: false, errors: (result.errors ?? []).map(e => e.message ?? String(e)),
+			fatalError: result.fatalError ?? null,
 			diagnostics: result.errors ?? [],
 			output: '', warnings: [] };
 	}

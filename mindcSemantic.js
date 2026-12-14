@@ -11261,6 +11261,15 @@ export class SemanticAnalyzer extends ASTVisitor {
 		let readableFunctionName = "<unknown function>";
 		if (node.callee.type === 'Identifier') {
 			funcSymbol = this.currentScope.lookup(node.callee.name);
+			/*
+			`visit(node.callee)` above already reported an undeclared identifier
+			and returned without giving the node a symbol or a type. Reading
+			`funcSymbol.myType()` anyway turned that ordinary diagnostic into
+			`TypeError: Cannot read properties of null (reading 'myType')`,
+			which `compile()` reports as an internal fatal error -- any call to
+			an undeclared name crashed the compiler instead of failing cleanly.
+			*/
+			if (!funcSymbol) return;
 			funcType = funcSymbol.myType();
 			readableFunctionName = funcSymbol.name;
 		} else if (node.callee.dataType) {

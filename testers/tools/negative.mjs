@@ -62,6 +62,17 @@ for (const f of files) {
 		fail++;
 		continue;
 	}
+	/*
+	A refusal must be a diagnostic, not the compiler falling over. `compile()`
+	turns an uncaught exception into `fatalError`; a case that only checked
+	"did it fail" and "is there some message" used to count that as a pass.
+	*/
+	if (r.fatalError) {
+		console.log(`FAIL ${f}: refused with an internal error`);
+		console.log(`     ${String(r.fatalError).split('\n')[0].slice(0, 110)}`);
+		fail++;
+		continue;
+	}
 	if (r.errors.length === 0) {
 		console.log(`FAIL ${f}: refused, but with no message`);
 		fail++;
