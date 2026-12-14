@@ -5879,6 +5879,27 @@ function helperAddressOf(key) {
 }
 
 /**
+ * Whether one element of an array is too big to travel in ONE cell.
+ *
+ * A handle helper returns a single register. A scalar fits; a struct that is
+ * packed into one word also fits (`packedStructLookupCompatible`); everything
+ * else -- a struct or union with several cells, an inner array row, or a
+ * block/position pointer -- does not, and has to be reached by ADDRESS.
+ *
+ * @param {any} type
+ * @returns {boolean}
+ */
+function elementNeedsAddress(type) {
+	if (!type || type.isTypeInfo !== true) return false;
+	if (type.kind === 'pointer') return widthOfType(type) > 1;
+	if (type.kind === 'array') return true;
+	if (type.kind === 'struct' || type.kind === 'union') {
+		return !packedStructLookupCompatible(type);
+	}
+	return false;
+}
+
+/**
  * How one element of an array is reached, in the shape a helper needs.
  *
  * @param {ArrayRet} array
@@ -5892,6 +5913,15 @@ function handleShapeOf(array) {
 		// A handle helper returns one register; a struct element needs several.
 		return null;
 	}
+	/*
+	The helper's result cell can carry an element only when that element is
+	one cell. A memory array is the one layout that can hand the element's
+	ADDRESS back instead (see `ensureArrayHandle`); for every other layout
+	(remote registers, lookup names, a constant table, a walker over several
+	registers) an aggregate or a block/position element has no handle form.
+	*/
+	const addressElement = elementNeedsAddress(array.elementTypeInfo);
+	if (addressElement && !(array instanceof TraditionalArrayRet)) return null;
 	const device = array.deviceReg ?? '@this';
 	// A remote array: its elements are registers of the other processor
 	if (array instanceof RemoteArrayRet) {
@@ -5979,6 +6009,14 @@ function handleShapeOf(array) {
 				// A shared pointer has no serialisable block here; keep the register.
 			}
 		}
+		/*
+		The element ADDRESS is exposed as a NUMERIC block id plus a position,
+		because that is the form `MemoryRefRet` steps with (the chain walker
+		takes a link index, not a building). A shared array or one that keeps
+		the building itself in `_block` has no such id, so an aggregate element
+		has no handle form there.
+		*/
+		if (addressElement && (shared || blockIsBuilding)) return null;
 		return {
 			length: array.length,
 			kind: 'memory',
@@ -5987,6 +6025,11 @@ function handleShapeOf(array) {
 			shared,
 			pos: `${pointer.name}_pos`,
 			size: array.elementSize ?? 1,
+			/*
+			A multi-cell element cannot be read or written as one cell; the
+			helper exposes its address instead.
+			*/
+			aggregate: addressElement,
 			/*
 			A near array fits entirely inside one block, so its helper can add
 			the offset directly. Any other memory array has to walk the block
@@ -6123,7 +6166,20 @@ export function ensureArrayHandle(glob, array) {
 				body.concat(InstructionBuilder.getlink('__arrblk', '__ptrblock'));
 				posRegister = '__ptrpos';
 			}
-			if (kind === 'get') {
+			if (shape.aggregate === true) {
+				/*
+				A multi-cell element is reached by ADDRESS, not by one `read`:
+				a struct is several cells and a block/position pointer is two.
+				Expose the element's block NUMBER and its position in two fixed
+				registers, so the caller can build an ordinary memory reference
+				(`MemoryRefRet`) and step through the element cell by cell.
+				`__ptrblock` is the numeric link id in the far form; the near
+				form's numeric id is the base register itself.
+				*/
+				body.concat(InstructionBuilder.set('__arrid',
+					shape.near === true ? shape.block : '__ptrblock'));
+				body.concat(InstructionBuilder.set('__arrpos', posRegister));
+			} else if (kind === 'get') {
 				body.concat(InstructionBuilder.read('__arrret', blockRegister, posRegister));
 			} else {
 				body.concat(InstructionBuilder.write('__arrval', blockRegister, posRegister));
@@ -6552,9 +6608,43 @@ class ArrayHandleSlotRet extends VariableRet {
 		] };
 	}
 
+	/**
+	 * The element's ADDRESS, in the form an ordinary memory array produces.
+	 *
+	 * A helper hands back ONE cell, so an element that is several cells (a
+	 * struct, an inner array row, a block/position pointer) cannot travel as
+	 * a value. It travels as its address instead: `ensureArrayHandle` leaves
+	 * the element's block NUMBER in `__arrid` and its position in `__arrpos`,
+	 * and those two make the same `MemoryRefRet` that `arr[i]` gets for a
+	 * memory array -- member access, struct copies and pointer reads then all
+	 * work through the code that already exists.
+	 *
+	 * A numeric block id (not a building) is deliberate: `MemoryRefRet` steps
+	 * with the block-chain walker, which takes a link index.
+	 *
+	 * @returns {MemoryRefRet}
+	 */
+	addressRef() {
+		const glob = this.glob;
+		const got = this.extractGet();
+		const index = this.indexOperand();
+		const call = glob.funcReg.getRawFunctionCall(got.name,
+			new Map([['__arridx', index.name]]), false, null);
+		const target = glob.tmp(this.type, 'pointer');
+		const tn = nameOf(target);
+		const reference = new MemoryRefRet(glob, [
+			this.instructions, index.instructions, got.instruction, call,
+			InstructionBuilder.set(`${tn}_block`, '__arrid'),
+			InstructionBuilder.set(`${tn}_pos`, '__arrpos')
+		], tn, this.type, true);
+		reference.setAttribute('isFromArrayHandle', true);
+		return reference;
+	}
+
 	get() {
 		const glob = this.glob;
 		if (this.packed) return this.packedRef();
+		if (elementNeedsAddress(this.type)) return this.addressRef().get();
 		const target = glob.tmp(this.type);
 		const tn = nameOf(target);
 		/*
@@ -6580,6 +6670,7 @@ class ArrayHandleSlotRet extends VariableRet {
 	set(other) {
 		const glob = this.glob;
 		if (this.packed) return this.packedRef().set(other);
+		if (elementNeedsAddress(this.type)) return this.addressRef().set(other);
 		const rawValue = other.get();
 		const value = isNamePointerType(this.type)
 			? rawValue : rawValue.convertTo(this.type ?? other.type);

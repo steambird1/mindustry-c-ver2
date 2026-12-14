@@ -8605,7 +8605,19 @@ export class SemanticAnalyzer extends ASTVisitor {
 				*/
 				const elementType = objectType.extractSingle?.() ?? null;
 				const objectSize = (elementType && elementType.size) ? elementType.size : 1;
-				regOffset(objectSize * member.value);
+				/*
+				A subscript is a DEREFERENCE, not a step through storage:
+				  - a handle's helper consumes the index itself, so there is no
+				    cell offset to fold (the handle cell is not the array);
+				  - a pointer MEMBER's value -- not the member's own cell -- is
+				    where stepping starts.
+				Folding either one moved the generated base to the enclosing
+				object: `delg.s[3].x` addressed `delg` + 6 instead of element 3
+				of the array `delg.s` names.
+				*/
+				const dereferences = isHandleArrayType(objectType)
+					|| (objectType.kind === 'pointer' && object.type === 'MemberExpression');
+				if (!dereferences) regOffset(objectSize * member.value);
 			}
             
             node.dataType = objectType.extractSingle();
@@ -8687,7 +8699,16 @@ export class SemanticAnalyzer extends ASTVisitor {
 			node.setAttribute('memberByname', true);
 		}
 		node.setAttribute('memberName', memberName);
-		regOffset(memberInfo.offset);
+		/*
+		The base of `p->m` is the pointer's VALUE, so folding a member offset
+		through it steps from the pointer's own cell instead: `o.p->arr[3].y`
+		addressed `o` + 7 instead of element 3 of the pointee. A pointer
+		VARIABLE keeps the fold, because reading it does yield the value the
+		step starts from.
+		*/
+		if (!(operator === '->' && object.type === 'MemberExpression')) {
+			regOffset(memberInfo.offset);
+		}
 
 		// 如果是通过指针访问，记录解引用信息
 		if (operator === '->') {
