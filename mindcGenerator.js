@@ -190,6 +190,13 @@ export class CodeGenerator extends ASTVisitor {
 		this._subscriptCounts = new Map();
 		this._arrayAccessCounts = new Map();
 		this._arrayEscapeCache = new Map();
+		/*
+		True while a FILE-SCOPE declaration's initializer is generated. That
+		code is emitted into the boot block, before the helper chunks publish
+		their addresses, so a copy that needs `__pointerForward` cannot run
+		there. See `visitVariableDeclarator`.
+		*/
+		this.generatingBootInitializer = false;
         // 将AST转换为目标代码
         let result = new Instruction(), success = true;
 		try {
@@ -2272,9 +2279,13 @@ export class CodeGenerator extends ASTVisitor {
 	 * @param {TypeInfo} actualType Type of **target**
 	 * @param {TypeInfo | null} [sourceType=null] Type of **source** or as actualType if null
 	 * @param {boolean} [shallow=true] 
+	 * @param {boolean} [sourceByPointer=false] The source is an ADDRESS (a
+	 *        RefPointerRet / pointer access), not a group of `<source>.<member>`
+	 *        registers, so an aggregate copy has to read through it.
 	 * @returns {Instruction}
 	 */
-	copyObject(target, source, actualType, sourceType = null, shallow = true) {
+	copyObject(target, source, actualType, sourceType = null, shallow = true,
+		sourceByPointer = false) {
 		/**
 		 * 
 		 * @param {string} typeName 
@@ -2298,7 +2309,8 @@ export class CodeGenerator extends ASTVisitor {
 				|| actualType.kind === 'union'
 		) {
 			if (actualType.kind === 'struct' || actualType.kind === 'union') {
-				return this.copyStruct(target, source, actualType, finalSourceType);
+				return this.copyStruct(target, source, actualType, finalSourceType,
+					sourceByPointer);
 			} else if (actualType.isPointerImpl()) {
 				if (shallow || actualType.kind === 'pointer') {
 					result.concat(new Instruction([
@@ -2379,7 +2391,8 @@ export class CodeGenerator extends ASTVisitor {
 					]
 				);
 			}
-		} else if (sourceByPointer || finalSourceType.isPointerImpl()) {
+		} else if ((sourceByPointer && this.generatingBootInitializer !== true)
+			|| finalSourceType.isPointerImpl()) {
 			// !type.isPointerImpl(), so must read everything for the target
 			let latest = 0;
 			return new Instruction(
@@ -3946,7 +3959,17 @@ export class CodeGenerator extends ASTVisitor {
 		if (initializer && initializer.type !== 'InitializerList') {
 			const value = this.visitAndRead(initializer);
 			result.concat(value);
-			result.concat(this.copyStruct(baseName, value.instructionReturn ?? 'null', type, type));
+			/*
+			A value delivered by ADDRESS (`P w = arr[2]`, `P w = ps->p`) has
+			no `<value>.x` registers: the copy has to read the element's cells
+			through the address, exactly like the declaration path does.
+			*/
+			const sourceByPointer = this.generatingBootInitializer !== true
+				&& (value instanceof PointerRet
+					|| value.getAttribute?.('isPointerAccess') === true
+					|| value.getAttribute?.('isPointer') === true);
+			result.concat(this.copyStruct(baseName, value.instructionReturn ?? 'null', type, type,
+				sourceByPointer));
 			return result;
 		}
 		const intType = this.semantic.getTypeInfo('int');
@@ -3999,8 +4022,17 @@ export class CodeGenerator extends ASTVisitor {
 			}
 			result.concat(value);
 			if (member.type?.kind === 'struct') {
+				/*
+				The member is an aggregate assigned from an lvalue; when that
+				value is an address (`{ arr[2], 7 }`), its cells have to be
+				read through it rather than from `<source>.<member>` names.
+				*/
+				const sourceByPointer = this.generatingBootInitializer !== true
+					&& (value instanceof PointerRet
+						|| value.getAttribute?.('isPointerAccess') === true
+						|| value.getAttribute?.('isPointer') === true);
 				result.concat(this.copyStruct(target, value.instructionReturn ?? 'null',
-					member.type, member.type));
+					member.type, member.type, sourceByPointer));
 			} else if (member.type?.kind === 'pointer' && !isNamePointerType(member.type)) {
 				/*
 				A pointer member is a block/position pair. Writing only
@@ -4396,6 +4428,17 @@ export class CodeGenerator extends ASTVisitor {
 			finalize.concat(endJumper);
 		}
 		/*
+		FILE-SCOPE declarations are emitted into the boot block, which runs
+		BEFORE the chunks that publish the helper addresses
+		(`set @counter ___pointerForward` then jumps to 0, i.e. the start of
+		the program, until those chunks have run). A struct copy FROM AN
+		ADDRESS needs that walker, so it cannot run there. The flag makes the
+		copy paths fall back to their pre-existing boot behaviour (member
+		names / no copy) instead of looping.
+		*/
+		const previousBootInitializer = this.generatingBootInitializer;
+		this.generatingBootInitializer = symbol.scope === this.semantic?.globalScope;
+		/*
 		An array held in registers still needs its elements FILLED IN: the
 		layout only decides where they live, not what they contain. Only an
 		`encoded` array is genuinely nothing but its own contents (they are the
@@ -4410,6 +4453,7 @@ export class CodeGenerator extends ASTVisitor {
 				finalize.concat(InstructionBuilder.set(endTag, 'true'));
 				finalize.concat(new InstructionReferrer(endJumper, 'skip_init', 0));
 			}
+			this.generatingBootInitializer = previousBootInitializer;
 			return finalize;
 		}
 		if (!symbol.memoryLocation || node.initializer || hasLifetimeTag || runGlobalReset) {
@@ -4452,9 +4496,18 @@ export class CodeGenerator extends ASTVisitor {
 				to be passed as a whole.
 				*/
 				const isRemotePointer = evaluation instanceof RemotePointerRet;
+				/*
+				A file-scope aggregate initialised from an ADDRESS cannot be
+				copied at boot (see `generatingBootInitializer` above). Keep the
+				old rename instead of walking with an unpublished helper.
+				*/
+				const bootAggregateCopy = this.generatingBootInitializer === true
+					&& (node.initializer.dataType?.kind === 'struct'
+						|| node.initializer.dataType?.kind === 'union');
 				if (symbol.accessThroughPointer || noCodeToRename || isNamePacket
 					|| isSharedPointerType(symbol.myType?.())
-					|| evaluation.getAttribute('disallowReplacement')) {
+					|| (evaluation.getAttribute('disallowReplacement')
+						&& !bootAggregateCopy)) {
 					finalize.concat(evaluation);
 					/*
 					`&st` is handed over as a set of names, not as a struct
@@ -4594,6 +4647,7 @@ export class CodeGenerator extends ASTVisitor {
 			}
 			this.releaseTempVariable();
 		}
+		this.generatingBootInitializer = previousBootInitializer;
 		return finalize;
 	}
 
@@ -4716,8 +4770,19 @@ export class CodeGenerator extends ASTVisitor {
 						node.children[i].dataType ?? current.type)));
 				} else if (ret.getAttribute('disallowReplacement')) {
 					result.concat(ret);
+					/*
+					A value delivered by ADDRESS (`S s = { arr[2], 7 };`) has
+					no `<value>.x` registers, so the member copy has to read
+					through it. The flag is set along with the one that sent us
+					down this branch in the first place.
+					*/
+					const sourceByPointer = this.generatingBootInitializer !== true
+						&& (ret instanceof PointerRet
+							|| ret.getAttribute?.('isPointerAccess') === true
+							|| ret.getAttribute?.('isPointer') === true);
 					result.concat(this.copyObject(currentTarget, 
-						ret.instructionReturn, current.type, node.children[i].dataType));
+						ret.instructionReturn, current.type, node.children[i].dataType,
+						true, sourceByPointer));
 				} else if (current.type?.kind === 'pointer' && !isNamePointerType(current.type)) {
 					/*
 					A register struct keeps a normal pointer member as TWO
@@ -4854,7 +4919,27 @@ export class CodeGenerator extends ASTVisitor {
 					const namePointerValue = isNamePointerType(valueFetch.type)
 						|| valueFetch.getAttribute?.('isNamePointer') === true
 						|| isNamePointerType(obj.dataType);
-					if (namePointerValue) {
+					if ((typeLayer?.kind === 'struct' || typeLayer?.kind === 'union')
+						&& this.generatingBootInitializer !== true
+						&& (valueFetch instanceof PointerRet
+							|| valueFetch.getAttribute?.('isPointerAccess') === true
+							|| valueFetch.getAttribute?.('isPointer') === true)) {
+						/*
+						An aggregate written from an ADDRESS (`P ws[2] = { arr[0],
+						... }`, `S s = { arr[2] }`): there are no
+						`<source>.<member>` cells to read, so materialise the
+						destination address and copy the cells through it.
+						*/
+						const structTarget = this.glob.tmp(typeLayer, 'pointer');
+						const targetName = `${structTarget}`;
+						result.concat(assignedSpace.getAssignmentInstruction(targetName,
+							nativeAssignedSpace));
+						const shared = (assignedSpace.role ?? 'private') === 'shared'
+							|| isSharedStorageType(typeLayer);
+						result.concat(this.copyStructToPointer(targetName, valueFetch,
+							typeLayer, obj.dataType ?? typeLayer, shared,
+							nativeAssignedSpace));
+					} else if (namePointerValue) {
 						/*
 						A `byname` pointer's memory form is the target NAME in
 						one cell. Writing its `_block` / `_pos` (both null for a
@@ -8845,6 +8930,18 @@ export class CodeGenerator extends ASTVisitor {
 			byRef.sharedAddress = address.sharedAddress === true;
 			byRef.setAttribute('isNearPointer', isNearPointerHere);
 			byRef.setAttribute('isFromRegStruct', false);
+			/*
+			The value IS an address, not a group of `<name>.<member>` registers.
+			The declaration path may RENAME a value into the new variable
+			instead of copying it; renaming this temp only rewrote
+			`<temp>_block` / `<temp>_pos` and left `w.x` / `w.y` uninitialised
+			(`P w = arr[2];` read 0). `MemoryRefRet` marks itself for exactly
+			this reason; the aggregate wrapper has to keep the marker too.
+			*/
+			if (node.dataType && (node.dataType.kind === 'struct'
+				|| node.dataType.kind === 'union')) {
+				byRef.setAttribute('disallowReplacement', true);
+			}
 			return byRef;
 		}
 		const reference = new MemoryRefRet(glob, instructions,
