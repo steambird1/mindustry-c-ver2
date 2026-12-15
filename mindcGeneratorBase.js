@@ -288,7 +288,7 @@ export class FunctionRegisterer {
 		this.sharedIdHelpersEnabled = true;
 	}
 
-	addFunction(name, body, scope = null, givenStackSymbols = [], specialBuiltin = false, recursive = false, removable = false) {
+	addFunction(name, body, scope = null, givenStackSymbols = [], specialBuiltin = false, recursive = false, removable = false, selfReturning = false) {
 		if (recursive) {
 			specialBuiltin = false;
 		}
@@ -311,6 +311,7 @@ export class FunctionRegisterer {
 			stackTotal: 0,
 			specialBuiltin: specialBuiltin,
 			recursive: recursive,
+			selfReturning: selfReturning === true,
 			calls: removable ? 0 : 1
 		};
 		this.refreshStackOffsets(info);
@@ -864,7 +865,7 @@ export class FunctionRegisterer {
 
 			if (name === 'main') {
 				connector.concat(InstructionBuilder.end());
-			} else {
+			} else if (!func.selfReturning) {
 				connector.concat(returner);	// As a component of cunction body
 			}
 			

@@ -76,6 +76,7 @@ sits in a temporary symbol (it just renames, emitting no instruction).
 import { Instruction, InstructionBuilder, InstructionReferrer } from "./mindcInstruction.js";
 import { MEMORY_RESERVE_SIZE } from "./mindcGeneratorBase.js";
 import { SemanticAnalyzer, TypeInfo } from "./mindcSemantic.js";
+import { buildCellHelperBody, chooseCellHelperPlan } from "./mindcArrayHelperCodegen.js";
 
 /* ------------------------------------------------------------------ *
  * Small helpers
@@ -344,6 +345,50 @@ export function typeAtStoragePath(type, path) {
 		current = member.type ?? member.memberType;
 	}
 	return current;
+}
+
+/**
+ * The flat storage slots of a register-layout struct element.
+ *
+ * One leaf is one cell: a scalar, a bitfield storage cell, a `byname` pointer
+ * or a handle array member. Nested structs are flattened in declaration order.
+ * `offset` is the member's cell offset in the memory layout; for a flat
+ * registry struct it must equal the leaf index (no padding), which is what
+ * lets the same flat slot number address both register and memory arrays.
+ *
+ * @param {any} type
+ * @returns {{
+ *   width: number,
+ *   paths: string[][],
+ *   leaves: {path: string[], index: number, offset: number, type: any}[],
+ *   keyToIndex: Map<string, number>
+ * }?}
+ */
+export function flatStructLeafLayoutOf(type) {
+	const layout = registerElementLayoutOf(type);
+	if (layout?.kind !== 'struct') return null;
+	const paths = structStorageLeafPathsOf(type);
+	const leaves = paths.map((path, index) => {
+		let current = type;
+		let offset = 0;
+		for (const part of path) {
+			const member = (current?.members ?? []).find(m => m.name === part);
+			if (!member) {
+				offset = NaN;
+				current = null;
+				break;
+			}
+			offset += Number(member.offset) || 0;
+			current = member.type ?? member.memberType ?? null;
+		}
+		return { path, index, offset, type: current };
+	});
+	return {
+		width: leaves.length,
+		paths,
+		leaves,
+		keyToIndex: new Map(paths.map((path, index) => [path.join('\u0000'), index]))
+	};
 }
 
 /**
@@ -3316,6 +3361,15 @@ class DividedSlotRet extends VariableRet {
 		const layout = registerElementLayoutOf(this.type);
 		if (layout?.kind === 'struct') {
 			if (!this.operand.constant) {
+				if (this.array.useFlatStructHelper === true) {
+					const handle = ensureArrayHandle(glob, this.array);
+					if (handle) {
+						return new ArrayHandleStructRef(glob, this.array,
+							this.operand, this.type, [], this.type,
+							flatStructLeafLayoutOf(this.type),
+							{ get: handle.get, set: handle.set });
+					}
+				}
 				return new DynamicStructRef(glob, this.instructions, this.array,
 					this.operand, this.type);
 			}
@@ -3382,6 +3436,16 @@ class DividedSlotRet extends VariableRet {
 		const layout = registerElementLayoutOf(this.type);
 		if (layout?.kind === 'struct') {
 			if (!this.operand.constant) {
+				if (this.array.useFlatStructHelper === true) {
+					const handle = ensureArrayHandle(glob, this.array);
+					if (handle) {
+						const target = new ArrayHandleStructRef(glob, this.array,
+							this.operand, this.type, [], this.type,
+							flatStructLeafLayoutOf(this.type),
+							{ get: handle.get, set: handle.set });
+						return target.set(other);
+					}
+				}
 				const target = new DynamicStructRef(glob, this.instructions, this.array,
 					this.operand, this.type);
 				return target.set(other);
@@ -4373,24 +4437,19 @@ export function ensureArrayAccessHelper(glob, array, kind) {
 	const key = `__arr${kind}_${String(array.name).replace(/[^A-Za-z0-9_]/g, '_')}`;
 	if (reg.functionCollection.has(key)) return key;
 	const length = array.length;
-	const body = new Instruction();
-	if (kind === 'get') {
-		body.concat(InstructionBuilder.set('__arrret', array.elementName(0)));
-		for (let i = 1; i < length; i++) {
-			body.concat(InstructionBuilder.selectx('__arrret', `equal __arridx ${i}`,
-				array.elementName(i), '__arrret'));
-		}
-	} else {
-		// `select` picks a VALUE, not a target, so pick the NAME and write
-		// through `@this` -- the same trick a name pointer uses.
-		body.concat(InstructionBuilder.set('__arrsel', `"${array.elementName(0)}"`));
-		for (let i = 1; i < length; i++) {
-			body.concat(InstructionBuilder.selectx('__arrsel', `equal __arridx ${i}`,
-				`"${array.elementName(i)}"`, '__arrsel'));
-		}
-		body.concat(InstructionBuilder.write('__arrval', '@this', '__arrsel'));
-	}
-	reg.addFunction(key, body, null, [], true, false, true);
+	const names = [];
+	for (let i = 0; i < length; i++) names.push(array.elementName(i));
+	const objective = glob.generator?.compiler?.extraConfig
+		?.getAttribute?.('optimizeOption')?.arrayHelperMode ?? 'balanced';
+	const plan = chooseCellHelperPlan({
+		kind, length, width: 1, dynamic: false, objective,
+		instructionBudget: glob.generator?.instructionBudget?.() ?? null
+	});
+	const body = buildCellHelperBody({
+		kind, names, width: 1,
+		variant: plan.variant, dispatch: plan.dispatch
+	});
+	reg.addFunction(key, body, null, [], true, false, true, true);
 	return key;
 }
 
@@ -5968,26 +6027,54 @@ function elementNeedsAddress(type) {
  */
 function handleShapeOf(array) {
 	if (!array) return null;
-	if (array instanceof DividedArrayRet
-		&& registerElementLayoutOf(array.elementTypeInfo)?.kind === 'struct') {
-		// A handle helper returns one register; a struct element needs several.
-		return null;
-	}
+	const rawFlatStruct = flatStructLeafLayoutOf(array.elementTypeInfo);
+	/*
+	Only layouts that actually expose flattened leaf cells may use the flat
+	struct path: divided registers, traditional memory, and a width-1 packed
+	lookup element. Remote and other name-list layouts keep the old single-cell
+	shape (and reject multi-cell aggregates below).
+	*/
+	const flatStruct = rawFlatStruct && (
+		array instanceof DividedArrayRet
+		|| array instanceof TraditionalArrayRet
+		|| (array instanceof LookupArrayRet && rawFlatStruct.width === 1)
+	) ? rawFlatStruct : null;
 	/*
 	The helper's result cell can carry an element only when that element is
-	one cell. A memory array is the one layout that can hand the element's
-	ADDRESS back instead (see `ensureArrayHandle`); for every other layout
-	(remote registers, lookup names, a constant table, a walker over several
-	registers) an aggregate or a block/position element has no handle form.
+	one cell, or when a flat register struct is expanded into its leaf cells
+	(slot = element * width + leaf). A memory array can also hand the element's
+	ADDRESS back for non-flat aggregates (see `ensureArrayHandle`).
 	*/
 	const addressElement = elementNeedsAddress(array.elementTypeInfo);
-	if (addressElement && !(array instanceof TraditionalArrayRet)) return null;
+	if (addressElement && !(array instanceof TraditionalArrayRet) && !flatStruct) return null;
 	const device = array.deviceReg ?? '@this';
+	/*
+	A divided array of a flat struct: every leaf is its own register named
+	`<array>_<element>.<leaf>`. Flattening them element-major gives the handle
+	helper the same `slot = element * width + leaf` order as the lookup/struct
+	slot contract.
+	*/
+	if (array instanceof DividedArrayRet && flatStruct) {
+		const names = [];
+		for (let i = 0; i < array.length; i++) {
+			for (const leaf of flatStruct.leaves) {
+				names.push(`${array.elementName(i)}.${leaf.path.join('.')}`);
+			}
+		}
+		return {
+			length: array.length,
+			width: flatStruct.width,
+			slotCount: names.length,
+			device: '@this',
+			names,
+			dynamic: false
+		};
+	}
 	// A remote array: its elements are registers of the other processor
 	if (array instanceof RemoteArrayRet) {
 		const names = [];
 		for (let i = 0; i < array.length; i++) names.push(`${array.targetAssembly}_${i}`);
-		return { length: array.length, device, names, dynamic: false };
+		return { length: array.length, width: 1, device, names, dynamic: false };
 	}
 	if (array instanceof LookupArrayRet) {
 		/*
@@ -5997,7 +6084,8 @@ function handleShapeOf(array) {
 		access (and would need one helper per length/device combination).
 		*/
 		return { kind: 'lookup', category: array.category ?? 'item',
-			length: array.length, device, dynamic: false };
+			length: array.length, width: flatStruct?.width ?? 1,
+			device, dynamic: false };
 	}
 	if (array instanceof NameArrayRet) {
 		/*
@@ -6006,12 +6094,12 @@ function handleShapeOf(array) {
 		*/
 		const names = [];
 		for (let i = 0; i < array.length; i++) names.push(array.elementName(i));
-		return { length: array.length, device, names, dynamic: true };
+		return { length: array.length, width: 1, device, names, dynamic: true };
 	}
 	if (typeof array.elementName === 'function') {
 		const names = [];
 		for (let i = 0; i < array.length; i++) names.push(array.elementName(i));
-		return { length: array.length, device: '@this', names, dynamic: false };
+		return { length: array.length, width: 1, device: '@this', names, dynamic: false };
 	}
 	/*
 	A CONSTANT table -- `array("encoded")`, `array("packed")`, or a formula
@@ -6023,6 +6111,7 @@ function handleShapeOf(array) {
 	if (Array.isArray(array.values)) {
 		return {
 			length: array.length,
+			width: 1,
 			device: '@this',
 			names: array.values.map(value => String(value)),
 			dynamic: false,
@@ -6070,13 +6159,22 @@ function handleShapeOf(array) {
 			}
 		}
 		/*
+		A flat registry struct in memory has a cell for every register leaf,
+		in the same order. The helper can read/write a leaf directly at flat
+		slot `element * width + leaf`, just like a register layout; only
+		non-flat aggregates need the address protocol.
+		*/
+		const memoryFlatStruct = flatStruct
+			&& (array.elementSize ?? 1) === flatStruct.width
+			&& flatStruct.leaves.every(leaf => leaf.offset === leaf.index);
+		/*
 		The element ADDRESS is exposed as a NUMERIC block id plus a position,
 		because that is the form `MemoryRefRet` steps with (the chain walker
 		takes a link index, not a building). A shared array or one that keeps
 		the building itself in `_block` has no such id, so an aggregate element
 		has no handle form there.
 		*/
-		if (addressElement && (shared || blockIsBuilding)) return null;
+		if (addressElement && !memoryFlatStruct && (shared || blockIsBuilding)) return null;
 		return {
 			length: array.length,
 			kind: 'memory',
@@ -6085,11 +6183,14 @@ function handleShapeOf(array) {
 			shared,
 			pos: `${pointer.name}_pos`,
 			size: array.elementSize ?? 1,
+			width: memoryFlatStruct ? flatStruct.width : 1,
+			slotCount: memoryFlatStruct ? array.length * flatStruct.width : array.length,
+			flatStruct: memoryFlatStruct === true,
 			/*
 			A multi-cell element cannot be read or written as one cell; the
 			helper exposes its address instead.
 			*/
-			aggregate: addressElement,
+			aggregate: addressElement && !memoryFlatStruct,
 			/*
 			A near array fits entirely inside one block, so its helper can add
 			the offset directly. Any other memory array has to walk the block
@@ -6175,14 +6276,14 @@ export function ensureArrayHandle(glob, array) {
 		*/
 		if (shape.kind === 'memory') {
 			/*
-			The offset is the same either way: element `__arridx` is
-			`__arridx * size` cells past the base. How the address is formed
-			depends on whether the array can cross a block boundary.
+			For a flat struct the helper argument is already the flat cell
+			slot; otherwise it is the element index and has to be scaled by
+			the element size.
 			*/
-			if (shape.size > 1) {
-				body.concat(InstructionBuilder.op('mul', '__arrstep', '__arridx', shape.size));
-			} else {
+			if (shape.flatStruct === true || shape.size <= 1) {
 				body.concat(InstructionBuilder.set('__arrstep', '__arridx'));
+			} else {
+				body.concat(InstructionBuilder.op('mul', '__arrstep', '__arridx', shape.size));
 			}
 			let blockRegister = '__arrblk';
 			let posRegister = '__arrsel';
@@ -6268,36 +6369,31 @@ export function ensureArrayHandle(glob, array) {
 			reg.functionCollection.get(key).calls++;
 			return key;
 		}
-		if (kind === 'get') {
-			if (shape.dynamic) {
-				body.concat(InstructionBuilder.read('__arrret', shape.device, shape.names[0]));
-				for (let i = 1; i < shape.length; i++) {
-					const got = nameOf(glob.tmp(null, 'arrd'));
-					body.concat(InstructionBuilder.read(got, shape.device, shape.names[i]));
-					body.concat(InstructionBuilder.selectx('__arrret',
-						`equal __arridx ${i}`, got, '__arrret'));
-				}
-			} else {
-				body.concat(InstructionBuilder.set('__arrret', shape.names[0]));
-				for (let i = 1; i < shape.length; i++) {
-					body.concat(InstructionBuilder.selectx('__arrret',
-						`equal __arridx ${i}`, shape.names[i], '__arrret'));
-				}
-			}
-		} else {
-			/*
-			`select` picks a VALUE, not a target, so the NAME is selected first
-			and then written through -- the same trick a name pointer uses.
-			*/
-			const literal = i => (shape.dynamic ? shape.names[i] : `"${shape.names[i]}"`);
-			body.concat(InstructionBuilder.set('__arrsel', literal(0)));
-			for (let i = 1; i < shape.length; i++) {
-				body.concat(InstructionBuilder.selectx('__arrsel',
-					`equal __arridx ${i}`, literal(i), '__arrsel'));
-			}
-			body.concat(InstructionBuilder.write('__arrval', shape.device, '__arrsel'));
-		}
-		reg.addFunction(key, body, null, [], true, false, true);
+		const objective = glob.generator?.compiler?.extraConfig
+			?.getAttribute?.('optimizeOption')?.arrayHelperMode ?? 'balanced';
+		const plan = chooseCellHelperPlan({
+			kind,
+			length: shape.length,
+			width: shape.width ?? 1,
+			dynamic: shape.dynamic === true,
+			objective,
+			instructionBudget: glob.generator?.instructionBudget?.() ?? null
+		});
+		const built = buildCellHelperBody({
+			kind,
+			names: shape.names,
+			width: shape.width ?? 1,
+			variant: plan.variant,
+			dispatch: plan.dispatch,
+			dynamic: shape.dynamic === true,
+			device: shape.device ?? '@this'
+		});
+		/*
+		The codegen module emits complete, self-returning helper bodies and
+		marks them `mlogProtected`; FunctionRegisterer must therefore not
+		append another return line.
+		*/
+		reg.addFunction(key, built, null, [], true, false, true, true);
 		reg.functionCollection.get(key).calls++;
 		return key;
 	};
@@ -6550,6 +6646,10 @@ export class ArrayHandleRet extends ArrayRet {
 			merged.concat(operand.instructions);
 			operand.instructions = merged;
 		}
+		const elementType = this.elementTypeInfo;
+		if (registerElementLayoutOf(elementType)?.kind === 'struct') {
+			return new ArrayHandleStructRef(this.glob, this, operand, elementType);
+		}
 		return new ArrayHandleSlotRet(this.glob, this, operand);
 	}
 
@@ -6746,6 +6846,298 @@ class ArrayHandleSlotRet extends VariableRet {
 		}
 		return valueClassOf(glob, this.type).create(glob,
 			instructions, value.name, this.type, false);
+	}
+}
+
+/**
+ * Extract the get / set helper entry points from a packed handle register.
+ * The low 12 bits hold the get line number and the next 12 hold the set.
+ */
+function handleGetHelperReg(glob, handleName) {
+	const tmp = glob.tmp(null, 'handle');
+	const tn = nameOf(tmp);
+	return {
+		name: tn,
+		instruction: InstructionBuilder.op('and', tn, handleName, String(HANDLE_MASK))
+	};
+}
+
+function handleSetHelperReg(glob, handleName) {
+	const tmp = glob.tmp(null, 'handle');
+	const tn = nameOf(tmp);
+	return {
+		name: tn,
+		instructions: [
+			InstructionBuilder.op('shr', tn, handleName, String(HANDLE_FIELD_BITS)),
+			InstructionBuilder.op('and', tn, tn, String(HANDLE_MASK))
+		]
+	};
+}
+
+function pathStartsWith(path, prefix) {
+	if (prefix.length > path.length) return false;
+	for (let i = 0; i < prefix.length; i++) {
+		if (path[i] !== prefix[i]) return false;
+	}
+	return true;
+}
+
+/**
+ * One scalar / bitfield-storage / byname leaf of a flat struct reached via a
+ * cell helper. `slot = (element + offset) * width + leafIndex` is computed
+ * from a shared slot base when the whole element is read or written.
+ */
+class ArrayHandleStructLeafRet extends VariableRet {
+	constructor(glob, structRef, leafIndex, path, type) {
+		super(glob, [], structRef.array.name, type, false);
+		this.structRef = structRef;
+		this.leafIndex = leafIndex;
+		this.path = path;
+		this.setAttribute('isStructHandleLeaf', true);
+	}
+
+	slotFromBase(baseName) {
+		if (this.leafIndex === 0) return { instructions: [], name: baseName };
+		const glob = this.glob;
+		const slot = glob.tmp(null, 'handle');
+		const sn = nameOf(slot);
+		return {
+			instructions: [InstructionBuilder.op('add', sn, baseName, String(this.leafIndex))],
+			name: sn
+		};
+	}
+
+	rawGetUsingBase(baseName, setup = []) {
+		const glob = this.glob;
+		const slot = this.slotFromBase(baseName);
+		const got = this.structRef.helperGet(glob);
+		const target = glob.tmp(this.type ?? glob.semantic.getTypeInfo('int'));
+		const tn = nameOf(target);
+		const call = glob.funcReg.getRawFunctionCall(got.name,
+			new Map([['__arridx', slot.name]]), false, null);
+		const instructions = new Instruction();
+		instructions.concat(setup);
+		instructions.concat(slot.instructions);
+		instructions.concat(got.instructions);
+		instructions.concat(call);
+		instructions.concat(InstructionBuilder.set(tn, '__arrret'));
+		return { name: tn, instructions };
+	}
+
+	getUsingBase(baseName, setup = []) {
+		const glob = this.glob;
+		const raw = this.rawGetUsingBase(baseName, setup);
+		if (isNamePointerType(this.type)) {
+			return new NamePointerRet(glob, raw.instructions, raw.name, this.type, true);
+		}
+		return valueClassOf(glob, this.type).create(glob,
+			raw.instructions, raw.name, this.type, true);
+	}
+
+	setUsingBase(baseName, other, setup = []) {
+		const glob = this.glob;
+		const slot = this.slotFromBase(baseName);
+		const rawValue = other.get();
+		const value = isNamePointerType(this.type)
+			? rawValue : rawValue.convertTo(this.type ?? other.type);
+		const got = this.structRef.helperSet(glob);
+		const call = glob.funcReg.getRawFunctionCall(got.name,
+			new Map([['__arridx', slot.name], ['__arrval', value.name]]), false, null);
+		const instructions = new Instruction();
+		instructions.concat(setup);
+		instructions.concat(slot.instructions);
+		instructions.concat(got.instructions);
+		instructions.concat(value.instructions);
+		instructions.concat(call);
+		if (isNamePointerType(this.type)) {
+			return new NamePointerRet(glob, instructions, value.name, this.type, false);
+		}
+		return valueClassOf(glob, this.type).create(glob,
+			instructions, value.name, this.type, false);
+	}
+
+	get() {
+		const base = this.structRef.slotBaseOperand();
+		return this.getUsingBase(base.name, base.instructions);
+	}
+
+	set(other) {
+		const base = this.structRef.slotBaseOperand();
+		return this.setUsingBase(base.name, other, base.instructions);
+	}
+}
+
+/**
+ * A multi-register flat struct element reached through an array handle.
+ *
+ * The handle helper addresses one cell by flat slot:
+ *     slot = (element + offset) * width + leaf
+ * so a member access resolves only the leaf it needs; the whole struct is
+ * materialized/copied leaf by leaf only when used as a value.
+ */
+export class ArrayHandleStructRef extends RegistryStructRet {
+	constructor(glob, array, operand, type, path = [], rootType = null, flat = null,
+		directHelper = null) {
+		super(glob, operand.instructions ?? [], array.name, type, false, null);
+		this.array = array;
+		this.operand = operand;
+		this.path = path;
+		this.rootType = rootType ?? type;
+		this.flat = flat ?? flatStructLeafLayoutOf(type);
+		/*
+		A direct access with `useFlatStructHelper` has no packed handle cell:
+		the helper entry point registers are known by name. A handle access
+		extracts them from the low bits of the packed cell instead.
+		*/
+		this.directHelper = directHelper;
+		this.setAttribute('isDynamicStruct', true);
+		this.setAttribute('isStructHandle', true);
+		this.setAttribute('disallowReplacement', true);
+	}
+
+	helperGet(glob) {
+		if (this.directHelper) {
+			return { name: this.directHelper.get, instructions: [] };
+		}
+		const got = handleGetHelperReg(glob, this.array.name);
+		return { name: got.name, instructions: [got.instruction] };
+	}
+
+	helperSet(glob) {
+		if (this.directHelper) {
+			return { name: this.directHelper.set, instructions: [] };
+		}
+		return handleSetHelperReg(glob, this.array.name);
+	}
+
+	slotBaseOperand() {
+		const glob = this.glob;
+		const array = this.array;
+		const operand = this.operand;
+		const width = this.flat?.width ?? 1;
+		const instructions = new Instruction();
+		instructions.concat(operand.instructions ?? []);
+		let elementName = operand.name;
+		const extra = [];
+		if (array.hasOffset === true) {
+			const offset = glob.tmp(null, 'handle');
+			const offsetName = nameOf(offset);
+			const index = glob.tmp(null, 'handle');
+			const indexName = nameOf(index);
+			extra.push(
+				InstructionBuilder.op('shr', offsetName, array.name,
+					String(HANDLE_OFFSET_SHIFT)),
+				InstructionBuilder.op('and', offsetName, offsetName,
+					String(HANDLE_OFFSET_MASK)),
+				InstructionBuilder.op('add', indexName, operand.name, offsetName)
+			);
+			elementName = indexName;
+		}
+		if (width > 1) {
+			const base = glob.tmp(null, 'handle');
+			const bn = nameOf(base);
+			extra.push(InstructionBuilder.op('mul', bn, elementName, String(width)));
+			elementName = bn;
+		}
+		instructions.concat(extra);
+		return { instructions, name: elementName };
+	}
+
+	leafType(leaf) {
+		return leaf.type ?? typeAtStoragePath(this.rootType, leaf.path)
+			?? this.glob.semantic.getTypeInfo('int');
+	}
+
+	member(memberName, memberType = null) {
+		const glob = this.glob;
+		const path = [...this.path, memberName];
+		const layoutType = typeAtStoragePath(this.rootType, path)
+			?? memberType ?? memberTypeOf(glob, this.type, memberName);
+		if (layoutType?.kind === 'struct') {
+			return new ArrayHandleStructRef(glob, this.array, this.operand,
+				layoutType, path, this.rootType, this.flat, this.directHelper);
+		}
+		const leafIndex = this.flat?.keyToIndex.get(path.join('\u0000'));
+		if (leafIndex === undefined) {
+			throw new InfrastructureNotImplementedExpection(
+				`handle struct member '${memberName}' has no storage leaf`);
+		}
+		const leaf = this.flat.leaves[leafIndex];
+		const leafType = this.leafType(leaf);
+		if (isHandleArrayType(leafType)) {
+			/*
+			A handle MEMBER is one cell holding another packed handle. Read the
+			cell first and let the caller index the resulting handle.
+			*/
+			const base = this.slotBaseOperand();
+			const leafRet = new ArrayHandleStructLeafRet(glob, this,
+				leafIndex, leaf.path, glob.semantic.getTypeInfo('int'));
+			const raw = leafRet.rawGetUsingBase(base.name, base.instructions);
+			return new ArrayHandleRet(glob, raw.name, leafType, 0,
+				raw.instructions, false);
+		}
+		return new ArrayHandleStructLeafRet(glob, this, leafIndex, leaf.path, leafType);
+	}
+
+	leavesUnderPath() {
+		const prefix = this.path;
+		const result = [];
+		for (const leaf of this.flat?.leaves ?? []) {
+			if (pathStartsWith(leaf.path, prefix)) result.push(leaf);
+		}
+		return result;
+	}
+
+	get() {
+		const glob = this.glob;
+		const temp = glob.generator?.getTempSymbol?.(this.type) ?? glob.tmp(this.type);
+		const base = temp.getAssemblySymbol();
+		const slotBase = this.slotBaseOperand();
+		const result = new Instruction();
+		result.concat(slotBase.instructions);
+		for (const leaf of this.leavesUnderPath()) {
+			const suffix = leaf.path.slice(this.path.length);
+			const leafRet = new ArrayHandleStructLeafRet(glob, this,
+				leaf.index, leaf.path, this.leafType(leaf));
+			const value = leafRet.getUsingBase(slotBase.name);
+			result.concat(value);
+			result.concat(InstructionBuilder.set(
+				`${base}${suffix.map(part => `.${part}`).join('')}`,
+				value.instructionReturn ?? '0'));
+		}
+		return new RegistryStructRet(glob, result.instructions, base,
+			this.type, true, temp);
+	}
+
+	set(other) {
+		const glob = this.glob;
+		const value = other.get();
+		const slotBase = this.slotBaseOperand();
+		const result = new Instruction();
+		result.concat(slotBase.instructions);
+		result.concat(value.instructions ?? value);
+		for (const leaf of this.leavesUnderPath()) {
+			const suffix = leaf.path.slice(this.path.length);
+			let source = value;
+			for (const part of suffix) {
+				if (typeof source?.member !== 'function') {
+					source = null;
+					break;
+				}
+				source = source.member(part);
+			}
+			if (!source) continue;
+			const target = new ArrayHandleStructLeafRet(glob, this,
+				leaf.index, leaf.path, this.leafType(leaf));
+			result.concat(target.setUsingBase(slotBase.name, source));
+		}
+		return new RegistryStructRet(glob, result.instructions, value.name,
+			this.type, false);
+	}
+
+	address() {
+		throw new InfrastructureNotImplementedExpection(
+			`cannot take the address of '${this.array.name}': a handle struct element has no address`);
 	}
 }
 

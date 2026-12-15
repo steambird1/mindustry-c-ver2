@@ -13,13 +13,13 @@
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **389 passed, 0 failed**（315 shape assertions, 1747 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
-| `node ..\tools\negative.mjs` | `negative/` | **197 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
+| `node ..\tools\check.mjs` | `check/` | **417 passed, 0 failed**（326 shape assertions, 1876 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\negative.mjs` | `negative/` | **216 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
 | `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
 | `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **15 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
 | `node ..\tools\layout.mjs` | `layout/` | **8 passed, 0 failed** | 编译两个程序，比对共享内存 manifest 的指纹；也可 `--check a.c b.c` |
 | `node ..\tools\parser.mjs` | 无用例目录（直接构造 `Lexer`/`Parser`） | **9 passed, 0 failed** | 语法错误后 AST 仍保留 typedef、全局变量和前后函数 |
-| `node ..\tools\runall.mjs` | 14 个目录：`suite/` `mem/` `arr/` `arr2/` `ptr2/` `stack/` `tests/` `uc/` `cases/` `exttests/` `hdr/` `t/` `big/` `u/` | **267/275**（8 个已知坏例以 KNOWN-GAP 如实上报，不算失败） | 能编译、能跑完不崩；带 `EXPECT:` 的还比对输出 |
+| `node ..\tools\runall.mjs` | 14 个目录：`suite/` `mem/` `arr/` `arr2/` `ptr2/` `stack/` `tests/` `uc/` `cases/` `exttests/` `hdr/` `t/` `big/` `u/` | **268/276**（8 个已知坏例以 KNOWN-GAP 如实上报，不算失败） | 能编译、能跑完不崩；带 `EXPECT:` 的还比对输出 |
 | `node ..\tools\cli.mjs` | 无新用例目录（复用上面的 `.c`） | **53 passed, 0 failed** | `mindc-cli.mjs` 的参数接线、退出码、输出文件与 `--json` 结构；单文件代码与直接调 `Compiler` 逐字节一致 |
 
 默认给三块 64 格内存（`bank1`、`bank1b` 为 private，`bank2` 为 shared），目标版本 154.3。
@@ -87,21 +87,21 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 
 ## 目录地图
 
-`testers/unit_tests/` 下共 **904 个 `.c`，全部有 runner**（388 + 16 + 191 + 18 + 275 + 8 + 8 = 904；最后两项是 `layout/` 和 `layout/peers/`）：
+`testers/unit_tests/` 下共 **959 个 `.c`，全部有 runner**（417 + 16 + 216 + 18 + 276 + 8 + 8 = 959；最后两项是 `layout/` 和 `layout/peers/`）：
 
 | 目录 | 文件数 | 谁来跑 |
 |---|---|---|
-| `check/` | 388 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
+| `check/` | 417 | `check.mjs`（同时驱动 `check/peers/` 的 16 个对端，见下文） |
 | `t/` | 98 | `runall.mjs`（早期按主题分的用例，`2dc683e` 起纳入） |
-| `negative/` | 191 | `negative.mjs` |
+| `negative/` | 216 | `negative.mjs` |
 | `suite/` | 50 | `runall.mjs` |
 | `mem/` | 25 | `runall.mjs` |
-| `tests/` | 25 | `runall.mjs`（另有手工的 `batch.mjs [baseline]`） |
+| `tests/` | 26 | `runall.mjs`（另有手工的 `batch.mjs [baseline]`） |
 | `uc/` | 15 | `runall.mjs` |
 | `ptr2/` | 13 | `runall.mjs` |
 | `hdr/` | 12 | `runall.mjs`（另有手工的 `hdr.mjs` / `hdrsim.mjs`） |
 | `arr2/` | 11 | `runall.mjs` |
-| `peers/` | 16 | 不是独立用例：由 `check.mjs` 代它们的属主跑 |
+| `check/peers/` | 16 | 不是独立用例：由 `check.mjs` 代它们的属主跑 |
 | `layout/` | 8 | `layout.mjs`（同时驱动 `layout/peers/` 的 8 个对端） |
 | `layout/peers/` | 8 | 不是独立用例：由 `layout.mjs` 代它们的属主跑 |
 | `big/` | 8 | `runall.mjs` |
@@ -112,13 +112,13 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 | `stack/` | 3 | `runall.mjs`（`2dc683e` 起纳入；§3.3 修复后 3 个全部通过） |
 | `arr/` | 2 | `runall.mjs` |
 
-有 runner 不等于断言密：`check/` 每个用例都比对输出，而 `runall.mjs` 那 275 个的
+有 runner 不等于断言密：`check/` 每个用例都比对输出，而 `runall.mjs` 那 276 个的
 门槛只是「能编译、跑完不崩」，runall 目录里只有 6 个文件带 `EXPECT:`（`suite/04_struct`、`mem/d1`、`ptr2/p1`、`tests/compound` 是最近补的四个）。
 
 ## check/ 的编号约定
 
-`check/` 用 `tNN_主题.c` 命名，**编号 1–373 已用满，没有空号**，下一个用例是 `t374`。
-另有 13 个不带编号的（`m1`–`m3`、`n1`–`n2`、`rw1`–`rw2`、`seq1`、`memsp2`–`memsp3`），
+`check/` 用 `tNN_主题.c` 命名，**编号 1–404 已用满，没有空号**，下一个用例是 `t405`。
+另有 10 个不带编号的（`m1`–`m3`、`n1`–`n2`、`rw1`–`rw2`、`seq1`、`memsp2`–`memsp3`），
 它们早于编号制，保留原名。
 
 `// RUNS: N` 让测试模拟器在 `end()` 后从 pc 0 重启并保留寄存器/内存（`stop()` 仍然永久停止）；t186–t189 使用这一机制验证跨运行状态。
@@ -324,6 +324,18 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 | `t373` | **`mindc.h` 在编译器模式下为空**：`#include <mindc.h>` 不声明编辑器别名、不影响内置内容名；输出 `81` |
 | `t374` | **内容类型 switch**：`block_t`/`item_t`/`liquid_t`/`unit_t` 判别值、`@thorium_reactor` 多词名、`(int)@conveyor` cast case、`default`、运行时 `lookup` id；输出 `1 2 3 0 10 11 19 20 21 29 30 31 39 1` |
 | `t375` | **内容 switch 与 `#pragma id`**：case 常量跟随覆盖后的 id（`@thorium_reactor`=75、自定义 `@my_block`=300）；输出 `75 300 1 2 0` |
+| `t393` | **§7.69 embedded flat struct 切片**：flat-slot helper `slot = element * width + leaf`、常量直接访问、经视图写回、重切片叠加偏移、嵌套 struct/位域/整体复制/非内联参数；输出 `3 2 2 6 99 4 1 99 77 99 3 4 99 77 99 40 60 22 1 2 6 9 5 7 3 8 5 6 3 99 8` |
+| `t394` | **§7.69 memory flat struct 切片**：flat struct 在 memory 走同一 cell 槽位 helper，嵌套/位域/动态起点/slice 组合；输出 `3 2 2 6 99 4 1 99 77 99 3 4 99 77 99 40 60 22 1 2 6 9 5 7 3 8 5 6 3 99 8` |
+| `t395` | **§7.69 `byname` 叶子切片**：`byname` 指针叶子作为 flat 槽位读写、整体复制携带名字叶子；输出 `7 2 8 2 8 9 8 9` |
+| `t396` | **§7.69 lookup 切片**：`slice(items,1,3)`、写回和 open handle 参数；输出 `2 20 99 2 20` |
+| `t397` | **§7.69 直接结构体访问改用 flat helper**：大数组多动态访问点只生成一个 helper（`EMIT` 钉住）；输出 `66 7 0 1` |
+| `t398` | **§7.69 单寄存器 packed lookup struct 切片**：位域 extract 与 slot 约定；输出 `2 1 6 2 2` |
+| `t399` | **§7.69 定长成员数组视图**：`o.grid[1]` 行、`o.inner[1].row`、`o.one.row`、`slice(o.grid[0],1,3)`、写回、传参、`h = o.tail`、`p->one.row` 快照（repoint 不影响旧视图）、`veccpy`/`vecalias`；输出 `3 10 12 55 3 200 202 66 8 3 2 1 2 7 2 2 21 2 101 2 88 9 3 23 31 44 23 99` |
+| `t400` | **§7.69 lookup 多维行切片**：`int row[] = grid[1]`、`slice(grid[0],1,3)` 写回、`slice(grid,2,5)`、`show(row)`；输出 `3 40 60 2 20 30 77 40 50 3 77 50 3 40` |
+| `t401` | **§7.69 句柄成员切片/绑定**：`int b[] = q.data`、`slice(q.data,1,3)`、写回、传参、`veccpy`/`vecalias` 源；输出 `4 20 11 2 20 30 99 4 11 2 99 99 77` |
+| `t402` | **§7.69 const 成员数组只读视图**：`const int b[] = o.row`、`slice(o.row,1,3)` 读取；输出 `5 3 5 2 4 6` |
+| `t403` | **§7.69 VLA 最内层扁平切片**：`slice(a,3,5)`、写回、open handle 参数；输出 `2 4 5 55 2 4` |
+| `t404` | **§7.69 非 flat memory 聚合切片**：union 数组、含内层数组成员的结构体数组、指针数组经 `__arrid`/`__arrpos` 访问；多维成员 struct 的帧大小修复；输出 `2 7 9 2 11 33 1 4 5 6 2 5 6` |
 
 设计背景见 `docs/PLAN_array_layout.md`。
 
@@ -366,6 +378,8 @@ float discriminant，以及 switch 内没有外层 loop 的 `continue`。
 `switch_content_handle_refused.c`（`content_t` 判别值）、
 `switch_case_category_refused.c`（block switch 里的 item case）和
 `switch_case_unknown_content_refused.c`（未知内容常量）。
+
+flat-slot / 成员数组视图（§7.69）新增两条 negative：`member_array_readonly_refused.c`（const 成员数组绑定、切片、传可写参数、`veccpy` 目标、`vecalias` 源全部拒绝）与 `vla_row_binding_refused.c`（VLA 行绑定因运行期 stride 明确拒绝）。
 
 `negative/` 目前没有 `KNOWN-GAP`。
 

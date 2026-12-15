@@ -20,6 +20,7 @@ import { Instruction, InstructionBuilder, InstructionReferrer, MemoryBlock, Memo
  } from "./mindcGeneratorBase.js";
 import { findRecursiveFunctions } from "./mindcBase.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
+import { chooseCellHelperPlan } from "./mindcArrayHelperCodegen.js";
 
 import { ensureMemspHelper, remoteDeviceRegOf, remoteNameRegOf, RemotePointerRet, RemoteArrayRet, RemoteStoredPointerRet, RemoteStructRet, RemoteNamePointerRet, PackedStructRet, LookupArrayRet, NameStructPointerRet, NameStructDerefRet,
 	RemoteStructPointerRet,
@@ -6559,24 +6560,39 @@ export class CodeGenerator extends ASTVisitor {
 			pointerIndex = leftIsArray ? right : left;
 		}
 		const indices = [];
-		while (cursor?.type === 'MemberExpression') {
-			if (cursor.getAttribute?.('computed') !== true) return null;
+		while (cursor?.type === 'MemberExpression'
+			&& cursor.getAttribute?.('computed') === true) {
 			indices.unshift(cursor.children?.[1] ?? null);
 			cursor = cursor.children?.[0] ?? null;
 		}
-		if (cursor?.type !== 'Identifier') return null;
+		/*
+		The storage root is either a NAME or a fixed-size array MEMBER. A
+		member view carries the enclosing object's address already, so the
+		rest of the slice machinery (offset, length, helper) is identical.
+		*/
 		const root = cursor;
-		const rootSymbol = this.currentScope?.lookup?.(root.name)
-			?? this.semantic?.globalScope?.lookup?.(root.name) ?? null;
-		const rootType = rootSymbol?.myType?.() ?? null;
-		if (!rootSymbol || rootType?.kind !== 'array') return null;
+		let rootSymbol = null;
+		let rootType = null;
+		let memberView = null;
+		if (root?.type === 'Identifier') {
+			rootSymbol = this.currentScope?.lookup?.(root.name)
+				?? this.semantic?.globalScope?.lookup?.(root.name) ?? null;
+			rootType = rootSymbol?.myType?.() ?? null;
+			if (!rootSymbol || rootType?.kind !== 'array') return null;
+		} else {
+			memberView = this.memberArrayViewOf(root);
+			if (!memberView) return null;
+			rootType = memberView.type ?? root.dataType ?? null;
+			if (!rootType || rootType.kind !== 'array') return null;
+		}
 		/*
 		A register layout has no block / position pair for the helper to name,
 		but it does have an INDEX -> element description (`select`, or lookup),
 		which is exactly what a handle is. The slice offset is added to the
 		index at the call site, so `e[i]` works for an embedded array too.
 		*/
-		const traditionalRoot = this.arrayStyleFor(rootSymbol)?.type === 'traditional';
+		const traditionalRoot = !memberView
+			&& this.arrayStyleFor(rootSymbol)?.type === 'traditional';
 		const dims = this.semantic?.arrayDimensionsOf?.(rootType) ?? [];
 		if (dims.length === 0
 			|| dims.some(value => !(Number(value) > 0) || !Number.isFinite(Number(value)))) {
@@ -6653,7 +6669,9 @@ export class CodeGenerator extends ASTVisitor {
 		}
 
 		let rootView;
-		if (traditionalRoot) {
+		if (memberView) {
+			rootView = memberView;
+		} else if (traditionalRoot) {
 			const rootValue = ExportRet(glob, this.visit(root), rootType);
 			if (!(rootValue instanceof PointerRet)) return null;
 			const flatType = this.flatArrayViewTypeOf(rootType) ?? rootType;
@@ -6706,20 +6724,25 @@ export class CodeGenerator extends ASTVisitor {
 			return null;
 		}
 		const source = info.source;
+		const memberRoot = info.memberArray ?? null;
 		if (!info.isHandle) {
-			const rootView = (this.arrayStyleFor(source)?.type === 'traditional')
-				? (() => {
-					const value = ExportRet(glob, this.visit(args[0]),
-						source.myType?.());
-					if (!(value instanceof PointerRet)) return null;
-					const length = this.arrayLengthOf(source);
-					const type = this.flatArrayViewTypeOf(source.myType?.())
-						?? source.myType?.();
-					return new TraditionalArrayRet(glob, value, type, length);
-				})()
-				: this.arrayViewOf(source);
+			const rootView = memberRoot
+				? this.memberArrayViewOf(memberRoot)
+				: (this.arrayStyleFor(source)?.type === 'traditional')
+					? (() => {
+						const value = ExportRet(glob, this.visit(args[0]),
+							source.myType?.());
+						if (!(value instanceof PointerRet)) return null;
+						const length = this.arrayLengthOf(source);
+						const type = this.flatArrayViewTypeOf(source.myType?.())
+							?? source.myType?.();
+						return new TraditionalArrayRet(glob, value, type, length);
+					})()
+					: this.arrayViewOf(source);
 			if (!rootView) return null;
-			const total = this.arrayLengthOf(source);
+			const total = memberRoot
+				? arrayLengthOfType(memberRoot.dataType ?? memberRoot.memberInfo?.type)
+				: this.arrayLengthOf(source);
 			let length;
 			if (end !== null) {
 				if (typeof start === 'number' && typeof end === 'number') {
@@ -6741,18 +6764,22 @@ export class CodeGenerator extends ASTVisitor {
 			return { kind: 'array', rootSymbol: source, rootView, offset: start, length, setup };
 		}
 		/*
-		Resolve the source from the symbol semantic analysis recorded: a
-		PARAMETER may not be visible in the generator's current scope while an
-		initializer is generated.
+		Resolve the source expression itself: a PARAMETER may not be visible in
+		the generator's current scope while an initializer is generated, and
+		`arrayViewForArgument` also packs a nested slice (its offset included)
+		that `arrayViewOf` would drop.
 		*/
-		const view = this.arrayViewOf(source) ?? this.arrayViewForArgument(args[0]);
+		const view = this.arrayViewForArgument(args[0])
+			?? (source ? this.arrayViewOf(source) : null);
 		if (!(view instanceof ArrayHandleRet)) {
 			/*
 			A handle symbol that the generator resolved to an ordinary array
 			view can still be sliced; only the packed form needs re-slicing.
 			*/
 			if (view instanceof ArrayRet) {
-				const total = Number(view.length) || this.arrayLengthOf(source);
+				const total = Number(view.length)
+					|| arrayLengthOfType(args[0]?.dataType)
+					|| this.arrayLengthOf(source);
 				let length;
 				if (end !== null) {
 					if (typeof start === 'number' && typeof end === 'number') {
@@ -6988,7 +7015,8 @@ export class CodeGenerator extends ASTVisitor {
 					argSym?.myType?.() ?? rightNode.dataType)
 					?? argSym?.myType?.() ?? rightNode.dataType;
 				array = new TraditionalArrayRet(glob, value, flatType,
-					this.arrayLengthOf(argSym) || 0);
+					arrayLengthOfType(argSym?.myType?.() ?? rightNode.dataType)
+					|| this.arrayLengthOf(argSym) || 0);
 			} else if (value instanceof ArrayHandleRet) {
 				/*
 				`h = q.data;` -- the right side is already a packed handle
@@ -7240,6 +7268,33 @@ export class CodeGenerator extends ASTVisitor {
 	 * @param {ASTNode?} node
 	 * @returns {import('./mindcInfrastructure.js').ArrayRet?}
 	 */
+	/**
+	 * A fixed-size array MEMBER (`s.a`, `s.inner.a`, `p->a`) as a memory
+	 * view.
+	 *
+	 * The member has no symbol of its own: its storage is the enclosing
+	 * object's address plus the member offset. Building the view here is what
+	 * lets a handle snapshot that address, so the member can be bound, sliced
+	 * and passed exactly like a named array.
+	 *
+	 * @param {ASTNode?} node
+	 * @returns {TraditionalArrayRet?}
+	 */
+	memberArrayViewOf(node) {
+		if (!node || node.type !== 'MemberExpression') return null;
+		if (node.getAttribute?.('computed') === true) return null;
+		const member = node.memberInfo ?? null;
+		if (!member || member.isHandleMember === true) return null;
+		const type = node.dataType ?? member.type ?? null;
+		if (!type || type.kind !== 'array') return null;
+		const total = arrayLengthOfType(type);
+		if (!(total > 0)) return null;
+		const value = ExportRet(this.glob, this.visit(node), type);
+		if (!(value instanceof PointerRet)) return null;
+		const flatType = this.flatArrayViewTypeOf(type) ?? type;
+		return new TraditionalArrayRet(this.glob, value, flatType, total);
+	}
+
 	arrayViewForArgument(node) {
 		if (!node) return null;
 		/*
@@ -8423,12 +8478,43 @@ export class CodeGenerator extends ASTVisitor {
 		once as a helper and call it. A CONSTANT subscript needs no chain at
 		all, so those do not count.
 		*/
-		if (style?.type === 'embedded' && style?.implement === 'divided' && length >= 4) {
+		if (style?.type === 'embedded' && style?.implement === 'divided') {
 			const sites = this.countDynamicSubscripts(symbol.name);
-			const perSite = length;			// inline: a `set` plus `n - 1` selects
-			const helperCost = 5;			// set index, call, restore the stack
-			if (sites >= 2 && sites * perSite > sites * helperCost + (length - 1)) {
-				ret.useAccessHelper = true;
+			const elementType = this.semantic?.innermostArrayElementOf?.(symbol.myType?.() ?? null) ?? null;
+			const elementLayout = elementType ? registerElementLayoutOf(elementType) : null;
+			const elementWidth = elementLayout?.kind === 'struct'
+				? Math.max(1, elementLayout.components ?? 1) : 1;
+			if (elementWidth > 1) {
+				/*
+				A flat struct element is W leaf registers. The existing inline
+				path emits one N-wide select chain per accessed leaf; above the
+				call-overhead break-even it is shorter to keep the flat-slot
+				helper body once and call it from the access sites. Constant
+				subscripts stay direct and are not counted.
+				*/
+				if (sites > 0 && length >= 2) {
+					const objective = this.compiler?.extraConfig
+						?.getAttribute?.('optimizeOption')?.arrayHelperMode ?? 'balanced';
+					const getPlan = chooseCellHelperPlan({
+						kind: 'get', length, width: elementWidth, dynamic: false,
+						objective, instructionBudget: this.instructionBudget()
+					});
+					const setPlan = chooseCellHelperPlan({
+						kind: 'set', length, width: elementWidth, dynamic: false,
+						objective, instructionBudget: this.instructionBudget()
+					});
+					const helperBodyCost = getPlan.estimate + setPlan.estimate;
+					const callCost = 8; // slot arithmetic + call/return
+					if (sites * Math.max(0, length - callCost) > helperBodyCost) {
+						ret.useFlatStructHelper = true;
+					}
+				}
+			} else if (length >= 4) {
+				const perSite = length;			// inline: a `set` plus `n - 1` selects
+				const helperCost = 5;			// set index, call, restore the stack
+				if (sites >= 2 && sites * perSite > sites * helperCost + (length - 1)) {
+					ret.useAccessHelper = true;
+				}
 			}
 		}
 		return ret;
@@ -8817,6 +8903,13 @@ export class CodeGenerator extends ASTVisitor {
 				if (registerElementLayoutOf(node.dataType)?.kind === 'struct'
 					&& element.getAttribute?.('isPackedStruct') !== true
 					&& element.getAttribute?.('isPackedStructSlot') !== true) {
+					/*
+					A handle element is already a structured reference; calling
+					get() on it would materialize the whole struct into a
+					temporary and make a following `.member` write land there
+					instead of in the array.
+					*/
+					if (element instanceof StructRefRet) return element;
 					return element.get();
 				}
 				return element;
@@ -9381,10 +9474,18 @@ export class CodeGenerator extends ASTVisitor {
 		const handleMemberArgument = argNode?.type === 'MemberExpression'
 			&& argNode.memberInfo?.isHandleMember === true
 			&& !!slotType && slotType.kind === 'array';
+		/*
+		A FIXED-SIZE array member (`f(s.a)`) has no SymbolEntry either: its
+		storage lives inside the enclosing object. It travels as the same
+		runtime handle view the binding uses, built from the member address.
+		*/
+		const memberArrayArgument = !handleMemberArgument
+			&& !!slotType && slotType.kind === 'array'
+			&& !!this.semantic?.fixedArrayMemberOf?.(argNode);
 		const argIsArray = (!!argSymbol && argSymbol.myType?.()?.kind === 'array')
 			|| (slice !== null && !!slotType && slotType.kind === 'array')
 			|| (conditionalHandle && !!slotType && slotType.kind === 'array')
-			|| handleMemberArgument;
+			|| handleMemberArgument || memberArrayArgument;
 		/*
 		How an array travels is decided by the SLOT it goes into, not by the call
 		site -- an indirect call has no call-site information at all, since the
@@ -9491,6 +9592,12 @@ export class CodeGenerator extends ASTVisitor {
 				*/
 				array = (rawValue instanceof ArrayHandleRet)
 					? rawValue : this.arrayViewForArgument(argNode);
+			} else if (memberArrayArgument) {
+				/*
+				Build the view from the member's snapshot address; the helper
+				bakes that address into its frame, exactly like a binding.
+				*/
+				array = this.arrayViewForArgument(argNode);
 			} else if (this.arrayStyleFor(argSymbol)?.type !== 'traditional') {
 				array = this.arrayViewOf(argSymbol);
 			}
@@ -9519,17 +9626,6 @@ export class CodeGenerator extends ASTVisitor {
 
 			const handle = array ? ensureArrayHandle(glob, array) : null;
 			if (!handle) {
-				const elementType = argSymbol
-					? this.semantic?.innermostArrayElementOf?.(argSymbol.myType?.() ?? null) : null;
-				const elementLayout = elementType ? registerElementLayoutOf(elementType) : null;
-				if (elementLayout?.kind === 'struct') {
-					this.addError(
-						`A multi-register register array cannot travel as a handle: `
-						+ `'${argSymbol?.name ?? argNode?.name ?? 'array'}'. Use a memory-backed `
-						+ `array, a constant-index access, or let the call be inlined`,
-						argNode?.location ?? null);
-					return new MemoryRefRet(glob, [], 'null', slotType ?? null, true);
-				}
 				throw new InternalGenerationFailure(
 					`Array '${argNode.name}' cannot be handed to a function: `
 					+ `it has no representation that travels as a value`, argNode.location);

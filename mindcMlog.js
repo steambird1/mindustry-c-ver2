@@ -98,15 +98,20 @@ function isBarrier(node, protectedNodes) {
  * the group they live in. Flattening records each target's old absolute line
  * so the offsets can be rewritten after instructions are removed.
  *
+ * Subtree groups marked `mlogProtected` are still flattened for line-number
+ * accounting, but every instruction under them is collected in
+ * `intrinsicProtected` so the peephole passes treat it as immutable.
+ *
  * @param {Instruction} root
- * @returns {{leaves: any[], lineLeaves: any[], numeric: {leaf: any, index: number, targetOld: number}[]}}
+ * @returns {{leaves: any[], lineLeaves: any[], numeric: {leaf: any, index: number, targetOld: number}[], intrinsicProtected: Set<any>}}
  */
 function flatten(root) {
 	const leaves = [];
 	const lineLeaves = [];
 	const numeric = [];
+	const intrinsicProtected = new Set();
 	let nextLine = 0;
-	const visit = (node, base) => {
+	const visit = (node, base, inheritedProtected = false) => {
 		if (!node) return;
 		if (node.isInstructionReferrer) { leaves.push(node); return; }
 		if (!node.isInstructionGroup) {
@@ -119,15 +124,30 @@ function flatten(root) {
 			node.__mlogPos = lineLeaves.length;
 			lineLeaves.push(node);
 			leaves.push(node);
+			if (inheritedProtected || node.getAttribute?.('mlogProtected') === true) {
+				intrinsicProtected.add(node);
+				/*
+				Keep the marker on the leaf itself: optimizeMlog returns a flat
+				tree, so a later pass must still see that this instruction is
+				part of a protected layout.
+				*/
+				node.setAttribute?.('mlogProtected', true);
+			}
 			nextLine++;
 			return;
 		}
-		if (node.getAttribute?.('noLineCount')) { leaves.push(node); return; }
+		const protectedGroup = inheritedProtected
+			|| node.getAttribute?.('mlogProtected') === true;
+		if (node.getAttribute?.('noLineCount')) {
+			leaves.push(node);
+			if (protectedGroup) intrinsicProtected.add(node);
+			return;
+		}
 		const groupBase = nextLine;
-		for (const child of node.instructions ?? []) visit(child, groupBase);
+		for (const child of node.instructions ?? []) visit(child, groupBase, protectedGroup);
 	};
 	visit(root, 0);
-	return { leaves, lineLeaves, numeric };
+	return { leaves, lineLeaves, numeric, intrinsicProtected };
 }
 
 /**
@@ -140,7 +160,7 @@ function flatten(root) {
  * @param {any[]} lineLeaves
  * @returns {Set<any>}
  */
-function collectProtected(leaves, numeric, lineLeaves) {
+function collectProtected(leaves, numeric, lineLeaves, intrinsicProtected = null) {
 	const protectedNodes = new Set();
 	for (const node of leaves) {
 		if (node?.isInstructionReferrer && node.towards) protectedNodes.add(node.towards);
@@ -149,6 +169,13 @@ function collectProtected(leaves, numeric, lineLeaves) {
 		const target = lineLeaves[reference.targetOld];
 		if (target) protectedNodes.add(target);
 	}
+	/*
+	A whole subtree marked `mlogProtected` is immutable: computed handler
+	addresses and jump tables depend on its exact instruction layout. It is
+	still included in lineLeaves above so later numeric referrers are remapped
+	around it.
+	*/
+	for (const node of intrinsicProtected ?? []) protectedNodes.add(node);
 	return protectedNodes;
 }
 
@@ -469,8 +496,8 @@ function eliminateDeadTemps(leaves, protectedNodes, reads) {
  */
 export function optimizeMlog(root) {
 	if (!root || !root.isInstructionGroup) return root;
-	const { leaves, lineLeaves, numeric } = flatten(root);
-	const protectedNodes = collectProtected(leaves, numeric, lineLeaves);
+	const { leaves, lineLeaves, numeric, intrinsicProtected } = flatten(root);
+	const protectedNodes = collectProtected(leaves, numeric, lineLeaves, intrinsicProtected);
 
 	/*
 	A sequence is optimised only while it stays inside one barrier-free run.

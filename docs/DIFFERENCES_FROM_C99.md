@@ -364,7 +364,7 @@ int table[4] = array("embedded_lookup_item", noinit);
 
 具体布局也可能因为“内存不够/指令预算”回退或换用别的实现；`#pragma optimize(array)` 打开自动布局选择，显式 `array()` 请求优先。
 - `embedded_divided` 支持单 cell 元素、`byname` 指针元素和由单寄存器叶子（单 cell、`byname` 指针、位域 storage cell、嵌套 registry struct）组成的 flat struct 元素。struct 元素按 `<array>_<i>.<leaf>` 命名；位域字段共享 `<array>_<i>.__bitsN`，`byname` 成员是 `<array>_<i>.p`。
-- `embedded_lookup` 支持单 cell 元素和**单寄存器 packed struct**（`registerElementLayoutOf(...).components === 1`，例如 9 个 5-bit 位域共 45 bit）。元素本身就是 content 名字寄存器，成员位域直接在它上面 extract。`encoded` 仍只支持单 cell。普通指针（block/pos）、union、含数组或需要 memory 的 struct 元素使用 memory 布局；多寄存器 struct 使用 `embedded_divided`，显式 lookup 会拒绝。多寄存器 struct 元素支持常量/动态下标；但作为非内联 open handle 传递暂不支持。
+- `embedded_lookup` 支持单 cell 元素和**单寄存器 packed struct**（`registerElementLayoutOf(...).components === 1`，例如 9 个 5-bit 位域共 45 bit）。元素本身就是 content 名字寄存器，成员位域直接在它上面 extract。`encoded` 仍只支持单 cell。普通指针（block/pos）、union、含数组或需要 memory 的 struct 元素使用 memory 布局；多寄存器 struct 使用 `embedded_divided`，显式 lookup 会拒绝。多寄存器 flat struct 元素支持常量/动态下标、slice、非内联 open handle 传递和逐 cell 的槽位 helper（`slot = element * width + leaf`）。
 - lookup 数组的 handle helper 使用 `lookup` + `sensor` + `read/write`，不会展开 select 名字链；本地和 remote lookup 都适用。
 - memory 布局的 struct 数组初始化按成员布局写入：位域成员打包进共享存储 cell，`byname` 指针成员只写目标名字，省略成员补零；标量成员外多余的 `{}` 会被展开。
 - `content_t` 元素是**句柄**，不是数字：memory 单元和 encoded 表都只能保存数值影子，因此不能放 `content_t`。没有显式 `array(...)` 时，`content_t` 数组自动使用 `embedded_divided`；显式 `traditional`/`encoded`、以及 `volatile`/`shared` 强制 memory 的声明会被拒绝。初始化列表在 embedded 数组中保留句柄本身。
@@ -383,14 +383,15 @@ a = mem;          // 绑定；之后 a[2] 访问 mem[2]
 - 句柄是一个**一维 span**：长度字段 16 bit（最多 65535 个元素），get/set 行号和切片起点各 12 bit。多维数组展平后才能作为句柄传递；超过长度上限时应改用 memory 指针。
 - 切片是**元素序列的视图**，不是地址：`g[i]` 去掉一维并把剩余维度展平；`slice(x, 起点[, 终点])` 取显式的 `[起点, 终点)` 区间（终点省略即到结尾）；`&a[i]` / `a + i` 是 memory 数组的地址写法，等价于从该元素到数组末尾的视图。handle 复用根数组的 helper，起点偏移打包在句柄里，所以复制和重新绑定都保持原来的起点，`slice(h, i)` 还能在已有偏移上继续叠加。
 - `embedded` 数组也有切片：`e[i]`（多维克）和 `slice(e, s, e)` 都可用，因为 helper 本来就是“下标 → 元素”的描述。但 `&e[i]` / `e + i` 是地址运算，embedded 没有地址，会被拒绝并提示改用 `slice`。
-- 切片根必须“可读且有长度”：remote 数组不行（helper 行号是本处理器的），`lookup` 常量表也不行（下标是内容 id，不是位置）；元素占多个寄存器的数组同样不行。`encoded` 常量表可以切片（元素 `i` 就是第 `i` 个值，helper 本来就是 `select` 链），但视图只读；`&table[i]` / `table + i` 仍被拒绝（常量表没有地址）。起点上限 4095 个元素（常量在编译期检查，运行时检查）。
+- 切片根必须“可读且有长度”：remote 数组不行（helper 行号是本处理器的）。`lookup` 表可以切片（本地 lookup 布局把第 i 个元素放在 content id i，偏移直接加到 content id 上）；`encoded` 常量表可以切片（元素 `i` 就是第 `i` 个值，helper 本来就是 `select` 链），但视图只读；`&table[i]` / `table + i` 仍被拒绝（常量表没有地址）。flat 结构体数组（`embedded_divided`、memory 或单寄存器 packed lookup）也可以切片：每个元素占 `width` 个 cell 槽位，helper 始终是宽度 1 的原语，按 `slot = element * width + leaf` 访问；直接访问仍保留常量下标折叠和 inline select 路径，slice/handle 路径使用统一 flat-slot helper。起点上限 4095 个元素（常量在编译期检查，运行时检查）。
 - 视图可以直接用：`lenof(slice(...))`、`sizeof(slice(...))`、`slice(a,1,4)[i]`。绑定到 `int b[]` 保留长度；绑定到**具体长度**的数组（`int b[3] = ...`）会被拒绝——它有自己的存储，复制元素请用 `veccpy(b, slice(...))`。
 - 使用前必须绑定；未绑定使用是编译错误。
 - 可以重新绑定；`a = b;` 把句柄复制过去（当两边都是句柄时），不是复制元素。
 - **数组到数组的赋值**（两边都是真实数组存储）是逐元素复制，等价于 `veccpy`；不是 C 的“数组退化为指针”。
 - `vecalias(&a, b)` 是 `a = b;` 的绑定形式；`veccpy(a, b)` 是显式逐元素复制。
 - 句柄不能跨处理器直接传递（它打包的 helper 行号是本处理器的），`a = @this;` 会被拒绝。
-- 结构体也可以有句柄成员：`struct Q { int data[]; int n; };` 的 `data` 是 1 个 cell 的句柄，内存结构和寄存器结构都支持。成员必须在对象存在后绑定（`q.data = mem;`），之后 `q.data[i]`、`lenof(q.data)`、传给开放维度参数（`int s[]`）和条件绑定都可用；`&q.data`、`vecalias(&q.data, ...)`、`slice(q.data, ...)`、初始化列表以及 union/remote/shared/const 句柄成员暂不支持。
+- 结构体也可以有句柄成员：`struct Q { int data[]; int n; };` 的 `data` 是 1 个 cell 的句柄，内存结构和寄存器结构都支持。成员必须在对象存在后绑定（`q.data = mem;`），之后 `q.data[i]`、`lenof(q.data)`、传给开放维度参数（`int s[]`）和条件绑定都可用；句柄成员本身也可以作为数组值/切片源：`int b[] = q.data;`、`slice(q.data, 1, 3)`、作为 `veccpy` 源和 `vecalias` 源都直接复用其打包单元。`&q.data`、以 `q.data` 作为 `vecalias`/`veccpy` 目标、初始化列表以及 union/remote/shared/const 句柄成员仍不支持。
+- 结构体的**定长成员数组**是连续存储，同样可以作为数组元素序列：`int b[] = s.a;`、`slice(s.a, 1, 3)`、嵌套成员 `o.inner[1].row`、多维成员行 `o.grid[1]` 都以 runtime handle 表示，绑定时快照成员地址；写回、传参、重新绑定、`veccpy`/`vecalias` 都可用。`p->a` 也在绑定时快照指针所指地址，之后修改 `p` 不会改变已有视图。`const struct` 的成员数组只能绑定为 `const` 句柄或只读切片，写操作被拒绝。VLA 的整行视图（`int a[n][3]; int row[] = a[i];`）因运行期 stride 无法打包而明确拒绝；对 VLA 最内层连续元素做 `slice(a, ...)` 仍可用。
 
 ### 7.4 数组参数
 

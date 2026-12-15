@@ -119,7 +119,8 @@ open. What remains is the known gaps recorded in §6 and `testers/INFO.md`.
 | unified byname name packets (§7.58) | **partial**; register structs (flat or nested, including device/string_t), ordinary/shared pointer members and `byname` pointer members use name packets, arrays still rejected | §7.58 |
 | C99 VLA (§7.59) | **partial**; parameter and recursive function-scope VLAs, `[*]` prototype parameters, function-scope VLA typedefs, multidimensional runtime strides, runtime stack allocation, runtime `sizeof`/`lenof`; block/loop VLAs and inner `[*]` remain out of scope | §7.59 |
 | slice views (§7.60) | **done**; `g[i]` for memory, embedded and encoded, `slice(x,start[,end])` intrinsic, handle reslicing, direct subscripts, read-only propagation; `&a[i]`/`a+i` remain memory-only; tests t298/t299 and t327–t329 + negatives | §7.60, §7.66 |
-| open-dimension array struct members (§7.3) | **done**; `struct S { int data[]; }` is a 1-cell handle in both register and memory structs, bound by `q.data = arr;`; `q.data[i]`, `lenof(q.data)`, open-dimension parameter passing, conditional binding and multidim flattening work; multi-cell elements (structs/unions, inner rows, block/position pointers) are reached by address, so `q.s[i]` supports members, whole-element copy and pointer elements; a pointer member (`tmpS *s`) no longer folds constant subscripts into the enclosing struct, including `o.p->arr[i]`; `&q.data`/`vecalias(&q.data,…)`/`slice(q.data,…)`/initializer lists/union/remote/shared/const/`auto` are refused; tests t381/t382, t385–t389 + negatives | §7.3 |
+| open-dimension array struct members (§7.3) | **done**; `struct S { int data[]; }` is a 1-cell handle in both register and memory structs, bound by `q.data = arr;`; `q.data[i]`, `lenof(q.data)`, open-dimension parameter passing, conditional binding and multidim flattening work; multi-cell elements (structs/unions, inner rows, block/position pointers) are reached by address, so `q.s[i]` supports members, whole-element copy and pointer elements; a pointer member (`tmpS *s`) no longer folds constant subscripts into the enclosing struct, including `o.p->arr[i]`; `slice(q.data,…)`, `int b[] = q.data;`, `veccpy`/`vecalias` sources from `q.data` work (t401); `&q.data`/`vecalias(&q.data,…)` as destination/initializer lists/union/remote/shared/const/`auto` are refused; tests t381/t382, t385–t389, t401 + negatives | §7.3 |
+| flat-slot cell helpers + struct/lookup slices | **done**; `mindcArrayHelperCodegen.js` builds protected width-1 cell helpers (`flat-select`, leaf/element chains, slot tree, computed handlers); `ensureArrayHandle` selects a plan per array/direction and uses self-returning protected bodies; flat register structs and memory flat structs use slot=`element*width+leaf` with lazy leaf refs, lookup tables are slice roots (including multidim rows), and large direct divided struct accesses switch to the flat helper by cost model; fixed member arrays (`s.a`, `o.grid[1]`, `p->a`) and handle members (`q.data`) are bindable/sliceable runtime handles; tests t393–t404, `testers/tools/arrayHelperCodegen.mjs` and negative diagnostics | §7.69 |
 | `m = remote(@this, r)` (§6) | **done** �?`be3aeb8`, `negative/remote_as_value_refused.c`; `remote()` is a binding form and is refused as a value | §7.3, §6 |
 | §4 harness debt | **closed** — `2dc683e` fixed the roots; §4.4's note was stale | §4 |
 
@@ -1928,9 +1929,9 @@ called `f` even when `a` was false.
   those selected names.
 - Constant subscripts keep the direct `<array>_<index>.<member>` path, so
   they remain the cheapest form.
-- Open-handle travel for these arrays is still not implemented: a handle
-  helper returns one register, while a struct element spans several. Use a
-  memory-backed array or allow the call to inline.
+- Open-handle travel for these arrays is implemented through the flat-slot
+  cell helper: `slot = element * width + leaf`, with lazy per-leaf access on
+  the handle fallback (see the array-helper integration section).
 - Case: t240 (dynamic read/write/copy and nested struct access).
 
 ### 7.40 Complex struct members in array initializers
@@ -2075,6 +2076,10 @@ called `f` even when `a` was false.
   @name`, then `read`/`write <device> __arrname`. This is O(1) per access and
   works for local and remote lookup arrays. Helper keys include category and
   device so different devices do not share the wrong helper.
+- Later flat-slot integration made lookup tables valid slice roots too: the
+  lookup layout stores element `i` at content id `i`, so the slice offset is
+  added to `__arridx` before the lookup. `slice_of_lookup.c` moved from
+  negative to positive coverage (t396/t398).
 - Cases: t252 (lookup handle uses lookup/sensor; no select chain), t253
   (packed lookup struct, dynamic bitfield access), t254 (remote lookup packed
   struct), nomem n15 (automatic packed lookup without memory), nomem n16
@@ -2780,7 +2785,7 @@ template.
   `vecalias`, direct subscript, alias-root write), t299 (`embedded` rows and
   ranges, writes through the view, a row at a runtime index, argument and
   conditional), nomem n17 (embedded views without a memory block), and §7.66
-  for `encoded` tables. Negatives: `slice_of_remote`, `slice_of_lookup`,
+  for `encoded` tables. Negatives: `slice_of_remote`,
   `slice_pointer_source`, `slice_bad_bounds`, `slice_into_pointer_param`,
   `slice_into_concrete_array`, `embedded_address_refused`,
   `embedded_pointer_arith_refused`.
@@ -3005,8 +3010,7 @@ is now "readable + known length", and writeability is a separate question.
   (`VERSION: 149`; the cost model and the optimizer's local-array path both
   stop emitting a string read). Negatives:
   `encoded_needs_v150`, `encoded_element_write`, `encoded_element_write_dynamic`,
-  `encoded_address_refused`, `encoded_slice_write`, `encoded_veccpy_target`,
-  `slice_of_lookup` (the encoded/lookup distinction).
+  `encoded_address_refused`, `encoded_slice_write`, `encoded_veccpy_target`.
   `negative/slice_of_encoded.c` is gone: its fact is now a positive.
 - Full runners after this change: check 342, negative 136, nomem 18.
 
@@ -3212,3 +3216,60 @@ underscored names, cast case, runtime numeric id) and
 `content_compare_category_refused.c`,
 `switch_content_handle_refused.c`, `switch_case_category_refused.c` and
 `switch_case_unknown_content_refused.c`.
+
+### 7.69 Flat-slot array helpers and struct/lookup slices
+
+- `mindcArrayHelperCodegen.js` generates width-1 cell helper bodies from a
+  register-name list: `__arridx` is the flat slot `element * width + leaf`,
+  `__arrret` is the get result and `__arrval` the set value. Variants are
+  `flat-select`, `leaf-chains` and `element-chains` (linear/binary/computed
+  dispatch), `slot-tree`, and `computed-handlers`; dynamic names (a register
+  holding the target name) are supported. Helpers are self-returning and carry
+  `mlogProtected`, which `mindcMlog` keeps intact across optimization.
+- `FunctionRegisterer.addFunction` accepts a self-returning body, so complete
+  helper bodies are not given a second return instruction. `ensureArrayHandle`
+  chooses a `get` and `set` plan per array through `chooseCellHelperPlan`
+  (length/width/dynamic/objective/budget) and caches the helper by its existing
+  key; `ensureArrayAccessHelper` uses the same builder.
+- A register-layout flat struct element occupies `width = components` slots:
+  divided arrays name them `<array>_<i>.<leaf>`, memory arrays use the same
+  cell offsets, and lookup uses consecutive content ids. The handle helper
+  stays a cell primitive; `ArrayHandleStructRef` resolves member accesses
+  lazily to one leaf slot, while whole-struct operations copy leaf by leaf.
+  Nested structs, bitfield storage cells and `byname` leaves share the leaf
+  order from `flatStructLeafLayoutOf`.
+- Slice views now accept lookup tables, divided flat structs and memory flat
+  structs (and packed single-register lookup structs); handle offset remains
+  an element offset and is converted to a slot at the access point. Direct
+  divided access keeps constant-index folding and the existing inline select
+  path for small arrays, while `useFlatStructHelper` (from the generator cost
+  model) switches large arrays with many dynamic accesses to the shared flat
+  helper. `ArrayHandleStructRef` is returned directly by the generator for a
+  handle element, avoiding materializing a temporary before `.member`.
+- Lookup multidimensional rows are viewable too: `sliceOfArrayExpression` now
+  accepts `embedded_lookup*`, so `int row[] = grid[1]` and
+  `slice(grid[0], 1, 3)` work with the content-id slot offset.
+- Any array element sequence now reaches the same handle path: a fixed-size
+  member array (`s.a`, nested `o.inner[1].row`, `o.grid[1]`, `p->a`) binds as a
+  runtime handle whose helper anchors on a snapshot of the member address; a
+  handle member (`q.data`) binds/slices/veccpy-sources/vecalias-sources by
+  reusing its packed cell. `const` owning objects keep the view read-only.
+  `p->a` snapshots the pointer value at bind time rather than capturing the
+  pointer variable, so rebinding `p` cannot retarget an old view.
+- Non-flat memory aggregate slices (union arrays, structs with inner array
+  members, pointer arrays) use the memory handle's `__arrid` / `__arrpos`
+  address path. Constant subscripts on runtime handles no longer fold into
+  `h_block` / `h_pos` (those registers do not exist for a packed handle),
+  fixing `h[1].member` for non-flat aggregates. `calculateTypeSize` multiplies
+  every dimension of a member array instead of coercing `arraySize` to a
+  string, so multidimensional struct members no longer produce a NaN frame
+  size that silently dropped `___stackframe_forward`.
+- VLA handling is explicit: `slice(vla, i, j)` works over the contiguous
+  innermost element sequence, while binding a handle to a VLA row
+  (`int row[] = a[i];`) is refused with a diagnostic about the runtime stride.
+- Tests: `testers/tools/arrayHelperCodegen.mjs` (43 codegen/simulator/plan/
+  protection tests), `check/t393`–`t404` (embedded/memory/byname/lookup slices,
+  large direct-helper selection, member-array views, lookup row slices, handle
+  member slices, const member view, VLA flat slice, non-flat aggregate slices),
+  and negatives `member_array_readonly_refused.c` and
+  `vla_row_binding_refused.c`.

@@ -136,9 +136,21 @@ Rules:
   length for `lenof`; a **concrete** array (`int b[3] = slice(...)`) is refused —
   it has storage of its own, so use `veccpy(b, slice(...))` to copy the elements.
 - The root must be readable through a helper and have a length. A remote array
-  is refused (helper line numbers are local), and so is a `lookup` table (its
-  subscript is a content id, not a position) and arrays whose elements occupy
-  several registers (a handle reaches one cell at a time).
+  is refused (helper line numbers are local). `lookup` tables and
+  multi-register flat structs are viewable: the handle helper is always a
+  width-1 cell primitive, and an element's storage is addressed by the flat
+  slot `element * width + leaf` (lookup uses the content id as its slot).
+  Non-flat memory aggregates (unions, structs with inner array members, pointer
+  arrays) use the helper's element-address path instead.
+- A **fixed-size array member** (`s.a`, `o.inner[1].row`, `o.grid[1]`,
+  `p->a`) is an element sequence too: bind it with `int b[] = s.a;` or slice it
+  with `slice(s.a, 1, 3)`. The member's address is snapshotted when the handle
+  is bound; writes through the handle reach the enclosing object, and the view
+  can be passed, copied and re-bound like any other handle. A `const` owning
+  object yields a read-only view.
+- A **handle member** (`q.data`, declared `int data[]`) is itself a packed
+  handle: `int b[] = q.data;` and `slice(q.data, 1, 3)` reuse its cell directly,
+  as do `veccpy` and `vecalias` sources.
 - An `encoded` constant table IS viewable: element `i` really is the i-th
   value, and its handle helper is already an index-to-element description
   (`select` over the literals). The view is **read-only** -- the table has no
@@ -146,8 +158,10 @@ Rules:
   refused: there is no address to take.
 - The start is 12 bits wide (4095 elements); a constant start beyond that is refused
   at compile time. A run-time start is not checked.
-- Struct member arrays are not slices yet: bound the member from a function that
-  takes it by name, or give the destination its own storage.
+- A **variable-length array** can be sliced over its contiguous innermost
+  elements (`slice(vla, i, j)`), but binding a handle to a row
+  (`int row[] = a[i];`) is refused: the runtime stride cannot be encoded in the
+  packed handle. Give the array fixed dimensions for row views.
 
 ### Read-only handles
 

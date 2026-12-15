@@ -2308,8 +2308,21 @@ export class SemanticAnalyzer extends ASTVisitor {
                 */
                 if (isHandleArrayType(typeInfo)) return 1;
                 if (typeInfo.arraySize) {
+                    /*
+                    `arraySize` lists EVERY dimension, outermost first
+                    (`int grid[2][3]` is `[2, 3]`). Multiplying by the array
+                    directly coerced it to a string, so a one-dimensional
+                    `int row[3]` happened to work ("3" -> 3) while a
+                    multidimensional member produced NaN -- and a NaN frame
+                    size silently dropped `___stackframe_forward`, making the
+                    program restart from counter 0.
+                    */
+                    const dims = Array.isArray(typeInfo.arraySize)
+                        ? typeInfo.arraySize : [typeInfo.arraySize];
+                    const elements = dims.reduce(
+                        (count, dim) => count * (Number.isFinite(dim) ? dim : 1), 1);
                     const elementSize = this.calculateTypeSize(typeInfo.pointerTo);
-                    return elementSize * typeInfo.arraySize;
+                    return elementSize * elements;
                 }
 				// TODO: Might be adding warning
                 return 1; // 未知大小的数组
@@ -3621,8 +3634,9 @@ export class SemanticAnalyzer extends ASTVisitor {
 					? this.flatArrayTypeOf(base, slice.length)
 					: this.flatArrayTypeOf(elementBase);
 				if ((this.isReadonlyArrayType(type)
-					|| this.isReadonlyArrayType(slice.symbol.myType?.())
-					|| slice.symbol.isConst === true
+					|| this.arrayExpressionReadonly(declarator.initializer, initType)
+					|| slice.symbol?.isConst === true
+					|| this.isReadonlyArrayType(slice.symbol?.myType?.())
 					|| this.arrayImplementationOf(slice.symbol) === 'encoded')
 					&& symbol.isConst !== true) {
 					this.addError(
@@ -3642,7 +3656,37 @@ export class SemanticAnalyzer extends ASTVisitor {
 				declarator.location);
 			return;
 		}
-		const target = this.symbolOfArrayExpression(declarator.initializer);
+		/*
+		A fixed-size array MEMBER (`int b[] = s.a;`): the storage belongs to
+		the enclosing object, but it is still a contiguous element sequence.
+		Bind a runtime handle whose helper anchors on the member's address --
+		the same packed form a slice produces, so `b` can be passed, re-sliced
+		and conditionally chosen like any other handle.
+		*/
+		const memberArray = this.fixedArrayMemberOf(declarator.initializer);
+		if (memberArray) {
+			if (this.arrayExpressionReadonly(declarator.initializer, initType)
+				&& symbol.isConst !== true) {
+				this.addError(
+					`Cannot bind '${declarator.name}' to a read-only member array: `
+					+ `declare it 'const int ${declarator.name}[]' to keep it read-only`,
+					declarator.location);
+				return;
+			}
+			this.bindRuntimeHandle(declarator, symbol, initType);
+			this.markMemberArrayOwner(declarator.initializer);
+			return;
+		}
+		const directTarget = this.symbolOfArrayExpression(declarator.initializer);
+		/*
+		A handle MEMBER (`q.data`) has no SymbolEntry -- the containing object
+		owns the cell -- but it is a handle cell all the same. `arrayCellOf`
+		describes it with the same shape a handle symbol has.
+		*/
+		const memberCell = (!directTarget
+			&& declarator.initializer?.type === 'MemberExpression')
+			? this.arrayCellOf(declarator.initializer) : null;
+		const target = directTarget ?? memberCell;
 		/*
 		A HANDLE is a value, not an array with storage of its own. Binding `b`
 		to `int h[];` (or to an open-dimension parameter) copies the packed
@@ -3659,7 +3703,13 @@ export class SemanticAnalyzer extends ASTVisitor {
 					declarator.location);
 				return;
 			}
-			if (target.isRemote === true || this.typeHasRemoteQualifier(initType)) {
+			const owner = (memberCell && declarator.initializer?.type === 'MemberExpression')
+				? declarator.initializer.children?.[0] ?? null : null;
+			const ownerSymbol = owner?.type === 'Identifier'
+				? (this.currentScope?.lookup?.(owner.name)
+					?? this.globalScope?.lookup?.(owner.name) ?? null) : null;
+			if (target.isRemote === true || this.typeHasRemoteQualifier(initType)
+				|| ownerSymbol?.isRemote === true) {
 				this.addError(
 					`Cannot bind a remote array to '${declarator.name}': a handle packs helper `
 					+ `entry points of THIS processor, which mean nothing there`,
@@ -3673,6 +3723,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 			that keeps the promise.
 			*/
 			if (target.handleReadonly === true || target.isConst === true
+				|| (memberCell && this.arrayExpressionReadonly(
+					declarator.initializer, initType))
 				|| this.isReadonlyArrayType(target.myType?.())) {
 				if (symbol.isConst !== true) {
 					this.addError(
@@ -3685,24 +3737,33 @@ export class SemanticAnalyzer extends ASTVisitor {
 			}
 			this.bindRuntimeHandle(declarator, symbol, initType);
 			if (target.hasSliceOffset === true) symbol.hasSliceOffset = true;
-			if (target.handleReadonly === true || target.isConst === true) {
+			if (target.handleReadonly === true || target.isConst === true
+				|| memberCell?.handleReadonly === true) {
 				symbol.handleReadonly = true;
 			}
 			return;
 		}
 		if (!target) {
 			/*
-			A struct MEMBER that is itself an array (`int b[] = s.m;`) is not a
-			slice: its storage belongs to the struct, and the handle would need
-			a base inside it. Say what is missing instead of the generic
-			"nothing to take a length from".
+			A row of a VLA (`int a[n][3]; int row[] = a[i];`) has no
+			compile-time shape: the storage stride and the row count depend on
+			run-time values, which the packed handle cannot describe. Say so
+			instead of the generic "no length" complaint, which points at the
+			wrong thing.
 			*/
-			if (declarator.initializer?.type === 'MemberExpression'
-				&& declarator.initializer.getAttribute?.('computed') !== true) {
+			let base = declarator.initializer;
+			while (base?.type === 'MemberExpression'
+				&& base.getAttribute?.('computed') === true) {
+				base = base.children?.[0] ?? null;
+			}
+			const baseSymbol = base?.type === 'Identifier'
+				? (this.currentScope?.lookup?.(base.name)
+					?? this.globalScope?.lookup?.(base.name) ?? null) : null;
+			if (baseSymbol?.myType?.()?.isVLA === true) {
 				this.addError(
-					`Cannot bind '${declarator.name}' to a struct member array: slicing a `
-					+ `member is not supported yet. Give '${declarator.name}' its own storage, `
-					+ `or pass the member array by name from a function`,
+					`Cannot bind '${declarator.name}' to a row of variable-length array `
+					+ `'${base.name}': its shape is only known at run time, and a handle `
+					+ `cannot carry a runtime stride. Give the array fixed dimensions`,
 					declarator.location);
 				return;
 			}
@@ -7065,12 +7126,21 @@ export class SemanticAnalyzer extends ASTVisitor {
                 });
             if (!slice && reported) return true;
             if (slice) {
+                /*
+                A slice of a fixed-size member array has no SymbolEntry --
+                `slice.symbol` is null and the owner is what has to stay in
+                memory; the slice's own type already carries the owner's
+                constness (`prepareSliceCall` applied it).
+                */
                 const readonly = this.isReadonlyArrayType(rightType)
                     || rightType?.pointerTo?.isConst?.() === true
-                    || this.isReadonlyArrayType(slice.symbol.myType?.())
-                    || slice.symbol.isConst === true;
+                    || this.isReadonlyArrayType(slice.symbol?.myType?.())
+                    || slice.symbol?.isConst === true;
                 if (slice.kind !== 'handle') {
                     this.markArrayReachableByHandle(slice.symbol);
+                    if (slice.call?.memberArray) {
+                        this.markMemberArrayOwner(slice.call.memberArray);
+                    }
                 }
                 if (readonly) {
                     if (left.isConst !== true && left.handleReadonly !== true) {
@@ -7101,6 +7171,13 @@ export class SemanticAnalyzer extends ASTVisitor {
             return true;
         }
         if (rightType?.kind !== 'array') return false;
+        /*
+        `h = s.a;` binds a handle to a FIXED-SIZE array member. There is no
+        SymbolEntry for the member, so the generator builds its view from the
+        enclosing object's address; keep that object in memory.
+        */
+        const rightMemberArray = right ? null : this.fixedArrayMemberOf(node.right);
+        if (rightMemberArray) this.markMemberArrayOwner(node.right);
         /*
         A conditional right side chooses its array at run time. Binding it to
         a handle cell is supported (the generator selects the packed handle);
@@ -7366,6 +7443,60 @@ export class SemanticAnalyzer extends ASTVisitor {
     }
 
     /**
+     * A FIXED-SIZE array MEMBER (`s.a`, `s.inner.a`, `p->a`) as an array
+     * whose storage lives inside an enclosing object.
+     *
+     * Unlike a handle member (`int m[]`), which is one packed cell, this is
+     * ordinary contiguous storage: the enclosing object's address plus the
+     * member's offset. A handle view snapshots that address when it is
+     * bound, so the member does not need a `SymbolEntry` of its own.
+     *
+     * Returns null for a handle member (see `arrayCellOf`), a computed
+     * subscript (that is an element, not the array), and anything whose type
+     * is not a fully known array.
+     *
+     * @param {any} node
+     * @returns {{node: any, member: any, type: any}|null}
+     */
+    fixedArrayMemberOf(node) {
+        if (!node || node.type !== 'MemberExpression') return null;
+        if (node.getAttribute?.('computed') === true) return null;
+        const member = node.memberInfo ?? null;
+        if (!member || member.isHandleMember === true) return null;
+        const type = node.dataType ?? member.type ?? null;
+        if (!type || type.kind !== 'array') return null;
+        const dimensions = this.arrayDimensionsOf(type);
+        if (dimensions.length === 0
+            || dimensions.some(value => !Number.isFinite(Number(value))
+                || Number(value) <= 0)) {
+            return null;
+        }
+        return { node, member, type };
+    }
+
+    /**
+     * Whether the STORAGE behind an array expression may be written through.
+     *
+     * An array type can carry `const` on its elements, and an OWNER object
+     * can carry it on every member reached through it. Both mean the same
+     * thing to a handle: `h[i] = v` has to be refused.
+     *
+     * @param {any} node the array expression
+     * @param {any} type its type
+     * @returns {boolean}
+     */
+    arrayExpressionReadonly(node, type) {
+        if (this.isReadonlyArrayType(type)) return true;
+        if (node?.type === 'MemberExpression') {
+            const owner = node.children?.[0] ?? null;
+            const ownerType = owner ? (this.getExpressionType(owner) ?? null) : null;
+            if (ownerType?.isConst?.() === true) return true;
+            if ((ownerType?.qualifiers ?? []).includes('const')) return true;
+        }
+        return false;
+    }
+
+    /**
      * Whether a cell from `arrayCellOf` is the one that may be ASSIGNED a
      * handle (an unbound handle variable or a handle member).
      *
@@ -7434,44 +7565,88 @@ export class SemanticAnalyzer extends ASTVisitor {
                 return;
             }
         }
-        const source = (sourceNode?.type === 'Identifier')
-            ? (this.currentScope?.lookup?.(sourceNode.name)
-                ?? this.globalScope?.lookup?.(sourceNode.name) ?? null)
-            : null;
-        const sourceType = source?.myType?.() ?? null;
-        if (!source || sourceType?.kind !== 'array') {
+        /*
+        A slice root is an element SEQUENCE, not necessarily a name:
+        a plain array or handle (`a`, `h`), a handle member (`q.data`), a
+        fixed-size array member (`s.a`), or an expression that is already a
+        slice description (`grid[1]`, `slice(a, 1, 4)`). Each shape gets its
+        own way of resolving the storage, but the packed handle is the same.
+        */
+        /*
+        A non-NAME source is an expression: it has to be analysed before its
+        shape is known -- `grid[1]` gets its row type from the subscript,
+        `q.data` and `s.a` get their `memberInfo` from the member access.
+        A name is still looked up without evaluation.
+        */
+        if (sourceNode?.type !== 'Identifier') this.visit(sourceNode);
+        const cell = this.arrayCellOf(sourceNode);
+        const memberArray = cell ? null : this.fixedArrayMemberOf(sourceNode);
+        let source = cell?.symbol ?? null;
+        let sourceType = cell?.type ?? memberArray?.type ?? null;
+        let isHandle = cell ? (cell.isUnboundHandle === true
+            || source?.arrayParamRep === 'handle'
+            || this.hasOpenDimension(sourceType)) : false;
+        let sliceRoot = null;
+        if (!cell && !memberArray) {
+            const expressionType = this.getExpressionType(sourceNode)
+                ?? sourceNode?.dataType ?? null;
+            sliceRoot = this.sliceOfArrayExpression(sourceNode, expressionType);
+            if (!sliceRoot) {
+                this.addError(
+                    `The first argument of 'slice' must be an array, a handle, or a `
+                    + `slice of one, as in 'slice(a, 1, 3)'`,
+                    sourceNode?.location ?? node.location);
+                return;
+            }
+            source = sliceRoot.symbol ?? null;
+            sourceType = expressionType;
+            // A slice expression already IS a packed handle; re-slice it.
+            isHandle = true;
+        }
+        if (!sourceType || sourceType.kind !== 'array') {
             this.addError(
-                `The first argument of 'slice' must be the name of an array or a handle, `
-                + `as in 'slice(a, 1, 3)'`,
+                `The first argument of 'slice' must be an array, a handle, or a `
+                + `slice of one, as in 'slice(a, 1, 3)'`,
                 sourceNode?.location ?? node.location);
             return;
         }
-        if (source.isRemote === true || this.typeHasRemoteQualifier(sourceType)
-            || this.arrayImplementationOf(source) === 'remote') {
+        if (source && (source.isRemote === true || this.typeHasRemoteQualifier(sourceType)
+            || this.arrayImplementationOf(source) === 'remote')) {
             this.addError(
                 `Cannot slice '${source.name}': it is remote, and a handle packs helper `
                 + `entry points of THIS processor`,
                 node.location);
             return;
         }
-        const isHandle = source.isUnboundHandle === true
-            || source.arrayParamRep === 'handle'
-            || this.hasOpenDimension(sourceType);
-        const requested = source.requestedArrayImplementation ?? null;
+        if (memberArray) {
+            const owner = sourceNode.children?.[0] ?? null;
+            const ownerSymbol = owner?.type === 'Identifier'
+                ? (this.currentScope?.lookup?.(owner.name)
+                    ?? this.globalScope?.lookup?.(owner.name) ?? null) : null;
+            if (ownerSymbol?.isRemote === true) {
+                this.addError(
+                    `Cannot slice a member array of a remote object: it is remote, and a `
+                    + `handle packs helper entry points of THIS processor`,
+                    node.location);
+                return;
+            }
+        }
+        const requested = source?.requestedArrayImplementation ?? null;
         /*
-        A slice is a read-only VIEW of an element sequence, so it needs a
-        readable index -> element description and a length -- not storage that
-        can be written. `encoded` is exactly that: its helper selects a literal.
-        `lookup` is different: its index is a CONTENT id, not a position, so a
-        range has no element meaning.
+        A slice is a view of an element sequence, so it needs a readable
+        index -> element description and a length. `encoded` selects literals
+        by position; `lookup` resolves the flat slot through the content table
+        (the local lookup layout stores element i at content id i, and the
+        handle offset adds to that id). Both are valid slice roots; only layouts
+        with no readable helper are refused below.
         */
         if (!isHandle && requested && requested !== 'traditional'
             && requested !== 'embedded' && requested !== 'embedded_divided'
-            && requested !== 'encoded') {
-            const reason = requested.startsWith('embedded_lookup')
-                ? `it is a lookup table, indexed by content rather than by position`
-                : `it was asked to use the '${requested}' layout`;
-            this.addError(`Cannot slice '${source.name}': ${reason}`, node.location);
+            && requested !== 'encoded'
+            && !String(requested).startsWith('embedded_lookup')) {
+            this.addError(
+                `Cannot slice '${source.name}': it was asked to use the '${requested}' layout`,
+                node.location);
             return;
         }
         /*
@@ -7480,16 +7655,13 @@ export class SemanticAnalyzer extends ASTVisitor {
         array alias: the alias would become a block/offset pair while the body
         still reads a packed handle. Record it for `canInlineArrayArguments`.
         */
-        if (source.kind === 'parameter') source.slicedByBody = true;
-        const element = this.innermostArrayElementOf(sourceType) ?? sourceType;
-        const elementLayout = element ? registerElementLayoutOf(element) : null;
-        if (elementLayout?.kind === 'struct') {
-            this.addError(
-                `Cannot slice '${source.name}': its elements occupy several registers, `
-                + `and a handle reaches one cell at a time`,
-                node.location);
-            return;
-        }
+        if (source?.kind === 'parameter') source.slicedByBody = true;
+        /*
+        Struct elements are flattened to cell slots: register layouts use
+        `element * width + leaf`, memory layouts expose one cell per leaf and
+        the handle helper stays a width-1 primitive. A slice therefore needs
+        no element-width-specific restriction here.
+        */
         const literal = value => (value?.type === 'NumericLiteral'
             && Number.isFinite(Number(value.value))) ? Number(value.value) : null;
         const start = literal(startNode);
@@ -7517,7 +7689,7 @@ export class SemanticAnalyzer extends ASTVisitor {
             }
             if (knownTotal !== null && start > knownTotal) {
                 this.addError(
-                    `'slice': start ${start} is past the end of '${source.name}' `
+                    `'slice': start ${start} is past the end of '${source?.name ?? 'the array'}' `
                     + `(${knownTotal} element(s))`, startNode.location);
                 return;
             }
@@ -7530,7 +7702,7 @@ export class SemanticAnalyzer extends ASTVisitor {
             }
             if (knownTotal !== null && end > knownTotal) {
                 this.addError(
-                    `'slice': end ${end} is past the end of '${source.name}' `
+                    `'slice': end ${end} is past the end of '${source?.name ?? 'the array'}' `
                     + `(${knownTotal} element(s))`, endNode.location);
                 return;
             }
@@ -7547,8 +7719,8 @@ export class SemanticAnalyzer extends ASTVisitor {
         elements have no cells, so the view may never promise a write. That is
         true even when the declaration itself is not spelled `const`.
         */
-        if (source.handleReadonly === true || source.isConst === true
-            || this.isReadonlyArrayType(sourceType)
+        if (source?.handleReadonly === true || source?.isConst === true
+            || this.arrayExpressionReadonly(sourceNode, sourceType)
             || this.arrayImplementationOf(source) === 'encoded') {
             type = this.readonlyArrayType(type);
         }
@@ -7561,6 +7733,8 @@ export class SemanticAnalyzer extends ASTVisitor {
         */
         node.setAttribute?.('sliceCall', {
             source,
+            sourceNode,
+            memberArray: memberArray?.node ?? null,
             isHandle,
             length
         });
@@ -7569,7 +7743,35 @@ export class SemanticAnalyzer extends ASTVisitor {
         numeric block ABI the helper walks; a register root stays in registers
         (an explicit request already outranks the automatic layout choice).
         */
-        if (!isHandle) this.markArrayReachableByHandle(source);
+        if (!isHandle) {
+            this.markArrayReachableByHandle(source);
+            if (memberArray) this.markMemberArrayOwner(sourceNode);
+        }
+    }
+
+    /**
+     * Keep the object that OWNS a fixed array member in memory.
+     *
+     * A handle view of `s.a` reads and writes the member through the object's
+     * address, which the optimizer never sees as an array access. Marking the
+     * owner is what stops it from collapsing the object into constants.
+     *
+     * @param {any} memberNode the `s.a` expression
+     * @returns {void}
+     */
+    markMemberArrayOwner(memberNode) {
+        let owner = memberNode?.children?.[0] ?? null;
+        while (owner?.type === 'MemberExpression'
+            && owner.getAttribute?.('computed') !== true) {
+            owner = owner.children?.[0] ?? null;
+        }
+        if (owner?.type !== 'Identifier') return;
+        const symbol = owner.symbol
+            ?? this.currentScope?.lookup?.(owner.name)
+            ?? this.globalScope?.lookup?.(owner.name) ?? null;
+        if (!symbol) return;
+        symbol.arrayEscapes = true;
+        symbol.isAddressed = true;
     }
 
     /**
@@ -7639,22 +7841,33 @@ export class SemanticAnalyzer extends ASTVisitor {
             pointerIndex = leftIsArray ? right : left;
         }
         const indices = [];
-        while (cursor?.type === 'MemberExpression') {
-            if (cursor.getAttribute?.('computed') !== true) {
-                // `.member`: a struct member, not a slice of an array.
-                return null;
-            }
+        while (cursor?.type === 'MemberExpression'
+            && cursor.getAttribute?.('computed') === true) {
             indices.unshift(cursor.children?.[1] ?? null);
             cursor = cursor.children?.[0] ?? null;
         }
-        if (cursor?.type !== 'Identifier') return null;
-        const root = cursor;
-        const symbol = root.symbol
-            ?? this.currentScope?.lookup?.(root.name)
-            ?? this.globalScope?.lookup?.(root.name)
-            ?? null;
-        const rootType = symbol?.myType?.() ?? null;
-        if (!symbol || rootType?.kind !== 'array') return null;
+        /*
+        The storage root may be a NAME or a fixed-size array MEMBER (`s.a`,
+        `p->a`). A member has no SymbolEntry -- the enclosing object owns the
+        storage -- but it is a contiguous element sequence all the same, and
+        the generator snapshots its address when the handle is bound.
+        */
+        let root = cursor;
+        let symbol = null;
+        let rootType = null;
+        let memberRoot = null;
+        if (root?.type === 'Identifier') {
+            symbol = root.symbol
+                ?? this.currentScope?.lookup?.(root.name)
+                ?? this.globalScope?.lookup?.(root.name)
+                ?? null;
+            rootType = symbol?.myType?.() ?? null;
+        } else {
+            memberRoot = this.fixedArrayMemberOf(root);
+            if (!memberRoot) return null;
+            rootType = memberRoot.type;
+        }
+        if (!rootType || rootType.kind !== 'array') return null;
         const dims = this.arrayDimensionsOf(rootType);
         if (dims.length === 0
             || dims.some(value => !Number.isFinite(Number(value)) || Number(value) <= 0)) {
@@ -7676,15 +7889,27 @@ export class SemanticAnalyzer extends ASTVisitor {
         when the caller passed a plain array, so the call must not be inlined
         as a plain alias.
         */
-        if (symbol.kind === 'parameter') symbol.slicedByBody = true;
+        if (symbol?.kind === 'parameter') symbol.slicedByBody = true;
         const fail = message => {
             if (report) report(message, node.location);
             return null;
         };
-        if (symbol.isRemote === true || this.typeHasRemoteQualifier(rootType)) {
+        if (symbol && (symbol.isRemote === true || this.typeHasRemoteQualifier(rootType))) {
             return fail(
                 `Cannot slice '${root.name}': it is remote, and a handle packs helper `
                 + `entry points of THIS processor`);
+        }
+        if (memberRoot) {
+            const owner = root?.children?.[0] ?? null;
+            const ownerSymbol = owner?.type === 'Identifier'
+                ? (this.currentScope?.lookup?.(owner.name)
+                    ?? this.globalScope?.lookup?.(owner.name) ?? null) : null;
+            if (ownerSymbol?.isRemote === true
+                || this.typeHasRemoteQualifier(rootType)) {
+                return fail(
+                    `Cannot slice a member array of a remote object: it is remote, and a `
+                    + `handle packs helper entry points of THIS processor`);
+            }
         }
         /*
         `g[i]` takes a dimension off the element SEQUENCE, so a register layout
@@ -7693,7 +7918,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         (`&e[i]`, `e + i`) have nowhere to start from, because an embedded
         element is its own register and name pointers cannot be stepped.
         */
-        const requested = symbol.requestedArrayImplementation ?? null;
+        const requested = symbol?.requestedArrayImplementation ?? null;
         if (requested && requested !== 'traditional') {
             /*
             A register layout reaches an element by an index -> cell
@@ -7703,7 +7928,8 @@ export class SemanticAnalyzer extends ASTVisitor {
             */
             const viewable = requested === 'embedded'
                 || requested === 'embedded_divided'
-                || requested === 'encoded';
+                || requested === 'encoded'
+                || String(requested).startsWith('embedded_lookup');
             if (pointerForm) {
                 if (requested === 'encoded') {
                     return fail(
@@ -7726,7 +7952,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         if (!pointerForm) {
             const length = dims.slice(depth)
                 .reduce((product, value) => product * Number(value), 1);
-            return { root, symbol, kind: 'array', length, depth };
+            return { root, symbol, memberRoot, kind: 'array', length, depth };
         }
         /*
         A pointer tail runs from the start to the end of the flattened array.
@@ -7753,7 +7979,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         }
         const length = known ? total - offset : null;
         if (known && (offset < 0 || length < 0)) return null;
-        return { root, symbol, kind: 'pointer', length, depth };
+        return { root, symbol, memberRoot, kind: 'pointer', length, depth };
     }
 
     /**
@@ -7900,8 +8126,10 @@ export class SemanticAnalyzer extends ASTVisitor {
      */
     bindSliceHandle(declarator, symbol, slice, type) {
         if (symbol.isConst === true || this.isReadonlyArrayType(type)
-            || slice.symbol.isConst === true
-            || this.isReadonlyArrayType(slice.symbol.myType?.())
+            || slice.symbol?.isConst === true
+            || this.isReadonlyArrayType(slice.symbol?.myType?.())
+            || (slice.memberRoot && this.arrayExpressionReadonly(
+                declarator.initializer, slice.memberRoot.type))
             || this.arrayImplementationOf(slice.symbol) === 'encoded') {
             type = this.readonlyArrayType(type);
             symbol.handleReadonly = true;
@@ -7918,7 +8146,12 @@ export class SemanticAnalyzer extends ASTVisitor {
         position. A handle source has no root of its own -- its packed value is
         re-sliced at run time -- and must not be mistaken for one.
         */
-        if (slice.kind !== 'handle') this.markArrayReachableByHandle(slice.symbol);
+        if (slice.kind !== 'handle') {
+            this.markArrayReachableByHandle(slice.symbol);
+            if (slice.memberRoot) {
+                this.markMemberArrayOwner(slice.root ?? declarator.initializer);
+            }
+        }
         declarator.setAttribute('handleBinding', symbol);
     }
 
@@ -8094,6 +8327,10 @@ export class SemanticAnalyzer extends ASTVisitor {
         */
         const aliasSource = this.symbolOfArrayExpression(source);
         if (aliasSource) aliasSource.nativeBlockUnsafe = true;
+        const aliasCell = !aliasSource ? this.arrayCellOf(source) : null;
+        const aliasMemberArray = (!aliasSource && !aliasCell)
+            ? this.fixedArrayMemberOf(source) : null;
+        if (aliasMemberArray) this.markMemberArrayOwner(source);
         /*
         A SLICE source (`vecalias(&h, g[i])`) is reached through the root's
         helper plus the offset in the packed value, exactly like `h = g[i]`.
@@ -8101,12 +8338,36 @@ export class SemanticAnalyzer extends ASTVisitor {
         */
         const slice = this.sliceOfArrayExpression(source, source.dataType, null);
         if (slice) {
-            if (slice.kind !== 'handle') this.markArrayReachableByHandle(slice.symbol);
+            if (slice.kind !== 'handle') {
+                this.markArrayReachableByHandle(slice.symbol);
+                if (slice.call?.memberArray) {
+                    this.markMemberArrayOwner(slice.call.memberArray);
+                }
+            }
             cell.hasSliceOffset = true;
+        }
+        /*
+        A read-only source (a const array, a const-owned member array, or a
+        read-only handle member) can only be bound to a handle that promises
+        no writes.
+        */
+        const readonlySource = this.isReadonlyArrayType(source.dataType)
+            || this.isReadonlyArrayType(aliasSource?.myType?.())
+            || aliasSource?.isConst === true
+            || aliasSource?.handleReadonly === true
+            || aliasCell?.isConst === true
+            || aliasCell?.handleReadonly === true;
+        if (readonlySource && cell.isConst !== true && cell.handleReadonly !== true) {
+            this.addError(
+                `Cannot vecalias a read-only array into '${nameOf(cell)}': declare it `
+                + `'const int ${nameOf(cell)}[]' if the alias is meant to stay read-only`,
+                source.location ?? node.location);
+            return;
         }
         if (this.arrayImplementationOf(aliasSource) === 'remote'
             || this.typeHasRemoteQualifier(source.dataType)
-            || (slice && this.typeHasRemoteQualifier(slice.symbol.myType?.()))) {
+            || aliasCell?.member && this.typeHasRemoteQualifier(aliasCell.type)
+            || (slice && slice.symbol && this.typeHasRemoteQualifier(slice.symbol.myType?.()))) {
             this.addError(
                 `Cannot bind a remote array by vecalias: a handle packs helper entry points `
                 + `of THIS processor, which mean nothing there. Copy the elements with `
@@ -8153,21 +8414,30 @@ export class SemanticAnalyzer extends ASTVisitor {
         }
         const destinationSymbol = this.symbolOfArrayExpression(destination);
         if (destinationSymbol) destinationSymbol.nativeBlockUnsafe = true;
+        const destinationCell = !destinationSymbol ? this.arrayCellOf(destination) : null;
+        const destinationMemberArray = (!destinationSymbol && !destinationCell)
+            ? this.fixedArrayMemberOf(destination) : null;
+        if (destinationMemberArray) this.markMemberArrayOwner(destination);
+        const destinationLabel = destinationSymbol?.name
+            ?? destinationCell?.name ?? destinationMemberArray?.member?.name ?? 'it';
         if (destinationSymbol?.handleReadonly === true
+            || destinationCell?.handleReadonly === true
+            || destinationCell?.isConst === true
             || this.isReadonlyArrayType(destination.dataType)
             || this.isReadonlyArrayType(destinationSymbol?.myType?.())) {
             this.addError(
-                `Cannot veccpy into '${destinationSymbol?.name ?? 'it'}': it is read-only, so `
+                `Cannot veccpy into '${destinationLabel}': it is read-only, so `
                 + `the elements cannot be written`,
                 destination.location ?? node.location);
             return;
         }
-        const destinationImpl = this.arrayImplementationOf(destinationSymbol);
+        const destinationImpl = destinationCell?.member
+            ? 'handle' : this.arrayImplementationOf(destinationSymbol);
         if (destinationImpl === 'handle') {
             this.addError(
-                `Cannot veccpy into '${destinationSymbol?.name ?? 'it'}': a handle is a NAME, not `
+                `Cannot veccpy into '${destinationLabel}': a handle is a NAME, not `
                 + `storage, so it has no elements to write. Write `
-                + `'vecalias(&${destinationSymbol?.name ?? 'h'}, b);' to bind it instead`,
+                + `'vecalias(&${destinationLabel === 'it' ? 'h' : destinationLabel}, b);' to bind it instead`,
                 destination.location);
             return;
         }
@@ -8189,9 +8459,19 @@ export class SemanticAnalyzer extends ASTVisitor {
         count up to. Every layout has one except a handle, and that was just
         refused above.
         */
-        const destinationLength = this.staticArrayLengthOf(destinationSymbol);
+        const lengthFromExpression = node => {
+            const type = node?.dataType ?? null;
+            if (!type || type.kind !== 'array' || this.hasOpenDimension(type)) return null;
+            const dims = this.arrayDimensionsOf(type);
+            if (dims.length === 0
+                || dims.some(d => !Number.isFinite(Number(d)) || Number(d) <= 0)) return null;
+            return dims.reduce((product, d) => product * Number(d), 1);
+        };
+        const destinationLength = destinationSymbol
+            ? this.staticArrayLengthOf(destinationSymbol)
+            : lengthFromExpression(destination);
         if (destinationLength === null) {
-            const name = destinationSymbol?.name ?? 'a';
+            const name = destinationSymbol?.name ?? destinationLabel;
             this.addError(
                 `Cannot veccpy into '${name}': it has no length, so there is nothing to copy `
                 + `into. Give it a size, as in 'int ${name}[8];'`, destination.location);
@@ -8205,7 +8485,13 @@ export class SemanticAnalyzer extends ASTVisitor {
         */
         const sourceSymbol = this.symbolOfArrayExpression(source);
         if (sourceSymbol) sourceSymbol.nativeBlockUnsafe = true;
-        const sourceLength = this.staticArrayLengthOf(sourceSymbol);
+        const sourceCell = !sourceSymbol ? this.arrayCellOf(source) : null;
+        const sourceMemberArray = (!sourceSymbol && !sourceCell)
+            ? this.fixedArrayMemberOf(source) : null;
+        if (sourceMemberArray) this.markMemberArrayOwner(source);
+        const sourceLength = sourceSymbol
+            ? this.staticArrayLengthOf(sourceSymbol)
+            : lengthFromExpression(source);
         if (sourceLength !== null && sourceLength > destinationLength) {
             this.addError(
                 `The second argument of veccpy has ${sourceLength} element(s) in dimension 1, but `
@@ -8615,7 +8901,17 @@ export class SemanticAnalyzer extends ASTVisitor {
 				object: `delg.s[3].x` addressed `delg` + 6 instead of element 3
 				of the array `delg.s` names.
 				*/
+				/*
+				A runtime handle (`int h[] = slice(arr, ...)`) has a fixed
+				declared length in its type, but its storage is one PACKED cell,
+				not a block/position pair. Folding `h[1]` into `h + 1` made a
+				non-flat aggregate element (a union, say) read `h_block` /
+				`h_pos`, which do not exist; the element has to go through the
+				handle's helper like `h[0]` (index 0 skipped this fold only
+				because `member.value` was falsy).
+				*/
 				const dereferences = isHandleArrayType(objectType)
+					|| this.isRuntimeHandleExpression(object, objectType)
 					|| (objectType.kind === 'pointer' && object.type === 'MemberExpression');
 				if (!dereferences) regOffset(objectSize * member.value);
 			}
@@ -9766,6 +10062,7 @@ export class SemanticAnalyzer extends ASTVisitor {
             const slice = (!argSymbol && argType && paramType.kind === 'array')
                 ? this.sliceOfArrayExpression(arg, argType, null) : null;
             const rootSymbol = argSymbol ?? slice?.symbol ?? null;
+            const memberArray = argCell ? null : this.fixedArrayMemberOf(arg);
             /*
             `cond ? a : b` as an argument is a handle VALUE selected at run
             time, not a pointer pair. The parameter has to arrive as a handle,
@@ -9814,12 +10111,16 @@ export class SemanticAnalyzer extends ASTVisitor {
                 }
                 return;
             }
-            if (!rootSymbol && !slice) return;
+            if (!rootSymbol && !slice && !memberArray && !argCell?.member) return;
             if (slice) this.markArrayReachableByHandle(rootSymbol);
+            if (memberArray) this.markMemberArrayOwner(arg);
             /*
             A read-only array (a `const` declaration, an encoded constant
             table, or a handle that may point at one) must not be handed to a
             parameter that can write: that would launder the constness away.
+            A member array takes the owner's constness (`const struct S s`
+            owns read-only storage), and a handle member carries it on the
+            member itself.
             */
             const argReadonly = argSymbol?.handleReadonly === true
                 || argSymbol?.isConst === true
@@ -9827,11 +10128,14 @@ export class SemanticAnalyzer extends ASTVisitor {
                 || rootSymbol?.isConst === true
                 || rootSymbol?.requestedArrayImplementation === 'encoded'
                 || this.isReadonlyArrayType(rootSymbol?.myType?.())
-                || (argSymbol !== null && this.isReadonlyArrayType(argType));
+                || (argSymbol !== null && this.isReadonlyArrayType(argType))
+                || argCell?.handleReadonly === true
+                || argCell?.isConst === true
+                || (memberArray !== null && this.arrayExpressionReadonly(arg, argType));
             if (argReadonly && paramType.kind === 'array'
                 && !this.isReadonlyArrayType(paramType) && paramType.isConst?.() !== true) {
                 this.addError(
-                    `Cannot pass read-only '${rootSymbol?.name ?? 'array'}' to writable `
+                    `Cannot pass read-only '${rootSymbol?.name ?? argCell?.name ?? memberArray?.member?.name ?? 'array'}' to writable `
                     + `parameter '${paramSymbol.name}': declare it `
                     + `'const ${this.typeToString(paramType)}' if the callee does not write`,
                     arg.location);
@@ -9863,7 +10167,7 @@ export class SemanticAnalyzer extends ASTVisitor {
                 notes.slice = true;
                 notes.register = true;
             }
-            const requested = rootSymbol.requestedArrayImplementation ?? null;
+            const requested = rootSymbol?.requestedArrayImplementation ?? null;
             if (slice) {
                 /*
                 Already decided above: the slice itself is the handle. Reading
@@ -9871,6 +10175,13 @@ export class SemanticAnalyzer extends ASTVisitor {
                 `register` and make the parameter look passed two layouts at
                 once.
                 */
+            } else if (argCell?.member || memberArray) {
+                /*
+                A member array has no `SymbolEntry` to carry a layout request:
+                its storage belongs to the enclosing object, and the view is
+                built at run time. Both forms travel as a packed handle.
+                */
+                notes.register = true;
             } else if (rootSymbol.isRemote === true) {
                 notes.remote = true;
             } else if (rootSymbol.isUnboundHandle === true) {
