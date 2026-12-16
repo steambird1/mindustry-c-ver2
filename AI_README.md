@@ -105,17 +105,39 @@ node mindc-cli.mjs --json program.c                   # 机器可读报告
 
 ```powershell
 cd testers\unit_tests
-node ..\tools\check.mjs        # 171 个带预期输出的用例
-node ..\tools\negative.mjs     # 51 个必须编译失败的用例
-node ..\tools\nomem.mjs        # 7 个不链接内存块的用例
-node ..\tools\loadorder.mjs    # 12 个模块入口的加载顺序
-node ..\tools\runall.mjs       # 101 个「能编译能跑完」的用例
+node ..\tools\check.mjs        # 带预期输出的编译/运行回归
+node ..\tools\negative.mjs     # 必须编译失败的用例
+node ..\tools\nomem.mjs        # 不链接内存块的用例
+node ..\tools\loadorder.mjs    # 模块入口的加载顺序
+node ..\tools\layout.mjs       # 跨程序共享内存布局
+node ..\tools\runall.mjs       # 「能编译能跑完」的用例
 node ..\tools\cli.mjs          # 命令行工具的参数、退出码、输出与 JSON
+node ..\tools\parser.mjs       # 语法错误恢复
+node ..\tools\sim-selftest.mjs # 纯 JS accurate 模拟器语义自测
+node ..\tools\live.mjs         # 真实 Mindustry 引擎后端（需要外部 harness + 本地安装）
+node ..\tools\stdlib.mjs       # 标准库测试统一入口（自动分派 accurate/live）
+node ..\tools\size.mjs file.c  # 指令/字节/内存/栈/最低版本开销测量（--json 可脚本化）
 ```
+
+标准库测试目录是 `testers/unit_tests/stdlib/`，用 `// BACKEND: accurate|live`
+选择后端；具体模板和注解约定见该目录的 `README.md`。`size.mjs` 测量默认与
+`#pragma noinline` 两种结果（可用 `--default-only`/`--noinline` 只测一种）。
 
 用例的注解（`EXPECT:` / `EMIT:` / `MESSAGE:` …）由 `testers/tools/annotations.mjs`
 统一解析，各 runner 共用。**注解的值是整行**，可以含 `*`；它只从注释里读，
 代码里写的 pragma 不算注解，反过来注释里提到的 pragma 也不算。
+
+### 两层测试后端
+
+- **默认 JS 模拟器**（`sim.mjs` / `runsim.mjs` / 旧 runner）：纯 Node、无外部依赖，
+  负责编译器回归、legacy 兼容、精确 op/值/文本语义、布局/体积等快速测试。
+- **live Mindustry**（`live.mjs` + 外部 `mindustry-live-harness` Java 工具）：
+  负责依赖真实引擎的行为——设备 `sensor`/`control`、display/draw 队列、
+  `ubind`/`ucontrol`/`ulocate`/`radar`、世界处理器/瓦片/规则/flag、多处理器共享内存与真实 tick/AI。
+  它用 `MINDUSTRY_LIVE_HARNESS`、`MINDUSTRY_JAR`/`MINDUSTRY_HOME`、`MINDUSTRY_JAVA`
+  定位外部工具和本地 Mindustry；**不要把 Mindustry jar/源码提交进本 MIT 仓库**。
+  用例写在 `testers/unit_tests/live/`，用 `LIVE-*` 描述场景、用 `EXPECT`/`DEVICE`/`MEM`/
+  `UNIT-*`/`DISPLAY`/`RULE` 等断言快照；细节见 `testers/INFO.md`。
 
 ## 支持的 pragma
 

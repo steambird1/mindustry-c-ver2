@@ -549,3 +549,23 @@ JS 扩展函数可以在 `addinFunctionInfo` 中用 `nominalPointers: [i]` 声�
 - `assert` 失败时会打印并入 `stop()`；定义 `NDEBUG` 后 `assert` 调用会在预处理阶段消失。
 
 语言层的差异（`goto`、VLA、`char`/`string_t` 的拆分、`remote`、`byname`、`auto`、数组布局、`#pragma` 等）见 [DIFFERENCES_FROM_C99.md](DIFFERENCES_FROM_C99.md)。
+
+---
+
+## 8. 标准库测试与开销约定
+
+- 行为/状态测试放 `testers/unit_tests/stdlib/`，由 `node ..\tools\stdlib.mjs` 运行。
+  纯算法/文本/时间模块可用 `// BACKEND: accurate`（JS `accurate` 模拟器）；依赖真实设备、
+  单位、display、世界处理器或多处理器交互的测试用 `// BACKEND: live`（真实 Mindustry
+  live 后端，场景用 `LIVE-*` 注释描述，坐标是 tile 坐标）。
+- 两后端统一使用 `live.mjs` 的断言解析器：`EXPECT`、`EXPECT-BUFFER`、`EXPECT-APPROX`、
+  `MESSAGE`、`DEVICE`、`MEM`/`SHARED`、`UNIT-*`、`DISPLAY`、`RULE`/`STATE`、`FLAG`/`TILE`、
+  `SIZE-MAX` 等。每个测试只断言一次同一事实，形状确认优先用行为/状态断言，`EMIT` 只用于
+  行为测试无法观察的表示事实；参数错误用 `negative/` 编写。
+- 开销数字用 `node testers\tools\size.mjs <file.c>` 实测（默认同时测 normal 与
+  `#pragma noinline`；`--json` 供脚本生成表格，`--max-instructions`/`--max-heap` 可作回归门槛）。
+  文档中的指令数/内存占用不得手填或凭估计填写。
+- 无内存承诺用 `NO-MEMORY`/`nomem/` 验证；共享布局变更同时跑 `layout.mjs`；长驻程序必须有
+  有界运行（`TICKS`/`live ticks`/`CYCLES`）或明确的停止条件。
+- 版本门槛：源码可用 `// MIN-VERSION: N` 标注最低支持版本；`size.mjs` 会报告该值，否则按
+  已知指令推断（默认基础版本 140，`format`/`printchar`/`@bufferSize` 推断为 150）。

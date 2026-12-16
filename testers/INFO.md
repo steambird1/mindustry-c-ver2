@@ -7,20 +7,36 @@
 > 草稿目录，里面只有 `patch_*.py`、`dbg*.mjs` 之类的脚本，**没有 `check.mjs`**。
 > 所以必须写 `node ..\tools\check.mjs`，不能写 `node tools\check.mjs`。
 
-## 八个 runner
+## runner
 
 全部在 `testers/tools/` 下。
 
 | 命令（从 `testers/unit_tests` 执行） | 读哪个目录 | 当前结果 | 判定标准 |
 |---|---|---|---|
-| `node ..\tools\check.mjs` | `check/` | **417 passed, 0 failed**（326 shape assertions, 1876 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
-| `node ..\tools\negative.mjs` | `negative/` | **216 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
-| `node ..\tools\nomem.mjs` | `nomem/` | **18 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
-| `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **15 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
+| `node ..\tools\check.mjs` | `check/` | **426 passed, 0 failed**（331 shape assertions, 1920 pragma-invariance runs） | 编译后在模拟器里真跑一遍，输出逐行比对 |
+| `node ..\tools\negative.mjs` | `negative/` | **220 passed, 0 failed** | 必须编译失败，**且给出说得清的理由** |
+| `node ..\tools\nomem.mjs` | `nomem/` | **20 passed, 0 failed** | 不链接任何内存块时仍能正确工作 |
+| `node ..\tools\loadorder.mjs` | 仓库根的 `mindc*.js` | **16 passed, 0 failed, 2 exempt** | 每个入口单独起一个 `node` 进程导入，不得有循环依赖 |
 | `node ..\tools\layout.mjs` | `layout/` | **8 passed, 0 failed** | 编译两个程序，比对共享内存 manifest 的指纹；也可 `--check a.c b.c` |
 | `node ..\tools\parser.mjs` | 无用例目录（直接构造 `Lexer`/`Parser`） | **9 passed, 0 failed** | 语法错误后 AST 仍保留 typedef、全局变量和前后函数 |
 | `node ..\tools\runall.mjs` | 14 个目录：`suite/` `mem/` `arr/` `arr2/` `ptr2/` `stack/` `tests/` `uc/` `cases/` `exttests/` `hdr/` `t/` `big/` `u/` | **268/276**（8 个已知坏例以 KNOWN-GAP 如实上报，不算失败） | 能编译、能跑完不崩；带 `EXPECT:` 的还比对输出 |
 | `node ..\tools\cli.mjs` | 无新用例目录（复用上面的 `.c`） | **53 passed, 0 failed** | `mindc-cli.mjs` 的参数接线、退出码、输出文件与 `--json` 结构；单文件代码与直接调 `Compiler` 逐字节一致 |
+| `node ..\tools\sim-selftest.mjs` | 无用例目录（内置 golden fixtures） | **26 passed, 0 failed** | `sim.mjs` accurate 模式的 op/值/文本/RNG/tick 语义；不依赖 Mindustry |
+| `node ..\tools\live.mjs` | `live/`（及其 `live/peers/`） | **8 passed, 0 failed**（本机安装的 Mindustry build 158） | 用真实 Mindustry 的 `LExecutor`/`LogicBlock`/单位/display/世界处理器执行编译后的 `.mlog`，Node 端比对 JSON 快照 |
+| `node ..\tools\stdlib.mjs` | `stdlib/` | **2 passed, 0 failed**（accurate 1，live 1） | 标准库统一入口：`BACKEND: accurate` 走 JS accurate 模拟器，`BACKEND: live`（或带 `LIVE-*`）走真实 Mindustry；两后端断言共用；支持 `--json`/`--strict-live` |
+
+另有测量工具 `node ..\tools\size.mjs <file.c|--code ...>`：输出 normal 与 `#pragma noinline`
+两种编译结果的指令数、字节数、内存块/堆 cell、栈帧、共享布局 hash、目标版本与推断最低版本；
+支持 `--memory`、`--json`、`--max-instructions N`、`--max-heap N`。标准库文档中的开销数字
+应由该工具实测生成/校验。
+
+`live.mjs` 是可选的真实引擎后端，不进入旧 runner 的默认路径。它需要：
+
+- 外部 Java harness 源码目录，默认 `../mindustry-live-harness`，可用 `MINDUSTRY_LIVE_HARNESS` 覆盖；
+- Mindustry 安装或 jar：`MINDUSTRY_HOME` / `MINDUSTRY_JAR`（默认探测 `D:\Applications\Mindustry\latest\jre\desktop.jar`）；
+- Java 运行时：优先用 jar 所在 `jre/bin/java`，可用 `MINDUSTRY_JAVA` 覆盖；
+- 编译 harness 用 `javac`，可用 `MINDUSTRY_JAVAC` 覆盖；类文件缓存在系统临时目录，不会写入仓库。
+- 不把 Mindustry jar、源码或 GPL 代码提交进本 MIT 仓库；无运行环境时可用 `--allow-missing` 显式跳过。
 
 默认给三块 64 格内存（`bank1`、`bank1b` 为 private，`bank2` 为 shared），目标版本 154.3。
 `cli.mjs` 例外：它跑的是 `mindc-cli.mjs` 本身，命令行默认不链接内存（用例自己传 `-m`）。
@@ -75,6 +91,44 @@
 | `KNOWN-GAP: <理由>` | `negative/`、`runall/` | 今天达不到标准（`negative/` 是编译器接受它）；如实上报，不算通过。`runall.mjs` 还会在它开始通过时点名注解过期 |
 | `EXPECT: a b c` | `runall/` | 期望输出，与 `check.mjs` 同样的逐行比对；runall 目录里只有 6 个文件带它 |
 
+### `live/` 真实 Mindustry 注解
+
+`live.mjs` 用 `LIVE-*` 注释描述真实世界，用断言注解检查 harness 返回的 JSON 快照。
+`LIVE` 注解缺省 `ticks=4`；`LIVE-DEVICE`/`LIVE-UNIT` 里的坐标是 **tile 坐标**（真实单位内部像素坐标是 tile × 8）。
+
+| 注解 | 含义 |
+|---|---|
+| `LIVE: ticks=N graphics=true/false logicUpdate=true/false width=W height=H` | 场景参数；`graphics=true` 允许真实 `DrawI` 打包显示命令 |
+| `LIVE-DEVICE: name=message1 block=message x=10 y=10 [team=sharded] [enabled=false] [text=...] [memory=0,0]` | 放置真实建筑；`block` 支持标准内容名及 `memory`/`display`/`processor`/`switch` 等别名 |
+| `LIVE-PROCESSOR: name=proc1 block=world-processor x=5 y=5 [team=sharded] [ipt=8]` | 覆盖主处理器（默认 `logic-processor` @ 5,5） |
+| `LIVE-PEER: name=procA file=peers/a.c x=5 y=5 [block=logic-processor] [ipt=8]` | 增加一个由独立 `.c` 编译出来的 peer 处理器 |
+| `LIVE-LINK: proc1 message1 cell1` | 指定处理器的精确链接顺序；不写时自动链接场景中声明的全部设备 |
+| `LIVE-UNIT: type=dagger team=sharded x=20 y=20 [flag=0] [rotation=0]` | 生成真实单位（坐标是 tile 坐标） |
+| `LIVE-RULE: waveSpacing 120` | 设置真实 `Rules` 字段（bool/数字/字符串） |
+| `LIVE-TILE: x=3 y=4 block=router [floor=... ore=... team=...]` | 初始化 tile 层 |
+| `LIVE-FLAG: ready` / `LIVE-OBSERVE: rulesField` | 初始 objective flags / 额外导出的规则字段 |
+| `EXPECT: <文本>` / `EXPECT-BUFFER: <文本>` / `EXPECT-BUFFER-NAMED: proc1 <文本>` | 主 message 板文本 / 主处理器文本缓冲 / 指定处理器文本缓冲精确比较 |
+| `EXPECT-APPROX: <容差> <v1> <v2> ...` | 从主 message 按空白/逗号取数字，逐项按容差比较 |
+| `MESSAGE: <name> <正则>` | 指定 message 板文本按整串正则比较（自动 `^...$`） |
+| `DEVICE: <name> <property> <value>` | 检查 `devices[name]`（如 `enabled false`、`config ...`） |
+| `MEM: <block> <idx> <value>` / `SHARED: ...` | 检查 memory 槽值 |
+| `UNIT-FLAG: <selector> <value>` / `UNIT-CONTROLLED: <selector> <bool>` | `selector` 是单元下标或单位类型，至少一个匹配单位满足断言 |
+| `UNIT-MOVED: <selector>` | 至少一个匹配单位离开 `LIVE-UNIT` 初始位置 |
+| `DISPLAY: <name> count N` / `types 0,1,4` / `command <idx> <field> <value>` | 检查真实 `LogicDisplayBuild.commands` 队列 |
+| `RULE: <field> <value>` / `STATE: <field> <value>` | 检查 `Rules` 字段 / `GameState` 字段 |
+| `FLAG: <name> <bool>` / `TILE: <x> <y> <prop> <value>` | 检查 objective flag / tile 快照 |
+| `SIZE-MAX: N` | 所有处理器真实指令数上限 |
+| `LIVE-EXPECT-ERROR: <substring>` | 故意让场景失败并检查错误文本；默认场景必须 `ok:true` |
+
+### `stdlib/` 后端选择与附加注解
+
+`stdlib/` 下的标准库测试由 `stdlib.mjs` 统一运行，细节见 `stdlib/README.md`：
+
+- `BACKEND: accurate`：走 JS `accurate` 后端，适合 timer/pid/control/math/text/collections 等纯算法测试；支持 `TICKS: N`、`MAX-STEPS: N`、`MEMORY: ...`、`MIN-VERSION: ...`。
+- `BACKEND: live`：走真实 Mindustry 后端；不写 `BACKEND` 时，含任意 `LIVE-*` 注解的测试自动归为 live。
+- 两后端共享 `live.mjs` 的断言解析器；因此 `EXPECT`/`EXPECT-BUFFER`/`EXPECT-APPROX`/`SIZE-MAX`/`MESSAGE`/`DEVICE`/`MEM`/`UNIT-*`/`DISPLAY`/`RULE`/`STATE`/`FLAG`/`TILE` 在两种后端写法一致。
+- 无 Mindustry 运行环境时 live 用例默认显式 skipped；加 `--strict-live` 则视为失败。本地验收标准库应运行 live 后端。
+
 `check/` 的 pragma 不变性：每个用例都会被加上各种 `optimize(...)` 变体**重跑一遍**，
 输出必须完全一致。**任何 pragma 都不得改变程序输出。** 目前只有
 t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编译，而
@@ -111,6 +165,8 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 | `cases/` | 3 | `runall.mjs` |
 | `stack/` | 3 | `runall.mjs`（`2dc683e` 起纳入；§3.3 修复后 3 个全部通过） |
 | `arr/` | 2 | `runall.mjs` |
+| `live/` | 8 | `live.mjs`（真实 Mindustry 后端；同时驱动 `live/peers/` 的 1 个对端） |
+| `stdlib/` | 2（+ `README.md`） | `stdlib.mjs`（按 `BACKEND:` 自动分派 accurate/live） |
 
 有 runner 不等于断言密：`check/` 每个用例都比对输出，而 `runall.mjs` 那 276 个的
 门槛只是「能编译、跑完不崩」，runall 目录里只有 6 个文件带 `EXPECT:`（`suite/04_struct`、`mem/d1`、`ptr2/p1`、`tests/compound` 是最近补的四个）。
