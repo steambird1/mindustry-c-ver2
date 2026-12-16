@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 // at run time is `MemoryBlockInfo`, and it is a type name, so nothing here
 // reads a binding from `mindcGeneratorBase.js` while this module's body runs.
 import { MemoryBlockInfo } from "./mindcGeneratorBase.js";
-import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType, isSharedPointerType, isHandleArrayType } from "./mindcInfrastructure.js";
+import { widthOfType, normalizeImplementation, registerElementLayoutOf, packedStructLookupCompatible, isNameableRegisterStruct, HANDLE_OFFSET_MASK, pointerAddressSpaceOf, isSharedStorageType, isSharedPointerType, isHandleArrayType, isNamePointerType } from "./mindcInfrastructure.js";
 import { makeDiagnostic } from "./mindcDiagnostics.js";
 
 /*
@@ -1069,6 +1069,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 		
 		// 第一遍：收集类型定义（typedef, struct, union）
         this.collectTypeDefinitions(ast);
+        // Boundary strings (builtins/extensions/forward typedefs) resolve once.
+        this.finalizePendingFunctionTypes();
 		// In-memory copies of struct types, made on demand by `&s`
 		this.memoryVariants = new Map();
 
@@ -1377,9 +1379,28 @@ export class SemanticAnalyzer extends ASTVisitor {
 		];
 
         builtins.forEach(func => {
+            const normalize = ref => (typeof ref === 'string')
+                ? (this.getTypeInfo(ref) ?? ref)
+                : ref;
+            const parameters = (func.parameters ?? []).map(param => {
+                if (typeof param === 'string') {
+                    return { name: null, type: normalize(param) };
+                }
+                if (param && typeof param === 'object' && 'type' in param) {
+                    return { ...param, type: normalize(param.type) };
+                }
+                return { name: null, type: normalize(param) };
+            });
             const symbol = new SymbolEntry(
                 func.name,
-                { returnType: func.returnType, parameters: func.parameters, hasVarArgs: func.hasVarArgs ?? false, nominalPointers: func.nominalPointers ?? [], special: func.special ?? null },
+                {
+                    returnType: normalize(func.returnType),
+                    returnTypeEval: func.returnTypeEval ?? null,
+                    parameters,
+                    hasVarArgs: func.hasVarArgs ?? false,
+                    nominalPointers: func.nominalPointers ?? [],
+                    special: func.special ?? null
+                },
                 this.currentScope,
                 'function'
             );
@@ -1410,25 +1431,16 @@ export class SemanticAnalyzer extends ASTVisitor {
 				// This will make them have a name
 				const aliasType = new TypeInfo(aliasName, 'function', 1);
 				aliasType.qualifiers = typedefNode.functionDefinition.pointerQualifiers;
+				const fnDefinition = typedefNode.functionDefinition;
 				aliasType.functionTo = new SymbolEntry(
 					aliasName,
 					{
-						returnType: typedefNode.functionDefinition.returnType.typeName,
-						parameters: typedefNode.functionDefinition.parameters.map(param => ({
+						returnType: this.typeInfoFromTypeNode(fnDefinition.returnType)
+							?? fnDefinition.returnType?.typeName,
+						parameters: fnDefinition.parameters.map(param => ({
 							name: param.name,
-							type: ((param) => {
-									/*
-									An array parameter keeps its dimensions on the
-									PARAMETER node, not on the type specifier -- so
-									`typedef void (*cb)(int s[3])` used to come out
-									as `cb{void || int}` and no array could ever be
-									handed to it.
-									*/
-									if (param.arrayDimensions?.length && !param.type?.arrayDimensions?.length) {
-										param.type.arrayDimensions = param.arrayDimensions;
-									}
-									return this.getTypeNameFromTypeNode(param.type);
-								})(param)
+							type: this.typeInfoFromTypeNode(param, { allowVLA: true })
+								?? this.getTypeNameFromTypeNode(param.type)
 						}))
 					},
 					this.globalScope,
@@ -1452,7 +1464,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				this.processEnumDefinition(typedefNode.type, this.currentScope);
 			}
 			let baseTypeName = this.getTypeNameFromTypeNode(typedefNode.type);
-			let baseType = this.getTypeInfo(baseTypeName);
+			let baseType = this.resolveBaseTypeFromSpecifier(typedefNode.type);
 			/*
 			`typedef struct P P;` itself declares the tag P as an incomplete
 			type. Its later definition fills this same object.
@@ -2027,39 +2039,28 @@ export class SemanticAnalyzer extends ASTVisitor {
 	
 	createAliasType(baseType, declarator, typedefNode = null) {
 		/*
-		An alias is a COPY of the whole base type, not a shell built from its
-		name and outermost size. Typedefs nest (`typedef int *p; typedef p *pp;`),
-		and a copy that drops `pointerTo` quietly turns `p` into a plain `int` --
-		a pointer that is only not one, which the first dereference crashes on.
-		`duplicate()` carries the whole chain, and every level keeps its own
-		qualifiers along with it.
+		An alias is built from the base specifier plus the ordered declarator
+		operations. This preserves pointer-to-array aliases and carries `near`
+		from the typedef's base type onto a pointer added by the typedef.
 		*/
+		const ops = [
+			...this.declaratorTypeOps(declarator),
+			...this.specifierPointerOps(typedefNode?.type)
+		];
 		let aliasType = baseType.duplicate();
+		if (!ops.length) return aliasType;
 
-		// 处理指针
-		if (declarator.pointerDepth > 0) {
-			let currentType = aliasType;
-			for (let i = 0; i < declarator.pointerDepth; i++) {
-				const ptrType = new TypeInfo('', 'pointer', 2);
-				ptrType.pointerTo = currentType;
-				ptrType.qualifiers = declarator.pointerQualifiers[i] || [];
-				currentType = ptrType;
+		const hasPointerOp = ops.some(op => op.kind === 'pointer');
+		let builtType = aliasType;
+		let vlaLevel = 0;
+		for (let index = ops.length - 1; index >= 0; index--) {
+			const op = ops[index];
+			if (op.kind === 'pointer') {
+				builtType = this.wrapPointerType(builtType, op.qualifiers);
+				continue;
 			}
-			return currentType;
-		}
-		
-		// 处理数组
-		if (declarator.arrayDimensions && declarator.arrayDimensions.length > 0) {
-			/*
-			A typedef array is built exactly like a variable's: the outermost
-			dimension is written first in the program (`int a[3][4]` is an array
-			of `int[4]`), so wrap from the innermost out. The array level shows
-			the base's qualifiers, as a variable's array layer does.
-			*/
-			const baseQualifiers = [...aliasType.qualifiers];
-			let arrayType = aliasType;
-			let vlaLevel = 0;
-			for (const dim of [...declarator.arrayDimensions].reverse()) {
+			if (op.kind === 'array') {
+				const dim = op.dimension;
 				let vlaDimension = null;
 				if (dim?.type === 'VlaStar') {
 					this.addError(
@@ -2090,29 +2091,28 @@ export class SemanticAnalyzer extends ASTVisitor {
 					}
 				}
 				const arrType = new TypeInfo('', 'array',
-					vlaDimension ? NaN : arrayType.size * ((typeof dim?.value === 'number') ? dim.value : 1));
+					vlaDimension ? NaN : builtType.size * ((typeof dim?.value === 'number') ? dim.value : 1));
 				arrType.arraySize = dim;
-				arrType.pointerTo = arrayType; // 使用pointerTo指向元素类型
-				arrType.qualifiers = [...baseQualifiers];
+				arrType.pointerTo = builtType;
+				arrType.qualifiers = [...(builtType.qualifiers ?? [])];
 				if (vlaDimension) {
 					arrType.isVLA = true;
 					arrType.vlaDimension = vlaDimension;
-				} else if (arrayType.isVLA === true) {
+				} else if (builtType.isVLA === true) {
 					arrType.isVLA = true;
 				}
-				arrayType = arrType;
+				builtType = arrType;
 				vlaLevel++;
+				continue;
 			}
-			if (arrayType.isVLA === true) {
-				if (typedefNode) {
-					typedefNode.vlaAliasTypes ??= [];
-					typedefNode.vlaAliasTypes.push(arrayType);
-				}
-			}
-			return arrayType;
+			// Function shapes take the dedicated function-pointer typedef path.
 		}
-		
-		return aliasType;
+		builtType = this.addNearToOuterPointer(builtType, aliasType.qualifiers ?? [], hasPointerOp);
+		if (builtType.isVLA === true && typedefNode) {
+			typedefNode.vlaAliasTypes ??= [];
+			typedefNode.vlaAliasTypes.push(builtType);
+		}
+		return builtType;
 	}
 	
 	/**
@@ -2284,6 +2284,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			if (!own || own.length === 0) return;
 			type.qualifiers = [...new Set([...(type.qualifiers ?? []), ...own])];
 		});
+		for (let i = 1; i < chain.length; i++) this.normalizeHandlePointer(chain[i]);
 		return chain[chain.length - 1];
 	}
 	
@@ -2469,23 +2470,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 		// 获取返回类型名称
 		// Added after correctional conversation.
 		this.checkOverloading(node);
-		const returnTypeName = this.functionReturnTypeName(node.returnType);
-		if (!returnTypeName) {
+		const returnTypeInfo = this.typeInfoFromTypeNode(node.returnType);
+		if (!returnTypeInfo) {
 			this.addError(`Invalid return type for function '${node.name}'`, node.returnType.location);
 			return;
 		}
+		const parameterInfos = node.parameters.map(param => ({
+			name: param.name,
+			type: this.typeInfoFromTypeNode(param, { allowVLA: true })
+				?? this.getTypeNameFromTypeNode(param)
+		}));
 
         // 创建函数符号
         if (!funcSymbol) {
             funcSymbol = new SymbolEntry(
                 node.name,
                 {
-                    returnType: this.functionReturnTypeName(node.returnType),
-                    parameters: node.parameters.map(param => ({
-                        name: param.name,
-                        type: this.getTypeNameFromTypeNode(param) /*param.type.typeName*/
-                        /* Modified in 5th conversation. Whether this is correct remains to be seen! */
-                    }))
+                    returnType: returnTypeInfo,
+                    parameters: parameterInfos
                 },
                 this.currentScope,
                 'function',
@@ -2493,13 +2495,10 @@ export class SemanticAnalyzer extends ASTVisitor {
             );
             this.currentScope.addSymbol(funcSymbol);
         } else {
-            funcSymbol.type.returnType = this.functionReturnTypeName(node.returnType);
-            funcSymbol.type.parameters = node.parameters.map(param => ({
-                name: param.name,
-                type: this.getTypeNameFromTypeNode(param)
-            }));
+            funcSymbol.type.returnType = returnTypeInfo;
+            funcSymbol.type.parameters = parameterInfos;
         }
-        funcSymbol.parameterSignature = this.parameterTypeNamesOf(node);
+        funcSymbol.parameterSignature = this.parameterTypeKeysOf(node);
         funcSymbol.isPrototype = !node.body;
         funcSymbol.isDefined = !!node.body;
         funcSymbol.declarationNode = node;
@@ -2581,7 +2580,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			`void f(struct pt *byname q)` -- the parameter itself carries the
 			member NAMES, so it must not be treated as a block/offset pair.
 			*/
-            if (this.hasByNameQualifier(param)) {
+            if (this.hasByNameQualifier(param) || isNamePointerType(gotType)) {
 				paramSymbol.usesNamePointer = true;
 				paramSymbol.forcedNamePointer = true;
 				/*
@@ -2675,19 +2674,20 @@ export class SemanticAnalyzer extends ASTVisitor {
      * @returns {void}
      */
     validateFunctionRedeclaration(existing, node) {
-        const returnType = this.functionReturnTypeName(node.returnType);
-        if (existing.type?.returnType && returnType !== existing.type.returnType) {
+        const returnType = this.typeInfoFromTypeNode(node.returnType);
+        if (existing.type?.returnType && returnType
+            && this.typeKeyOf(returnType) !== this.typeKeyOf(existing.type.returnType)) {
             this.addError(`Function '${node.name}' is redeclared with return type `
-                + `'${returnType}', previously '${existing.type.returnType}'`,
+                + `'${this.typeToString(returnType)}', previously '${this.typeToString(existing.type.returnType)}'`,
                 node.location,
                 {
                     code: 'E_SEMANTIC_RETURN_MISMATCH',
                     related: [{ message: 'previous declaration is here', location: existing.location }]
                 });
         }
-        const now = this.parameterTypeNamesOf(node);
+        const now = this.parameterTypeKeysOf(node);
         const before = existing.parameterSignature
-            ?? (existing.type?.parameters ?? []).map(p => String(p?.type ?? p));
+            ?? (existing.type?.parameters ?? []).map(p => this.typeKeyOf(p?.type ?? p));
         if (before.length !== now.length || before.some((t, i) => t !== now[i])) {
             this.addError(`Function '${node.name}' is redeclared with a different parameter list`,
                 node.location,
@@ -2783,9 +2783,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 		// 检查是否有存储类说明符
 		const storageClass = node.type.storageClass; // auto, register, static, extern
         
-        // 获取基础类型信息
-		
-        let baseType = this.getTypeInfo(baseTypeName);
+        // 获取基础类型信息（直接解析语法节点，不经过打印成字符串再解析）
+        let baseType = this.resolveBaseTypeFromSpecifier(node.type);
         if (!baseType) {
             this.addError(`Unknown type '${baseTypeName}'`, node.type.location);
             return;
@@ -2822,35 +2821,15 @@ export class SemanticAnalyzer extends ASTVisitor {
                 return;
             }
 
-            // 创建变量类型（处理指针和数组）
-            let finalType = varType;
+            // 创建变量类型（按结构化声明符顺序构造指针和数组）
 			let pointerAccess = false;
-            
-            // 处理指针
-            if (declarator.pointerDepth > 0) {
-                let currentType = finalType;
-                for (let i = 0; i < declarator.pointerDepth; i++) {
-                    const ptrType = new TypeInfo('', 'pointer', 2);
-                    ptrType.pointerTo = currentType;
-                    ptrType.qualifiers = declarator.pointerQualifiers[i] || [];
-                    currentType = ptrType;
-                }
-                finalType = currentType;
-				if (varType.qualifiers.includes('near') && !finalType.qualifiers.includes('near')) finalType.qualifiers.push('near');
-            } else {
-				if (baseType.functionTo) {
-					finalType.functionTo = baseType.functionTo;
-				}
-				// TODO: Check array support for typedef
-				if (baseType.arrayDimensions && baseType.arrayDimensions.length > 0) {
-					// baseType seems immutable so far
-					// array kind already inherited!
-					finalType.arraySize = baseType.arraySize;
-					finalType.arrayDimensions = baseType.arrayDimensions;
-				}
-			}
-            
-            // 处理数组
+			const declaredOps = this.declaratorTypeOps(declarator);
+			const topLevelArrayCount = declarator.arrayDimensions?.length ?? 0;
+			const elementTypeForInit = this.buildTypeFromOps(
+				varType, declaredOps.slice(topLevelArrayCount),
+				{ flatArrays: false }, declarator.location);
+			let finalType = varType;
+
 			/*
 			`int a[] = {3, 4, 5}`: the size is left out and taken from the
 			initializer instead. C only allows the OUTERMOST one to be left out,
@@ -2864,7 +2843,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			means, and avoids the embedded-array path seeing a CastExpression
 			(which has no element list).
 			*/
-			this.normalizeCompoundArrayInitializer(declarator, finalType);
+			this.normalizeCompoundArrayInitializer(declarator, elementTypeForInit);
 			this.deduceRemoteArrayDimensions(declarator);
 			/*
 			`char a[] = "hi"` is a C character array: expand the literal into
@@ -2877,10 +2856,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 				declarator.initializer.parent = declarator;
 			}
 			this.deduceArrayDimensions(declarator, baseType);
-            if (declarator.arrayDimensions && declarator.arrayDimensions.length > 0) {
-                let arrayType = finalType;
-                let vlaLevel = 0;
-                for (const dim of declarator.arrayDimensions.reverse()) {
+			// Deduction may have replaced open dimensions with new nodes.
+			for (let i = 0; i < topLevelArrayCount && i < declaredOps.length; i++) {
+				if (declaredOps[i].kind === 'array') {
+					declaredOps[i].dimension = declarator.arrayDimensions[i];
+				}
+			}
+
+			const hasPointerOp = declaredOps.some(op => op.kind === 'pointer');
+			let builtType = varType;
+			let vlaLevel = 0;
+			for (let index = declaredOps.length - 1; index >= 0; index--) {
+				const op = declaredOps[index];
+				if (op.kind === 'pointer') {
+					builtType = this.wrapPointerType(builtType, op.qualifiers);
+					continue;
+				}
+				if (op.kind === 'array') {
+					const dim = op.dimension;
 					/*
 					A dimension has to be known while compiling. A const of a
 					literal counts. A non-constant local dimension is a C99 VLA
@@ -2888,7 +2881,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 					length cell and dynamic stack allocation are handled later.
 					*/
 					let vlaDimension = null;
-					if (dim.type !== 'NumericLiteral') {
+					if (dim && dim.type !== 'NumericLiteral') {
 						const folded = this.constantDimensionOf(dim);
 						if (folded !== null) {
 							dim.value = folded;
@@ -2913,23 +2906,24 @@ export class SemanticAnalyzer extends ASTVisitor {
 								declarator.location);
 						}
 					}
-                    const arrType = new TypeInfo('', 'array',
-						vlaDimension ? NaN : arrayType.size * ((typeof dim.value === 'number') ? dim.value : 1));
-                    arrType.arraySize = dim;
-                    arrType.pointerTo = arrayType;
-					arrType.qualifiers = [...finalType.qualifiers];
+					const arrType = new TypeInfo('', 'array',
+						vlaDimension ? NaN : builtType.size * ((typeof dim?.value === 'number') ? dim.value : 1));
+					arrType.arraySize = dim;
+					arrType.pointerTo = builtType;
+					arrType.qualifiers = [...(builtType.qualifiers ?? [])];
 					if (vlaDimension) {
 						arrType.isVLA = true;
 						arrType.vlaDimension = vlaDimension;
-					} else if (arrayType.isVLA === true) {
+					} else if (builtType.isVLA === true) {
 						arrType.isVLA = true;
 					}
-                    arrayType = arrType;
+					builtType = arrType;
 					vlaLevel++;
-                }
-                finalType = arrayType;
-				//pointerAccess = true;
-            }
+					continue;
+				}
+				// Function shapes are handled by the typedef/function paths.
+			}
+			finalType = this.addNearToOuterPointer(builtType, varType.qualifiers ?? [], hasPointerOp);
 			/*
 			A type can become a VLA through a typedef as well as through the
 			declarator's own dimensions. Apply the same storage/lifetime rules
@@ -3164,7 +3158,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				? (finalType.pointerTo?.kind ?? null) : null;
 			if (finalType.kind === 'pointer' && !varSymbol.isRemote
 				&& !['struct', 'union'].includes(pointeeKind)
-				&& this.hasByNameQualifier(declarator)) {
+				&& (this.hasByNameQualifier(declarator) || isNamePointerType(finalType))) {
 				varSymbol.usesNamePointer = true;
 				varSymbol.forcedNamePointer = true;
 				/*
@@ -3306,6 +3300,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 					givenSymbol: varSymbol,
 					givenType: declarator.dataType
 				});
+				/*
+				`int (*p)[] = &h;` inherits the slice offset / read-only promise
+				of the handle whose cell p names, so `(*p)[i]` adds the offset
+				and writes through a read-only handle are refused.
+				*/
+				this.propagateHandlePointerFlags(varSymbol, declarator.initializer);
+				this.checkHandlePointerSource(finalType, declarator.initializer,
+					declarator.initializer.location ?? declarator.location);
                 
                 // 类型检查初始化表达式
                 const initType = this.getExpressionType(declarator.initializer);
@@ -3407,8 +3409,15 @@ export class SemanticAnalyzer extends ASTVisitor {
                     && !(declarator.getAttribute?.('openDimensionBinding') === true
                         && (this.sliceOfArrayExpression(declarator.initializer, initType)
                             || this.isSliceConditional(declarator.initializer)))) {
+                    const handleSpelling = this.isHandleCellAddress(declarator.initializer)
+                        && finalType?.kind === 'pointer'
+                        && !isHandleArrayType(finalType.pointerTo ?? null);
                     this.addError(
-                        `Cannot initialize '${this.diagnosticTypeName(finalType)}' with '${this.diagnosticTypeName(initType)}'`,
+                        handleSpelling
+                            ? `Cannot initialize '${this.diagnosticTypeName(finalType)}' with `
+                                + `'${this.diagnosticTypeName(initType)}': a handle cell is pointed at `
+                                + `by a pointer-to-handle ('int (*p)[]'), not an ordinary pointer`
+                            : `Cannot initialize '${this.diagnosticTypeName(finalType)}' with '${this.diagnosticTypeName(initType)}'`,
                         declarator.initializer.location
                     );
 				}
@@ -5362,20 +5371,20 @@ export class SemanticAnalyzer extends ASTVisitor {
 	typeInfoFromDeclarator(decl) {
 		if (!decl) return null;
 		const specifier = decl.type ?? null;
-		if (!specifier || specifier.isTypeInfo === true) {
-			return this.getTypeInfo(this.getTypeNameFromDeclarator(decl));
+		if (!specifier) return null;
+		const baseType = this.resolveBaseTypeFromSpecifier(specifier);
+		if (!baseType) return null;
+		let ops;
+		if (specifier.isTypeInfo === true) {
+			ops = this.declaratorTypeOps(decl);
+		} else {
+			ops = [
+				...this.declaratorTypeOps(decl),
+				...this.specifierPointerOps(specifier)
+			];
 		}
-		const node = Object.create(Object.getPrototypeOf(specifier));
-		Object.assign(node, specifier);
-		const specifierDepth = specifier.pointerDepth ?? 0;
-		const declaratorDepth = decl.pointerDepth ?? 0;
-		node.pointerDepth = specifierDepth + declaratorDepth;
-		node.pointerQualifiers = [
-			...(specifier.pointerQualifiers ?? []),
-			...(decl.pointerQualifiers ?? [])
-		];
-		node.arrayDimensions = decl.arrayDimensions ?? specifier.arrayDimensions ?? [];
-		return this.typeInfoFromTypeNode(node);
+		return this.buildTypeFromOps(baseType, ops, { flatArrays: true },
+			decl.location ?? specifier.location ?? null);
 	}
 
 	// 5th conversation
@@ -5385,119 +5394,367 @@ export class SemanticAnalyzer extends ASTVisitor {
 	// Priority adjusted manually !!!
 	// Also add pointer dereference manually
 	/**
-	 * Build the TypeInfo a cast's type node describes.
+	 * Build the ordered declarator operations (identifier outwards) from a
+	 * flat legacy node. Arrays written after the name come first; pointers are
+	 * stored inner-to-outer on the legacy node, so replay them outer-to-inner.
 	 *
-	 * `getTypeInfo(getTypeNameFromTypeNode(node))` cannot express an array of
-	 * pointers: the textual form `int*[2]` would be read as a pointer to an
-	 * array. Applying the pointer levels first and the array dimensions on the
-	 * outside preserves the abstract declarator's real shape, including
-	 * `struct P[2][2]` and `int *[2][2]`.
-	 *
-	 * @param {ASTNode?} typeNode
-	 * @returns {TypeInfo?}
+	 * Type nodes are converted to TypeInfo by `buildTypeFromOps()` directly;
+	 * their display text is never parsed back.
 	 */
-	typeInfoFromTypeNode(typeNode, options = {}) {
-		if (!typeNode) return null;
-		if (typeNode.isTypeInfo === true) return typeNode;
-
-		const baseNode = Object.create(Object.getPrototypeOf(typeNode));
-		Object.assign(baseNode, typeNode);
-		baseNode.pointerDepth = 0;
-		baseNode.pointerQualifiers = [];
-		baseNode.arrayDimensions = [];
-		let result = this.getTypeInfo(this.getTypeNameFromTypeNode(baseNode));
-		if (!result) return null;
-
-		const depth = typeNode.pointerDepth ?? typeNode.type?.pointerDepth ?? 0;
-		const levelQualifiers = typeNode.pointerQualifiers
-			?? typeNode.type?.pointerQualifiers ?? [];
-		for (let i = 0; i < depth; i++) {
-			const pointer = new TypeInfo('', 'pointer', 2);
-			pointer.pointerTo = result;
-			pointer.qualifiers = [...(levelQualifiers[i] ?? [])];
-			result = pointer;
+	opsFromLegacyParts(pointerDepth, pointerQualifiers, arrayDimensions) {
+		const ops = [];
+		for (const dimension of arrayDimensions ?? []) {
+			ops.push({ kind: 'array', dimension });
 		}
+		const depth = pointerDepth ?? 0;
+		for (let i = depth - 1; i >= 0; i--) {
+			ops.push({ kind: 'pointer', qualifiers: [...(pointerQualifiers?.[i] ?? [])] });
+		}
+		return ops;
+	}
 
-		const dimensions = typeNode.arrayDimensions ?? [];
-		if (dimensions.length > 0) {
-			const vlaDimensions = [];
-			const sizes = dimensions.map(dimension => {
-				if (!dimension) {
-					vlaDimensions.push(null);
-					return NaN;
-				}
-				if (dimension.type === 'VlaStar') {
-					/*
-					C99 `[*]` is only legal in a function prototype parameter.
-					The type keeps the star so a definition can bind the real
-					length; no expression is evaluated here.
-					*/
-					if (!options.allowVLA) {
-						this.addError(
-							`'[*]' is only allowed in a function prototype parameter`,
-							dimension.location ?? typeNode.location ?? null);
-					}
-					vlaDimensions.push({ star: true, expr: null, symbol: null });
-					return NaN;
-				}
-				const value = this.constantCaseValue(dimension);
-				if (value === undefined) {
-					/*
-					A non-constant bound in a parameter is a C99 VLA. Keep the
-					expression on the type; the function entry binds it to a
-					hidden length cell. Anywhere else it stays an open/unknown
-					dimension, as before.
-					*/
-					vlaDimensions.push(options.allowVLA ? { expr: dimension, symbol: null } : null);
-					return NaN;
-				}
+	/**
+	 * Ordered declarator operations of a declarator-like AST node
+	 * (Declarator, VariableDeclarator, Parameter or StructMember).
+	 */
+	declaratorTypeOps(node) {
+		if (!node) return [];
+		if (Array.isArray(node.derived)) {
+			return node.derived.map(op => ({
+				...op,
+				qualifiers: op.qualifiers ? [...op.qualifiers] : undefined
+			}));
+		}
+		return this.opsFromLegacyParts(node.pointerDepth, node.pointerQualifiers, node.arrayDimensions);
+	}
+
+	/** Pointer levels taken by parseTypeSpecifier, in identifier-outward order. */
+	specifierPointerOps(typeNode) {
+		const depth = typeNode?.pointerDepth ?? 0;
+		const quals = typeNode?.pointerQualifiers ?? [];
+		const ops = [];
+		for (let i = depth - 1; i >= 0; i--) {
+			ops.push({ kind: 'pointer', qualifiers: [...(quals[i] ?? [])] });
+		}
+		return ops;
+	}
+
+	/**
+	 * Resolve the base type of a type-specifier AST node without going through
+	 * its printed text. Pointers, arrays and declarator shape are applied by
+	 * the caller in the right order.
+	 */
+	resolveBaseTypeFromSpecifier(specNode) {
+		if (!specNode) return null;
+		if (specNode.isTypeInfo === true) return specNode.duplicate();
+		let name = specNode.typeName;
+		if (name === 'struct' || name === 'union') {
+			name = specNode.getAttribute?.('structOrUnionName') || name;
+		} else if (name === 'enum') {
+			name = specNode.getAttribute?.('enumName') || name;
+		}
+		if (!name && specNode.type === 'Identifier') name = specNode.name;
+		if (!name) return null;
+		const found = this.lookupTypeInfo(name);
+		if (!found) return null;
+		const base = (found.beingDefined || found.incomplete) ? found : found.duplicate();
+		const quals = specNode.getAttribute?.('qualifiers') ?? specNode.qualifiers ?? [];
+		if (quals.length > 0) {
+			base.qualifiers = [...new Set([...(base.qualifiers ?? []), ...quals])];
+		}
+		return base;
+	}
+
+	/**
+	 * A pointer whose pointee is a HANDLE array (`int (*p)[]`) points at the
+	 * one register that holds the packed handle. Such a register can only be
+	 * reached by its NAME, so the pointer itself is a one-word `byname` name
+	 * pointer -- the same representation `&h` produces. A fixed array pointee
+	 * (`int (*p)[N]`) is memory and keeps the ordinary block/offset pair.
+	 */
+	normalizeHandlePointer(type) {
+		if (!type || type.isTypeInfo !== true) return type;
+		if (type.kind !== 'pointer') return type;
+		const pointee = type.pointerTo;
+		if (!isHandleArrayType(pointee)) return type;
+		if ((pointee.qualifiers ?? []).includes('remote')) return type;
+		const quals = type.qualifiers ?? [];
+		if (!quals.includes('byname') && !quals.includes('byvaluename')) {
+			type.qualifiers = [...quals, 'byname'];
+		}
+		return type;
+	}
+
+	/** Wrap one pointer level. */
+	wrapPointerType(inner, qualifiers = []) {
+		const pointer = new TypeInfo('', 'pointer', 2);
+		pointer.pointerTo = inner;
+		pointer.qualifiers = [...new Set(qualifiers ?? [])];
+		return this.normalizeHandlePointer(pointer);
+	}
+
+	/** Build the flat array layer used by parameter/cast type nodes. */
+	wrapArrayFromDimensionNodes(element, dimensions, options = {}, location = null) {
+		const vlaDimensions = [];
+		const sizes = dimensions.map(dimension => {
+			if (!dimension) {
 				vlaDimensions.push(null);
-				return Math.trunc(value);
-			});
-			/*
-			Only the outermost `[*]` is supported: an inner one would decide
-			the row stride, and a prototype has no length for that stride.
-			*/
-			if (vlaDimensions.some((desc, index) => desc?.star && index > 0)) {
-				this.addError(
-					`Only the outermost array dimension may use '[*]'`,
-					typeNode.location ?? null);
+				return NaN;
 			}
-			let total = 1;
-			for (const size of sizes) total *= size;
-			const array = new TypeInfo('', 'array', total);
-			array.arraySize = sizes;
-			array.pointerTo = result;
-			if (options.allowVLA && vlaDimensions.some(desc => !!desc?.expr || desc?.star)) {
-				array.isVLA = true;
-				array.vlaDimensions = vlaDimensions;
+			if (dimension.type === 'VlaStar') {
+				/*
+				C99 `[*]` is only legal in a function prototype parameter.
+				The type keeps the star so a definition can bind the real
+				length; no expression is evaluated here.
+				*/
+				if (!options.allowVLA) {
+					this.addError(
+						`'[*]' is only allowed in a function prototype parameter`,
+						dimension.location ?? location ?? null);
+				}
+				vlaDimensions.push({ star: true, expr: null, symbol: null });
+				return NaN;
 			}
-			result = array;
+			const value = this.constantCaseValue(dimension);
+			if (value === undefined) {
+				/*
+				A non-constant bound in a parameter is a C99 VLA. Keep the
+				expression on the type; the function entry binds it to a
+				hidden length cell. Anywhere else it stays an open/unknown
+				dimension, as before.
+				*/
+				vlaDimensions.push(options.allowVLA ? { expr: dimension, symbol: null } : null);
+				return NaN;
+			}
+			vlaDimensions.push(null);
+			return Math.trunc(value);
+		});
+		/*
+		Only the outermost `[*]` is supported: an inner one would decide the
+		row stride, and a prototype has no length for that stride.
+		*/
+		if (vlaDimensions.some((desc, index) => desc?.star && index > 0)) {
+			this.addError(
+				`Only the outermost array dimension may use '[*]'`,
+				location ?? null);
 		}
+		let total = 1;
+		for (const size of sizes) total *= size;
+		const array = new TypeInfo('', 'array', total);
+		array.arraySize = sizes;
+		array.pointerTo = element;
+		if (options.allowVLA && vlaDimensions.some(desc => !!desc?.expr || desc?.star)) {
+			array.isVLA = true;
+			array.vlaDimensions = vlaDimensions;
+		}
+		return array;
+	}
+
+	/**
+	 * Build a TypeInfo from a resolved base and its ordered declarator
+	 * operations (identifier outwards). `flatArrays` reproduces the
+	 * parameter/cast convention where consecutive array brackets share one
+	 * array TypeInfo; otherwise each bracket becomes its own array layer.
+	 */
+	buildTypeFromOps(baseType, ops, options = {}, location = null) {
+		if (!baseType) return null;
+		let result = baseType;
+		const list = ops ?? [];
+		let index = list.length - 1;
+		while (index >= 0) {
+			const op = list[index];
+			if (op.kind === 'pointer') {
+				result = this.wrapPointerType(result, op.qualifiers);
+				index--;
+				continue;
+			}
+			if (op.kind === 'array') {
+				if (options.flatArrays) {
+					let start = index;
+					while (start > 0 && list[start - 1].kind === 'array') start--;
+					const dimensions = list.slice(start, index + 1).map(x => x.dimension);
+					result = this.wrapArrayFromDimensionNodes(result, dimensions, options, location);
+					index = start - 1;
+				} else {
+					result = this.wrapArrayFromDimensionNodes(result, [op.dimension], options, location);
+					index--;
+				}
+				continue;
+			}
+			if (op.kind === 'function') {
+				/*
+				Function/function-pointer types are still represented by the
+				dedicated typedef path; leave the inner type untouched here so
+				an unexpected node does not silently become something else.
+				*/
+				index--;
+				continue;
+			}
+			index--;
+		}
+
 		/*
 		`near int *p` is the language's spelling for a NEAR POINTER, not for a
 		pointer to a near int: a qualifier written in the declaration specifiers
-		describes the declared object's outermost pointer. Variable declarations
-		already do this (`visitVariableDeclaration` pushes the qualifier onto the
-		outermost pointer); parameters, casts and function return types go
-		through here, so they need the same rule.
+		describes the declared object's outermost pointer. A typedef carrying
+		`near` (`typedef near int intarr[3]`) transfers it to a pointer added
+		on top of that alias as well.
 		*/
-		const declaredPointerDepth = (typeNode.pointerDepth ?? 0)
-			+ (typeNode.type?.pointerDepth ?? 0);
-		const baseQualifiers = (typeNode.type && typeof typeNode.type === 'object')
-			? (typeNode.type.getAttribute?.('qualifiers') ?? typeNode.type.qualifiers ?? [])
-			: (typeNode.getAttribute?.('qualifiers') ?? typeNode.qualifiers ?? []);
-		let pointerLevel = result;
+		return this.addNearToOuterPointer(result, baseType.qualifiers ?? [],
+			list.some(op => op.kind === 'pointer'));
+	}
+
+	/** Resolve a type reference that may still be a boundary string. */
+	resolveTypeRef(ref) {
+		if (typeof ref === 'string') return this.getTypeInfo(ref);
+		return ref ?? null;
+	}
+
+	/** Whether a resolved/boundary type reference is `void`. */
+	isVoidType(ref) {
+		const type = this.resolveTypeRef(ref);
+		return !!type && type.kind === 'basic' && type.name === 'void';
+	}
+
+	/**
+	 * Stable structural key for type identity (overloads, redeclarations,
+	 * equality). Unlike `typeToString()` this is not a display format and is
+	 * never parsed back; equivalent nested/flat array representations collapse
+	 * to the same key.
+	 */
+	typeKeyOf(ref, options = {}) {
+		const t = this.resolveTypeRef(ref);
+		if (!t) return '?';
+		if (!t.isTypeInfo) return String(t);
+		const quals = [...new Set(t.qualifiers ?? [])]
+			.filter(q => !(options.ignoreQualifiers ?? []).includes(q))
+			.sort()
+			.join(',');
+		const qpart = quals ? `<${quals}>` : '';
+		if (t.kind === 'pointer') {
+			return `ptr${qpart}(${this.typeKeyOf(t.pointerTo, options)})`;
+		}
+		if (t.kind === 'array') {
+			const dims = [];
+			let current = t;
+			while (current?.kind === 'array') {
+				const raw = current.arraySize;
+				const entries = Array.isArray(raw) ? raw : [raw];
+				for (const entry of entries) {
+					if (typeof entry === 'number') {
+						dims.push(Number.isFinite(entry)
+							? String(entry)
+							: (options.vlaPlaceholder ? String(options.vlaPlaceholder) : 'vla'));
+					} else if (entry === null || entry === undefined) {
+						dims.push('[]');
+					} else if (typeof entry.value !== 'undefined') {
+						const value = Number(entry.value);
+						dims.push(Number.isFinite(value)
+							? String(value)
+							: (options.vlaPlaceholder ? String(options.vlaPlaceholder) : 'vla'));
+					} else {
+						dims.push(options.vlaPlaceholder ? String(options.vlaPlaceholder) : 'vla');
+					}
+				}
+				current = current.pointerTo ?? null;
+			}
+			return `arr[${dims.join('][')}](${this.typeKeyOf(current, options)})`;
+		}
+		if (t.kind === 'function') {
+			const signature = t.functionTo?.type ?? t.functionTo ?? null;
+			const ret = signature?.returnType ?? 'void';
+			const params = (signature?.parameters ?? [])
+				.map(param => this.typeKeyOf(param?.type ?? param, options))
+				.join(',');
+			return `fn${qpart}(${this.typeKeyOf(ret, options)};${params})`;
+		}
+		if (t.kind === 'struct' || t.kind === 'union') {
+			return `${t.kind}:${t.name ?? ''}${qpart}`;
+		}
+		return `${t.kind ?? '?'}:${t.name ?? ''}${qpart}`;
+	}
+
+	/**
+	 * Resolve any function-signature type names that were kept pending until
+	 * source typedefs and extension types were registered. After this the
+	 * compiler's own function types are TypeInfo objects; the only strings
+	 * left are truly unknown types (which will be reported when used).
+	 */
+	finalizePendingFunctionTypes() {
+		const normalizeType = ref => {
+			if (typeof ref !== 'string') return ref;
+			return this.getTypeInfo(ref) ?? ref;
+		};
+		for (const symbol of this.globalScope?.getAllSymbols?.() ?? []) {
+			if (symbol.kind !== 'function' || !symbol.type) continue;
+			symbol.type.returnType = normalizeType(symbol.type.returnType);
+			if (Array.isArray(symbol.type.parameters)) {
+				symbol.type.parameters.forEach(param => {
+					if (param && typeof param === 'object' && 'type' in param) {
+						param.type = normalizeType(param.type);
+					}
+				});
+			}
+		}
+		for (const entry of this.typeTable?.values?.() ?? []) {
+			const signature = entry?.functionTo?.type;
+			if (!signature || entry.kind !== 'function') continue;
+			if ('returnType' in signature) signature.returnType = normalizeType(signature.returnType);
+			if (Array.isArray(signature.parameters)) {
+				signature.parameters.forEach(param => {
+					if (param && typeof param === 'object' && 'type' in param) {
+						param.type = normalizeType(param.type);
+					}
+				});
+			}
+		}
+	}
+
+	/** Apply the language rule that declaration-specifier `near` qualifies the outer pointer. */
+	addNearToOuterPointer(type, baseQualifiers, hasPointer) {
+		if (!type || !hasPointer || !(baseQualifiers ?? []).includes('near')) return type;
+		let pointerLevel = type;
 		while (pointerLevel?.kind === 'array') pointerLevel = pointerLevel.pointerTo;
-		if (declaredPointerDepth > 0
-			&& baseQualifiers.includes('near')
-			&& pointerLevel?.kind === 'pointer'
-			&& pointerLevel.isNear?.() !== true) {
+		if (pointerLevel?.kind === 'pointer' && pointerLevel.isNear?.() !== true) {
 			pointerLevel.qualifiers = [
 				...new Set([...(pointerLevel.qualifiers ?? []), 'near'])
 			];
 		}
-		return result;
+		return type;
+	}
+
+	typeInfoFromTypeNode(typeNode, options = {}) {
+		if (!typeNode) return null;
+		if (typeNode.isTypeInfo === true) return typeNode;
+
+		const isWrapper = typeNode.type && typeof typeNode.type === 'object'
+			&& (typeNode.type.type === 'TypeSpecifier'
+				|| typeNode.type.isTypeInfo === true
+				|| typeof typeNode.type.typeName === 'string');
+		const specNode = isWrapper ? typeNode.type : typeNode;
+		const baseType = this.resolveBaseTypeFromSpecifier(specNode);
+		if (!baseType) return null;
+
+		let ops;
+		if (isWrapper) {
+			// Parameter/member/declarator: its own derived chain, then the
+			// leading `*`s parseTypeSpecifier already consumed.
+			ops = [
+				...this.declaratorTypeOps(typeNode),
+				...this.specifierPointerOps(specNode)
+			];
+		} else {
+			// Standalone abstract type node (cast, compound literal, return
+			// type). Its pointer and array fields together describe the whole
+			// abstract declarator.
+			ops = this.opsFromLegacyParts(
+				typeNode.pointerDepth,
+				typeNode.pointerQualifiers,
+				typeNode.arrayDimensions
+			);
+		}
+		return this.buildTypeFromOps(baseType, ops, { ...options, flatArrays: true },
+			typeNode.location ?? specNode.location ?? null);
 	}
 
 	// This function doesn't case const qualifier
@@ -5585,29 +5842,16 @@ export class SemanticAnalyzer extends ASTVisitor {
     }
 
 	/**
-	 * The type name a function's return type is stored under.
-	 *
-	 * `getTypeNameFromTypeNode()` alone keeps `near int *f()` as the text
-	 * `near int*`, which `getTypeInfo()` reads as a FAR pointer to a near int.
-	 * The declared spelling means a near POINTER, so a near-qualified pointer
-	 * return type is resolved to a TypeInfo first and printed back from that.
+	 * Display name for a function declaration's return type. Resolution itself
+	 * is done by `typeInfoFromTypeNode()`; this helper only formats the result.
 	 *
 	 * @param {any} typeNode A function declaration's `returnType`.
 	 * @returns {string|null}
 	 */
 	functionReturnTypeName(typeNode) {
-		const name = this.getTypeNameFromTypeNode(typeNode);
-		if (!name || !typeNode) return name;
-
-		const declaredPointerDepth = (typeNode.pointerDepth ?? 0)
-			+ (typeNode.type?.pointerDepth ?? 0);
-		const baseQualifiers = (typeNode.type && typeof typeNode.type === 'object')
-			? (typeNode.type.getAttribute?.('qualifiers') ?? typeNode.type.qualifiers ?? [])
-			: (typeNode.getAttribute?.('qualifiers') ?? typeNode.qualifiers ?? []);
-		if (declaredPointerDepth === 0 || !baseQualifiers.includes('near')) return name;
-
 		const info = this.typeInfoFromTypeNode(typeNode);
-		return info ? this.typeToString(info) : name;
+		if (info) return this.typeToString(info);
+		return typeNode ? this.getTypeNameFromTypeNode(typeNode) : null;
 	}
 
     visitIdentifier(node) {
@@ -6015,22 +6259,61 @@ export class SemanticAnalyzer extends ASTVisitor {
 				
 			case '&': // 取地址操作
 				/*
-				A handle member is a NAME, not storage: `&q.data` would have to
-				point at the one cell that holds the packed helper, and a
-				pointer to a handle is not something this dialect supports.
-				The binding spelling is the assignment.
+				`&q.data`: a handle member of a register struct is ONE named
+				register (`X.data`), so its address is the NAME of that cell --
+				the same one-word `int[]* byname` pointer `&h` produces. The
+				struct must stay in registers for the name to keep meaning; a
+				struct already in memory has no register to name, so that case
+				points at copying the handle into a handle variable instead.
 				*/
 				if (node.argument?.type === 'MemberExpression'
 					&& node.argument.memberInfo?.isHandleMember === true) {
-					const owner = node.argument.children?.[0] ?? null;
-					const ownerName = owner?.name ?? 'object';
-					this.addError(
-						`Cannot take the address of the handle member `
-						+ `'${ownerName}.${node.argument.memberInfo.name}': it is a handle, `
-						+ `not storage. Bind it with `
-						+ `'${ownerName}.${node.argument.memberInfo.name} = someArray;'`,
-						node.location);
-					return;
+					const memberExpr = node.argument;
+					const ownerNode = memberExpr.children?.[0] ?? null;
+					const owner = ownerNode?.type === 'Identifier'
+						? (ownerNode.symbol ?? this.currentScope?.lookup?.(ownerNode.name)
+							?? this.globalScope?.lookup?.(ownerNode.name) ?? null)
+						: null;
+					const ownerType = owner?.myType?.() ?? null;
+					const ownerName = owner?.name ?? ownerNode?.name ?? 'object';
+					const memberName = memberExpr.memberInfo?.name ?? 'data';
+					const isStruct = !!ownerType
+						&& (ownerType.kind === 'struct' || ownerType.kind === 'union');
+					const ownerInMemory = !isStruct
+						|| ownerType.isPointerImpl?.() === true
+						|| ownerType.isStrictPointerImpl?.() === true
+						|| owner?.isAddressed === true;
+					if (ownerInMemory) {
+						this.addError(
+							`Cannot take the address of the handle member '${ownerName}.${memberName}': `
+							+ `'${ownerName}' lives in memory, so the cell has an address rather than `
+							+ `a register name. Copy the handle to one of your own first: `
+							+ `'int h[] = ${ownerName}.${memberName}; int (*p)[] = &h;'`,
+							node.location);
+						return;
+					}
+					if ((this.targetVersion ?? 0) > 0 && this.targetVersion < 150) {
+						this.addError(
+							`Taking the address of the handle member '${ownerName}.${memberName}' stores `
+							+ `the cell's register NAME ('read/write @this'), which needs target version 150 `
+							+ `or newer`,
+							node.location);
+						return;
+					}
+					if (owner.kind === 'parameter') {
+						this.addWarning(
+							`'&${ownerName}.${memberName}' points at this function's own copy of the `
+							+ `struct parameter: rebinding the handle through it is not visible to the caller`,
+							node.location);
+					}
+					owner.memberAddressedByName = true;
+					node.setAttribute('handleMemberAddress', true);
+					const ptrType = new TypeInfo('', 'pointer', 2);
+					ptrType.pointerTo = argType;
+					ptrType.qualifiers = ['byname'];
+					if (argType?.isNear?.() === true) ptrType.qualifiers.push('near');
+					node.dataType = ptrType;
+					break;
 				}
 				// 检查操作数是否为左值
 				if (!this.isLValue(node.argument)) {
@@ -6122,8 +6405,13 @@ export class SemanticAnalyzer extends ASTVisitor {
 				(the same fact the code generator works from) would disagree with
 				what is actually emitted.
 				*/
+				const addressTarget = (node.argument?.type === 'Identifier')
+					? (node.argument.symbol
+						?? this.currentScope?.lookup?.(node.argument.name)
+						?? this.globalScope?.lookup?.(node.argument.name) ?? null)
+					: null;
 				if (argType && argType.isTypeInfo && argType.kind === 'array'
-						&& widthOfType(argType) === 1) {
+						&& (widthOfType(argType) === 1 || this.isHandleCellSymbol(addressTarget))) {
 					ptrType.qualifiers = ['byname'];
 				}
 				/*
@@ -6749,13 +7037,15 @@ export class SemanticAnalyzer extends ASTVisitor {
 				-- so asking for `.name` found nothing and no template was ever
 				seen.
 				*/
-				let t = p?.type ?? null;
-				if (t && typeof t === 'object' && !t.isTypeInfo) {
-					const fromNode = this.getTypeNameFromTypeNode(t)
-						?? this.getTypeNameFromDeclarator(p) ?? null;
-					t = fromNode ? this.getTypeInfo(fromNode) : null;
+				let t = p ?? null;
+				if (t?.isTypeInfo === true) {
+					t = t;
 				} else if (typeof t === 'string') {
-					t = this.getTypeInfo(t);
+					t = this.resolveTypeRef(t);
+				} else if (typeof t?.type === 'string') {
+					t = this.resolveTypeRef(t.type);
+				} else {
+					t = this.typeInfoFromTypeNode(t, { allowVLA: true });
 				}
 				return this.canonicalStructType(t?.kind === 'pointer' ? t.pointerTo : t);
 			});
@@ -6971,6 +7261,22 @@ export class SemanticAnalyzer extends ASTVisitor {
 				*/
 				const symbolType = symbol.myType?.() ?? null;
 				/*
+				The struct's handle member is already reached through a NAME
+				pointer (`int (*p)[] = &q.data;`), which needs q's registers to
+				stay put. Taking the struct's own address would move it into
+				memory and invalidate that name; say so instead of degrading it
+				silently.
+				*/
+				if (symbol.memberAddressedByName === true && symbolType
+					&& ['struct', 'union'].includes(symbolType.kind)) {
+					this.addError(
+						`Cannot take the address of '${symbol.name}': a handle member of it is `
+						+ `reached through a name pointer, which needs '${symbol.name}' to stay in `
+						+ `registers. Bind the handle through a handle variable of its own instead`,
+						node.location ?? symbol.location ?? null);
+					return;
+				}
+				/*
 				With a name-based pointer to a struct, taking the address no
 				longer forces the struct into memory: the pointer carries the
 				NAME of every member instead of an address.
@@ -6991,11 +7297,12 @@ export class SemanticAnalyzer extends ASTVisitor {
 							symbol.type = variant;
 						}
 					}
-				} else if (symbolType && symbolType.kind === 'array' && widthOfType(symbolType) === 1) {
+				} else if (symbolType && symbolType.kind === 'array'
+					&& (widthOfType(symbolType) === 1 || this.isHandleCellSymbol(symbol))) {
 					/*
-					A HANDLE array (an open dimension, or a remote array) is ONE
-					register, so its address is the NAME of that register. Nothing
-					here needs memory: keep the layout.
+					A HANDLE array (an open dimension, a handle bound to a slice,
+					or a remote array) is ONE register, so its address is the NAME
+					of that register. Nothing here needs memory: keep the layout.
 					*/
 					symbol.addressedByName = true;
 				}
@@ -7294,8 +7601,15 @@ export class SemanticAnalyzer extends ASTVisitor {
                 node.location);
             return true;
         }
-        const leftImpl = left?.member ? 'handle' : this.arrayImplementationOf(left?.symbol);
-        const rightImpl = right?.member ? 'handle' : this.arrayImplementationOf(right?.symbol);
+        const implOf = side => {
+            if (!side) return this.arrayImplementationOf(null);
+            if (side.member) return 'handle';
+            if (side.derefOf) return 'handle';
+            if (side.implementation) return side.implementation;
+            return this.arrayImplementationOf(side.symbol);
+        };
+        const leftImpl = implOf(left);
+        const rightImpl = implOf(right);
         const saidAs = impl => ({
             memory: 'an array in memory',
             handle: 'an array handle',
@@ -7407,6 +7721,58 @@ export class SemanticAnalyzer extends ASTVisitor {
      * @returns {{symbol?: any, member?: any, node: any, name: string, type: any}|null}
      */
     arrayCellOf(node) {
+        /*
+        `*p` where p points at an array. An OPEN pointee (`int (*p)[]`) is a
+        pointer to the one register holding a packed handle, so `*p` is a
+        handle cell: reading it yields the handle, `*p = src` rebinds it, and
+        `(*p)[i]` indexes through it. A FIXED pointee (`int (*p)[N]`) is just
+        a memory array reached through an address, so its cell is memory.
+        */
+        if (node?.type === 'UnaryExpression' && node.operator === '*') {
+            const arg = node.argument ?? null;
+            const argType = this.getExpressionType(arg) ?? arg?.dataType ?? null;
+            const pointee = node.dataType
+                ?? ((argType && argType.kind === 'pointer') ? argType.pointerTo : null);
+            if (!pointee || pointee.kind !== 'array') return null;
+            const pointerSymbol = arg?.type === 'Identifier'
+                ? (arg.symbol ?? this.currentScope?.lookup?.(arg.name)
+                    ?? this.globalScope?.lookup?.(arg.name) ?? null)
+                : null;
+            const label = arg?.type === 'Identifier' ? `*${arg.name}` : '*p';
+            if (isHandleArrayType(pointee)) {
+                return {
+                    symbol: null,
+                    member: null,
+                    node,
+                    name: label,
+                    type: pointee,
+                    isUnboundHandle: true,
+                    isConst: pointee.isConst?.() === true
+                        || pointerSymbol?.handleReadonly === true,
+                    handleReadonly: pointerSymbol?.handleReadonly === true,
+                    hasSliceOffset: pointerSymbol?.hasSliceOffset === true,
+                    kind: null,
+                    arrayAliasOf: null,
+                    derefOf: pointerSymbol,
+                    deref: true
+                };
+            }
+            return {
+                symbol: null,
+                member: null,
+                node,
+                name: label,
+                type: pointee,
+                isUnboundHandle: false,
+                isConst: pointee.isConst?.() === true,
+                handleReadonly: false,
+                hasSliceOffset: false,
+                kind: null,
+                arrayAliasOf: null,
+                derefOf: null,
+                implementation: 'memory'
+            };
+        }
         const symbol = this.symbolOfArrayExpression(node);
         if (symbol) {
             return {
@@ -8084,6 +8450,10 @@ export class SemanticAnalyzer extends ASTVisitor {
             cell.member.handleReadonly = true;
             return;
         }
+        if (cell.derefOf) {
+            cell.derefOf.handleReadonly = true;
+            return;
+        }
         this.makeSymbolReadonly(cell.symbol ?? cell);
     }
 
@@ -8100,7 +8470,153 @@ export class SemanticAnalyzer extends ASTVisitor {
             cell.member.handleHasSliceOffset = true;
             return;
         }
+        if (cell.derefOf) {
+            cell.derefOf.hasSliceOffset = true;
+            return;
+        }
         if (cell.symbol) cell.symbol.hasSliceOffset = true;
+    }
+
+    /**
+     * Whether a symbol is an array HANDLE CELL: a declared handle (`int h[];`,
+     * bound or not), a handle bound to a slice, or an open-dimension array
+     * parameter. Only such a cell can be pointed at by `int (*p)[]`.
+     *
+     * @param {SymbolEntry?} symbol
+     * @returns {boolean}
+     */
+    isHandleCellSymbol(symbol) {
+        if (!symbol || symbol.kind === 'function' || symbol.kind === 'type') return false;
+        const type = symbol.myType?.() ?? null;
+        if (!type || type.kind !== 'array') return false;
+        return symbol.isUnboundHandle === true
+            || symbol.arrayParamRep === 'handle'
+            || isHandleArrayType(type);
+    }
+
+    /**
+     * Check the initializer / right side / argument handed to a pointer to a
+     * HANDLE array (`int (*p)[]`). The pointee is the one register holding a
+     * packed handle, so the only valid source is the address of a handle
+     * CELL (or another such pointer). Pointing it at a fixed array (which has
+     * a block/offset address) is a different pointer type: `int (*p)[N]`.
+     *
+     * @param {TypeInfo?} pointerType
+     * @param {any} sourceNode
+     * @param {any} location
+     * @returns {boolean} true when an error was reported
+     */
+    checkHandlePointerSource(pointerType, sourceNode, location) {
+        if (!pointerType || pointerType.kind !== 'pointer') return false;
+        const pointee = pointerType.pointerTo ?? null;
+        if (!isHandleArrayType(pointee)) return false;
+        if ((this.targetVersion ?? 0) > 0 && this.targetVersion < 150) {
+            this.addError(
+                `A pointer to a handle cell stores the cell's register NAME `
+                + `('read/write @this'), which needs target version 150 or newer. `
+                + `Use a fixed-array pointer ('int (*p)[N]') or bind the handle directly`,
+                location);
+            return true;
+        }
+        if (!sourceNode || sourceNode.type !== 'UnaryExpression' || sourceNode.operator !== '&') {
+            return false;
+        }
+        const inner = sourceNode.argument ?? null;
+        if (!inner || inner.type !== 'Identifier') return false;
+        const target = inner.symbol
+            ?? this.currentScope?.lookup?.(inner.name)
+            ?? this.globalScope?.lookup?.(inner.name) ?? null;
+        if (!target) return false;
+        const targetType = target.myType?.() ?? null;
+        if (targetType?.kind !== 'array') {
+            this.addError(
+                `Cannot point a pointer-to-handle at '${inner.name}': it is not an array handle`,
+                location);
+            return true;
+        }
+        if (!this.isHandleCellSymbol(target)) {
+            const dims = this.arrayDimensionsOf(targetType);
+            const shown = dims.length > 0 && dims.every(d => Number.isFinite(Number(d)))
+                ? `[${dims[0]}]` : '[N]';
+            this.addError(
+                `Cannot point '${this.typeToString(pointerType)}' at '${inner.name}': a fixed `
+                + `array lives in memory and has a block/offset address, not a named handle cell. `
+                + `Use a pointer to a fixed array ('${this.innermostArrayElementOf(targetType)?.name ?? 'int'} `
+                + `(*p)${shown}') instead`,
+                location);
+            return true;
+        }
+        if (target.kind === 'parameter') {
+            const paramType = targetType;
+            this.addWarning(
+                `'&${inner.name}' points at this function's own copy of the handle parameter: `
+                + `rebinding through the pointer is not visible to the caller. Point at a handle `
+                + `variable with 'int h[];' or pass '&h' from the caller instead`,
+                location);
+        }
+        return false;
+    }
+
+    /**
+     * Whether an expression is `&` taken of a handle CELL (`&h`, `&q.data`).
+     * @param {any} node
+     * @returns {boolean}
+     */
+    isHandleCellAddress(node) {
+        if (!node || node.type !== 'UnaryExpression' || node.operator !== '&') return false;
+        const inner = node.argument;
+        if (!inner) return false;
+        if (inner.type === 'Identifier') {
+            const symbol = inner.symbol
+                ?? this.currentScope?.lookup?.(inner.name)
+                ?? this.globalScope?.lookup?.(inner.name) ?? null;
+            return this.isHandleCellSymbol(symbol);
+        }
+        return inner.type === 'MemberExpression' && inner.memberInfo?.isHandleMember === true;
+    }
+
+    /**
+     * A pointer to a handle cell (`int (*p)[] = &h;`) inherits the handle
+     * properties the access through it must honour: a sliced handle needs
+     * the packed start offset added, and a read-only handle must refuse
+     * writes through the pointer just like the handle itself.
+     *
+     * @param {SymbolEntry?} pointerSymbol
+     * @param {any} valueNode
+     * @returns {void}
+     */
+    propagateHandlePointerFlags(pointerSymbol, valueNode) {
+        if (!pointerSymbol || !valueNode) return;
+        const pointerType = pointerSymbol.myType?.() ?? null;
+        if (!pointerType || pointerType.kind !== 'pointer'
+            || !isHandleArrayType(pointerType.pointerTo ?? null)) return;
+        let target = null;
+        if (valueNode.type === 'UnaryExpression' && valueNode.operator === '&'
+            && valueNode.argument?.type === 'Identifier') {
+            target = valueNode.argument.symbol
+                ?? this.currentScope?.lookup?.(valueNode.argument.name)
+                ?? this.globalScope?.lookup?.(valueNode.argument.name) ?? null;
+        }
+        if (!target && valueNode.type === 'UnaryExpression' && valueNode.operator === '&'
+            && valueNode.argument?.type === 'MemberExpression') {
+            /*
+            `int (*p)[] = &q.data;` inherits the handle member's own flags
+            (it may have been bound to a slice, or declared read-only).
+            */
+            const memberInfo = valueNode.argument.memberInfo ?? null;
+            if (memberInfo?.isHandleMember === true) {
+                if (memberInfo.handleHasSliceOffset === true) pointerSymbol.hasSliceOffset = true;
+                if (memberInfo.handleReadonly === true) pointerSymbol.handleReadonly = true;
+                return;
+            }
+        }
+        if (!target) return;
+        if (target.hasSliceOffset === true || target.handleHasSliceOffset === true) {
+            pointerSymbol.hasSliceOffset = true;
+        }
+        if (target.handleReadonly === true || target.isConst === true) {
+            pointerSymbol.handleReadonly = true;
+        }
     }
 
     makeSymbolReadonly(symbol) {
@@ -8431,7 +8947,7 @@ export class SemanticAnalyzer extends ASTVisitor {
                 destination.location ?? node.location);
             return;
         }
-        const destinationImpl = destinationCell?.member
+        const destinationImpl = (destinationCell?.member || destinationCell?.deref)
             ? 'handle' : this.arrayImplementationOf(destinationSymbol);
         if (destinationImpl === 'handle') {
             this.addError(
@@ -8587,6 +9103,14 @@ export class SemanticAnalyzer extends ASTVisitor {
 
         if (!leftType || !rightType) {
             return;
+        }
+        if (node.operator === '=' && node.left.type === 'Identifier') {
+            const leftSymbol = node.left.symbol
+                ?? this.currentScope.lookup(node.left.name) ?? null;
+            this.propagateHandlePointerFlags(leftSymbol, node.right);
+        }
+        if (node.operator === '=' && leftType?.kind === 'pointer') {
+            this.checkHandlePointerSource(leftType, node.right, node.location);
         }
 
         /*
@@ -9424,6 +9948,20 @@ export class SemanticAnalyzer extends ASTVisitor {
 				node.setAttribute('lenofOfMemberHandle', argNode);
 				return true;
 			}
+			/*
+			`lenof(*p)` on a pointer to a handle cell (`int (*p)[]`): the
+			length rides in the packed handle that `*p` reads at run time.
+			Leave the call for the generator, which evaluates the dereference
+			and extracts bits 24..39.
+			*/
+			if (argNode.type === 'UnaryExpression' && argNode.operator === '*'
+				&& !argNode.dataType) this.visit(argNode);
+			if (argNode.type === 'UnaryExpression' && argNode.operator === '*'
+				&& isHandleArrayType(argNode.dataType ?? null)) {
+				node.dataType = this.getTypeInfo('int');
+				node.setAttribute('lenofOfDerefHandle', argNode);
+				return true;
+			}
 			if (argNode.type === 'Identifier') {
 				const sym = this.currentScope?.lookup(argNode.name) ?? null;
 				const symType = sym?.myType?.() ?? null;
@@ -9671,7 +10209,31 @@ export class SemanticAnalyzer extends ASTVisitor {
     }
 
     /**
-     * The parameter type list of a function declaration, as type names.
+     * The parameter type list of a function declaration, as resolved types.
+     * @param {any} node
+     * @returns {(TypeInfo|string)[]}
+     */
+    parameterTypeInfosOf(node) {
+        return (node?.parameters ?? []).map(param =>
+            this.typeInfoFromTypeNode(param, { allowVLA: true })
+                ?? this.getTypeNameFromTypeNode(param) ?? '?');
+    }
+
+    /**
+     * Structural type keys for a function's parameters (for overloading and
+     * redeclaration checks). Display text is not used as identity.
+     * @param {any} node
+     * @returns {string[]}
+     */
+    parameterTypeKeysOf(node) {
+        return this.parameterTypeInfosOf(node).map(type =>
+            (typeof type === 'string') ? `raw:${type}`
+                : this.typeKeyOf(type, { vlaPlaceholder: '__vla' }));
+    }
+
+    /**
+     * The parameter type list of a function declaration, as display names.
+     * Kept for diagnostics and external callers; not used as type identity.
      * @param {any} node
      * @returns {string[]}
      */
@@ -9710,8 +10272,8 @@ export class SemanticAnalyzer extends ASTVisitor {
                     }
                 });
             });
-            const paramTypes = this.parameterTypeNamesOf(func);
-            const signature = paramTypes.join(',');
+            const paramTypes = this.parameterTypeInfosOf(func);
+            const signature = this.parameterTypeKeysOf(func).join(',');
             let entries = byName.get(func.name);
             if (!entries) { entries = new Map(); byName.set(func.name, entries); }
             let entry = entries.get(signature);
@@ -10031,6 +10593,44 @@ export class SemanticAnalyzer extends ASTVisitor {
             handing it a handle would read the packed helper as an address.
             An open dimension (`int s[]`) is the form that takes a handle.
             */
+            /*
+            `f(&h)` where the parameter is `int (*)[]`: the pointer names the
+            caller's handle cell, so the callee inherits its slice offset and
+            its read-only promise. The handle itself is marked name-only so the
+            optimizer keeps its register name stable.
+            */
+            if (arg.type === 'UnaryExpression' && arg.operator === '&'
+                && paramType.kind === 'pointer'
+                && isHandleArrayType(paramType.pointerTo ?? null)) {
+                let targetSymbol = null;
+                let memberFlags = null;
+                if (arg.argument?.type === 'Identifier') {
+                    targetSymbol = arg.argument.symbol
+                        ?? this.currentScope.lookup(arg.argument.name) ?? null;
+                } else if (arg.argument?.type === 'MemberExpression'
+                    && arg.argument.memberInfo?.isHandleMember === true) {
+                    memberFlags = arg.argument.memberInfo;
+                }
+                if (targetSymbol) this.markArrayReachableByHandle(targetSymbol);
+                const hasSlice = targetSymbol?.hasSliceOffset === true
+                    || targetSymbol?.handleHasSliceOffset === true
+                    || memberFlags?.handleHasSliceOffset === true;
+                if (hasSlice) paramSymbol.hasSliceOffset = true;
+                const pointee = paramType.pointerTo ?? null;
+                const readonlyTarget = targetSymbol?.handleReadonly === true
+                    || targetSymbol?.isConst === true
+                    || memberFlags?.handleReadonly === true;
+                if (readonlyTarget && pointee?.isConst?.() !== true
+                    && !this.isReadonlyArrayType(pointee)) {
+                    const targetName = targetSymbol?.name
+                        ?? `${arg.argument?.children?.[0]?.name ?? 'object'}.${memberFlags?.name ?? 'member'}`;
+                    this.addError(
+                        `Cannot pass the read-only handle '${targetName}' to writable `
+                        + `pointer parameter '${paramSymbol.name}': declare its target 'const' `
+                        + `if the callee does not write`,
+                        arg.location);
+                }
+            }
             const argCell = this.arrayCellOf(arg);
             if (argCell?.member && paramType.kind === 'array'
                 && !this.hasOpenDimension(paramType)) {
@@ -10487,7 +11087,7 @@ export class SemanticAnalyzer extends ASTVisitor {
     autoRepresentationOf(template, index, arg, ast = null) {
         const param = (template.parameters ?? [])[index];
         if (!param) return 'unknown';
-        const type = this.getTypeInfo(this.getTypeNameFromTypeNode(param));
+        const type = this.typeInfoFromTypeNode(param, { allowVLA: true });
         /*
         Look at the PARAMETER before looking at the argument: whether there is
         anything to decide follows from the parameter alone.
@@ -10605,7 +11205,7 @@ export class SemanticAnalyzer extends ASTVisitor {
             const paramIsArray = (() => {
                 const p = (template.parameters ?? []).find(x => String(x?.name ?? '') === paramName);
                 if (!p) return false;
-                const t = this.getTypeInfo(this.getTypeNameFromTypeNode(p));
+                const t = this.typeInfoFromTypeNode(p, { allowVLA: true });
                 return !!t && t.kind === 'array';
             })();
             if (node.type === 'BinaryExpression'
@@ -10845,7 +11445,7 @@ export class SemanticAnalyzer extends ASTVisitor {
             and let the call sites (already rewritten) keep their pick.
             */
             this.overloadSets?.set(originalName,
-                instances.map(node => ({ node, paramTypes: this.parameterTypeNamesOf(node) })));
+                instances.map(node => ({ node, paramTypes: this.parameterTypeInfosOf(node) })));
         }
     }
 
@@ -11196,6 +11796,16 @@ export class SemanticAnalyzer extends ASTVisitor {
             if (node.type === 'AssignmentExpression' && node.operator === '=') {
                 return isUnboundSymbol(node.left);
             }
+            /*
+            `&a` hands the handle's CELL to whoever takes the pointer: a
+            `int (*p)[] = &a;` followed by `*p = b;`, or `bind(&a, b)`. That is
+            a binding point like `a = b;`, so a read textually AFTER it is
+            allowed and the handle counts as bound for the never-bound rule.
+            Reads BEFORE it still fail: the cell may not have been written yet.
+            */
+            if (node.type === 'UnaryExpression' && node.operator === '&') {
+                return isUnboundSymbol(node.argument);
+            }
             if (node.type === 'FunctionCall' || node.type === 'BuiltinCall') {
                 if ((node.callee?.name ?? node.functionName ?? null) !== 'vecalias') return null;
                 const first_ = node.arguments?.[0] ?? null;
@@ -11320,6 +11930,12 @@ export class SemanticAnalyzer extends ASTVisitor {
                 like the representation below.
                 */
                 if (notes?.slice === true) symbol.hasSliceOffset = true;
+                /*
+                A pointer parameter (`int (*p)[]`) is not an array value: the
+                representation notes below describe how an ARRAY arrives, and
+                saying "traditional" on a pointer would be meaningless.
+                */
+                if (symbol.myType?.()?.kind === 'pointer') continue;
                 /*
                 A version emitted for one representation already knows it:
                 re-deciding from the call-site notes would mix them back
@@ -11500,12 +12116,11 @@ export class SemanticAnalyzer extends ASTVisitor {
                 const want = entry.paramTypes[i];
                 const got = argTypes[i];
                 if (!got) continue;
-                if (String(got.name ?? got) === String(want)) continue;
-                if (node.arguments?.[i]?.type === 'StringLiteral') {
-                    const wantType = (typeof want === 'string') ? this.getTypeInfo(want) : want;
-                    if (this.isConstCharPointer(wantType)) { total += 1; continue; }
-                }
-                if (this.isTypeCompatible(want, got)) { total += 1; continue; }
+                const wantType = this.resolveTypeRef(want);
+                if (this.typeKeyOf(wantType) === this.typeKeyOf(got)) continue;
+                if (node.arguments?.[i]?.type === 'StringLiteral'
+                    && this.isConstCharPointer(wantType)) { total += 1; continue; }
+                if (this.isTypeCompatible(wantType ?? want, got)) { total += 1; continue; }
                 return -1;
             }
             return total;
@@ -11739,6 +12354,9 @@ export class SemanticAnalyzer extends ASTVisitor {
                 || this.isTypeCompatible(expectedType, argType)
                 || peelVariant(argType, expectedType)
                 || this.isFlatArrayCompatible(expectedType, argType);
+            if (expectedType?.kind === 'pointer') {
+                this.checkHandlePointerSource(expectedType, arg, arg.location ?? node.location);
+            }
             if (argType && expectedType && !compatible) {
                 this.addError(
                     `Argument ${index + 1} of '${node.callee.name}' expects '${this.diagnosticTypeName(expectedType)}', but got '${this.diagnosticTypeName(argType)}'`,
@@ -12376,20 +12994,17 @@ export class SemanticAnalyzer extends ASTVisitor {
         if (node.argument) {
 			if (this.currentFunction) {
                 const returnType = this.currentFunction.type.returnType;
-				const returnTypeInfo = this.getTypeInfo(returnType);
-				/*
-				A function's return type is stored as text and may have lost the
-				`const` qualifier on the pointee. Returning a literal still
-				materialises it as a read-only array; the pointer cannot write
-				through the array's declared constness either way.
-				*/
-				const returnsCharPointer = /\bchar\s*\*$/.test(String(returnType));
+				const returnTypeInfo = this.resolveTypeRef(returnType);
+				const returnsCharPointer = !!returnTypeInfo
+					&& returnTypeInfo.kind === 'pointer'
+					&& returnTypeInfo.pointerTo?.kind === 'basic'
+					&& returnTypeInfo.pointerTo?.name === 'char';
 				if (node.argument.type === 'StringLiteral'
 					&& (this.isConstCharPointer(returnTypeInfo) || returnsCharPointer)) {
 					node.argument = this.coerceStringLiteralToCharPointer(
 						node.argument, returnTypeInfo, node, returnsCharPointer);
 				}
-				node.dataType = this.getTypeInfo(returnType);
+				node.dataType = returnTypeInfo;
 				/*
 				Visit FIRST: `getExpressionType()` on an unvisited `@name`
 				cannot see the category annotation, so a return of
@@ -12401,9 +13016,9 @@ export class SemanticAnalyzer extends ASTVisitor {
 				});
                 const argType = this.getExpressionType(node.argument);
                 
-                if (returnType !== 'void' && argType && !this.isTypeCompatible(returnType, argType)) {
+                if (!this.isVoidType(returnTypeInfo) && argType && !this.isTypeCompatible(returnTypeInfo, argType)) {
                     this.addError(
-                        `Return type mismatch: expected '${returnType}', but got '${this.diagnosticTypeName(argType)}'`,
+                        `Return type mismatch: expected '${this.diagnosticTypeName(returnTypeInfo)}', but got '${this.diagnosticTypeName(argType)}'`,
                         node.argument.location
                     );
                 }
@@ -12412,7 +13027,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				this.visit(node.argument);
 			}
             
-        } else if (this.currentFunction && this.currentFunction.type.returnType !== 'void') {
+        } else if (this.currentFunction && !this.isVoidType(this.currentFunction.type.returnType)) {
             this.addError(`Function must return a value`, node.location);
         } else {
 			node.dataType = this.getTypeInfo('void');
@@ -12823,7 +13438,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 		strip(sourceType); strip(targetType);
 		// 'const' of the source does not matter (kept on the target only)
 		sourceType.qualifiers = sourceType.qualifiers.filter(item => item !== 'const');
-		return this.typeToString(sourceType) == this.typeToString(targetType);
+		return this.typeKeyOf(sourceType) === this.typeKeyOf(targetType);
 	}
 
 	/**
@@ -13028,7 +13643,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 		const specialContents = ['item_t', 'liquid_t', 'unit_t', 'block_t', 'content_t'];
 		
         // 相同类型总是兼容
-        if (this.typeToString(targetType) === this.typeToString(sourceType)) {
+        if (this.typeKeyOf(targetType) === this.typeKeyOf(sourceType)) {
             return true;
         }
 		/*
@@ -13090,7 +13705,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				const duplicateTarget = targetType.duplicate(), duplicateSource = sourceType.duplicate();
 				duplicateTarget.name = "";
 				duplicateSource.name = "";
-				return this.typeToString(duplicateTarget) === this.typeToString(duplicateSource);
+				return this.typeKeyOf(duplicateTarget) === this.typeKeyOf(duplicateSource);
 			}
 		}
         

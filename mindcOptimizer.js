@@ -819,6 +819,16 @@ export class Optimizer extends ASTVisitor {
 		};
 
 		/**
+		 * An array symbol that travels as ONE packed handle cell (`int h[];`,
+		 * `int h[] = slice(...)`, a handle parameter). Its address is the NAME
+		 * of that one register even when a static length carried over from a
+		 * slice makes `widthOfType` report two.
+		 */
+		const isHandleArraySymbol = symbol => isArraySymbol(symbol)
+			&& (symbol.isUnboundHandle === true || symbol.arrayParamRep === 'handle'
+				|| widthOfType(typeOfSymbol(symbol)) === 1);
+
+		/**
 		 * Whether the pointer itself lives in ANOTHER processor.
 		 *
 		 * `remote int *p = &rs;` and `int *byname remote q = remote(@this,
@@ -901,7 +911,7 @@ export class Optimizer extends ASTVisitor {
 				return classify(expr, scope);
 			}
 			if (expr.type === 'Identifier') {
-				const symbol = lookupName(scope, expr.name);
+				const symbol = scope?.lookup(expr.name) ?? expr.symbol ?? lookupName(scope, expr.name);
 				if (!symbol) return { kind: 'invalid', target: null, targetSymbol: null };
 				if (symbol.isSharedStorage === true) {
 					/*
@@ -922,7 +932,7 @@ export class Optimizer extends ASTVisitor {
 					NAME of that register, just like a scalar. A memory array has a
 					block/offset pair and no single register to name.
 					*/
-					if (widthOfType(typeOfSymbol(symbol)) === 1) {
+					if (isHandleArraySymbol(symbol)) {
 						if (symbol.isVolatile || symbol.isStatic || symbol.isPersistent
 							|| (symbol.isExtern && !symbol.isGlobal)) {
 							return { kind: 'invalid', target: null, targetSymbol: symbol };
@@ -958,7 +968,7 @@ export class Optimizer extends ASTVisitor {
 				if (!object || object.type !== 'Identifier') {
 					return { kind: 'invalid', target: null, targetSymbol: null };
 				}
-				const owner = scope?.lookup(object.name) ?? null;
+				const owner = lookupName(scope, object.name);
 				if (!owner) return { kind: 'invalid', target: null, targetSymbol: null };
 				if (owner.isSharedStorage === true) {
 					// A member of a shared object is reached through its block.
@@ -1025,7 +1035,7 @@ export class Optimizer extends ASTVisitor {
 					if (expr.operator !== '&') return { kind: 'invalid', target: null, targetSymbol: null };
 					return classifyAddress(expr.argument, scope);
 				case 'Identifier': {
-					const symbol = scope?.lookup(expr.name) ?? null;
+					const symbol = scope?.lookup(expr.name) ?? expr.symbol ?? lookupName(scope, expr.name);
 					if (!symbol) return { kind: 'invalid', target: null, targetSymbol: null };
 					if (isPointerSymbol(symbol)) {
 						return { kind: 'pointer', target: keyOf(symbol), targetSymbol: symbol };
@@ -1512,6 +1522,18 @@ export class Optimizer extends ASTVisitor {
 				+ ' let every pointer at that variable use the same representation'
 				+ ' (name pointers, or real addresses with a memory block linked).'));
 		}
+		/*
+		A handle member reached by name (`int (*p)[] = &q.data;`): the owner
+		struct must keep its registers and their names, so it is marked exactly
+		like a variable only ever reached through a name pointer.
+		*/
+		const markMemberAddressed = scope => {
+			scope?.symbols?.forEach(symbol => {
+				if (symbol?.memberAddressedByName === true) symbol.namePointersOnly = true;
+			});
+			(scope?.children ?? []).forEach(markMemberAddressed);
+		};
+		markMemberAddressed(this.globalScope);
 	}
 
 	/**
@@ -6346,6 +6368,12 @@ export class Optimizer extends ASTVisitor {
 		*/
 		if (symbol.addressedByName === true) return false;
 		/*
+		`&q.data` names a member register of a register struct, so q itself
+		looks unused; removing it would drop the storage of every member and
+		leave the name pointer pointing at registers nothing writes.
+		*/
+		if (symbol.memberAddressedByName === true) return false;
+		/*
 		A VLA bound is evaluated in generated code, so the optimizer's ordinary
 		read counting cannot see the use. Keep the referenced symbol alive.
 		*/
@@ -8996,6 +9024,20 @@ export class Optimizer extends ASTVisitor {
 			*/
 			const paramSymbol = funcNode.scope?.lookup?.(params[i]?.name) ?? null;
 			const paramType = paramSymbol?.myType?.() ?? params[i]?.dataType ?? null;
+			/*
+			The body takes the ADDRESS of this array parameter (`&s` passed to
+			`int (*p)[]`). Inlining turns an array parameter into an alias of
+			the caller's array, which is storage rather than the callee's one
+			handle cell; keep the real call so the handle copy exists.
+			*/
+			if (paramSymbol?.isAddressed === true
+				&& (paramType?.kind === 'array' || paramType?.kind === 'pointer')) return false;
+			/*
+			The body takes `&param.member` of a struct parameter: the member's
+			register name belongs to the callee's copy, which an inlined body
+			does not have.
+			*/
+			if (paramSymbol?.memberAddressedByName === true) return false;
 			/*
 			The BODY slices this parameter (`int b[] = slice(s, 1);`, `s[1]`
 			on a multidimensional parameter). The callee then reads a packed

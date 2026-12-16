@@ -19,7 +19,7 @@ Types with “*” symbol **cannot** be put in `struct` or as array type. (**It 
 | `item_t`, `liquid_t`, `object_t`, `block_t` | 1 | Representative of item/liquid/object/block(building)s |
 | `string_t` | 1 | Native **Mindustry string** value (string literals are `string_t`) |
 | `char` | 1 | Ordinary character/number; `char*` is a real pointer to characters |
-| Any pointer | 2 | |
+| Any pointer | 2 (1 for `*byname` / `int (*p)[]`) | A pointer to a handle cell (`int (*p)[]`) is a one-word name pointer. |
 | **A handle to an array** | 1 | An array that is not in this processor's memory, or has no length of its own. See [Array Handles](#array-handles). |
 
 `sizeof` and `widthof` are not the same question:
@@ -94,6 +94,49 @@ array copy. If both branches have the same known shape the static length is kept
 otherwise the length is read from the handle at run time. `sizeof(h)` is `1` in either
 case.
 
+### Pointer to a handle (`int (*p)[]`)
+
+`int (*p)[]` (and `typedef int h[]; h *p`) points at the **one register that holds a
+packed handle**, so it is a one-word name pointer (v150+, no memory block needed),
+the same representation `&a` has. `int (*p)[N]` is different: it points at a fixed
+memory array and is a two-word block/offset pointer.
+
+```c
+int mem[4] = {10, 20, 30, 40};
+int a[];                 // an unbound handle cell
+void main() {
+    a = mem;
+    int (*p)[] = &a;
+    print((*p)[1]);      // 20: reads the packed handle, then indexes through it
+    (*p)[2] = 77;        // write through the handle
+    print(lenof(*p));    // 4: length field of the packed handle
+    int other[2] = {5, 6};
+    *p = other;          // REBIND a: a now names `other`
+    print(a[0]);         // 5
+}
+```
+
+- `*p = src` on `int (*p)[]` **rebinds** the handle cell (`write` one word). This is
+  how an out-parameter is written: `void bind(int (*dst)[], int src[]) { *dst = src; }`
+  called as `bind(&a, mem);`. `h = *p;` copies the handle value.
+- `(*p)[i]` / `(*p)[i] = v` and `lenof(*p)` work through the packed handle; the slice
+  offset and read-only promise travel with `&h` (and with arguments passed to an
+  `int (*)[]` parameter), so a pointer to a sliced handle indexes the slice.
+- `int (*p)[N]` is a pointer to storage: `(*p)[i]` accesses memory directly, and
+  `*p = b` copies elements (the dialect's array-assignment rule, same as `int a[N];
+  a = b;`; C itself forbids array assignment).
+- A pointer to a handle can only be pointed at a **handle cell** (`&h` or
+  `&q.data` of a register struct): `int (*p)[] = &mem;` is refused with a hint to use
+  `int (*p)[N]`, and `int *p = &h;` is a type error (an ordinary pointer could
+  overwrite the handle cell with a raw number).
+- `&q.data` for a handle member of a register struct is a one-word name pointer to
+  that member register; the struct stays in registers. A struct already in memory has
+  no register name for the member, so `&q.data` is refused there: copy it to a local
+  handle first (`int h[] = q.data; int (*p)[] = &h;`).
+- `&s` where `s` is a handle parameter (or a struct parameter's handle member) is
+  allowed with a warning: the parameter is a copy, so rebinding through the pointer
+  does not affect the caller.
+
 ### Slices
 
 A slice is a **view of an element sequence**, named by the same one-cell handle.
@@ -150,7 +193,8 @@ Rules:
   object yields a read-only view.
 - A **handle member** (`q.data`, declared `int data[]`) is itself a packed
   handle: `int b[] = q.data;` and `slice(q.data, 1, 3)` reuse its cell directly,
-  as do `veccpy` and `vecalias` sources.
+  as do `veccpy` and `vecalias` sources. A register struct's handle member can be
+  pointed at with `int (*p)[] = &q.data;` (see [Pointer to a handle](#pointer-to-a-handle-int-p)).
 - An `encoded` constant table IS viewable: element `i` really is the i-th
   value, and its handle helper is already an index-to-element description
   (`select` over the literals). The view is **read-only** -- the table has no

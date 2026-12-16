@@ -185,7 +185,13 @@ export function isHandleArrayType(type) {
 	if (!type || type.isTypeInfo !== true || type.kind !== 'array') return false;
 	if (type.isVLA === true) return false;
 	const dims = type.arraySize;
-	if (dims === null || dims === undefined) return false;
+	/*
+	A missing size is the same statement as `[]`: a typedef such as
+	`typedef int harr[];` records `null` where a variable records `NaN`.
+	Both mean the type does not say how many elements there are, which is
+	what makes a handle.
+	*/
+	if (dims === null || dims === undefined) return true;
 	const list = Array.isArray(dims) ? dims : [dims];
 	const outer = list[0];
 	if (outer === undefined || outer === null) return true;
@@ -2409,7 +2415,8 @@ export class MemoryRefRet extends VariableRet {
 		two words first made the struct's leading members masquerade as a
 		pointer, so the member was read from the wrong place.
 		*/
-		if (this.type && (this.type.kind === 'struct' || this.type.kind === 'union')) {
+		if (this.type && (this.type.kind === 'struct' || this.type.kind === 'union'
+			|| (this.type.kind === 'array' && !isHandleArrayType(this.type)))) {
 			if (this.fixedLocation) {
 				// A compile-time constant address has to be materialized first.
 				const target = glob.tmp(this.type, 'pointer');
@@ -2980,7 +2987,30 @@ export class NamePointerRet extends PointerRet {
 		if (inner && inner.kind === 'pointer') {
 			return new NamePointerRet(glob, instructions, name, inner, this.temporary, null);
 		}
+		/*
+		A pointer to a HANDLE array (`int (*p)[]`) points at the one cell that
+		holds the packed handle. What `*p` reads IS that packed handle, so it
+		has to travel as an ArrayHandleRet: returning a plain reference made
+		`(*p)[i]` step `p_block`/`p_pos` (never written) and `print(*p)` print
+		the raw word. The cell name just read is the handle's base name.
+		*/
+		if (isHandleArrayType(inner)) {
+			return new ArrayHandleRet(glob, name, inner, 0, instructions,
+				this.handleSliceOffsetFlag());
+		}
 		return valueClassOf(glob, inner).create(glob, instructions, name, inner, this.temporary);
+	}
+
+	/**
+	 * Whether the handle cell this pointer names carries a slice offset.
+	 * The flag lives on the pointer variable (`int h[] = slice(...); int (*p)[] = &h;`)
+	 * or, for a pointer value, on the ret itself when `&h` built it.
+	 * @returns {boolean}
+	 */
+	handleSliceOffsetFlag() {
+		if (this.getAttribute?.('handleHasSliceOffset') === true) return true;
+		const symbol = this.getAttribute?.('relevantSymbol') ?? this.symbol ?? null;
+		return symbol?.hasSliceOffset === true || symbol?.handleHasSliceOffset === true;
 	}
 
 	/**
@@ -2995,8 +3025,23 @@ export class NamePointerRet extends PointerRet {
 			throw new InfrastructureNotImplementedExpection(
 				'a name pointer cannot point at a value that is not a single register');
 		}
-		const value = other.get().convertTo(inner ?? other.type);
 		const source = this.targetName ? `"${this.targetName}"` : this.name;
+		/*
+		`*p = src` for a pointer to a HANDLE cell rebinds the handle: the RHS
+		must already be a packed handle (`ArrayHandleRet`), and the store is
+		one `write` of its word into the named cell.
+		*/
+		if (isHandleArrayType(inner)) {
+			if (!(other instanceof ArrayHandleRet)) {
+				throw new InfrastructureNotImplementedExpection(
+					'a handle pointer can only be bound to a packed handle');
+			}
+			return new ArrayHandleRet(glob, other.name, inner, other.length ?? 0,
+				[this.instructions, other.instructions,
+					InstructionBuilder.write(other.name, '@this', source)],
+				other.hasOffset === true);
+		}
+		const value = other.get().convertTo(inner ?? other.type);
 		return valueClassOf(glob, inner).create(glob,
 			[this.instructions, value.instructions,
 				InstructionBuilder.write(value.name, '@this', source)],
@@ -6665,9 +6710,11 @@ export class ArrayHandleRet extends ArrayRet {
 		pointer.pointerTo = this.type;
 		pointer.qualifiers = ['byname'];
 		const target = glob.tmp(pointer, 'pointer');
-		return new NamePointerRet(glob,
+		const made = new NamePointerRet(glob,
 			[NamePointerRet.pointAt(glob, target, this.name)],
 			target, pointer, true, this.name);
+		if (this.hasOffset === true) made.setAttribute('handleHasSliceOffset', true);
+		return made;
 	}
 }
 

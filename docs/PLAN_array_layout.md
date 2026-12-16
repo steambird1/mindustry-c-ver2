@@ -463,6 +463,34 @@ run against the unmodified compiler and both fail — t159 with a compile error,
 `fn_arity_mismatch` with "refused, but with no message", which is the state the crash
 produced and the state no `MESSAGE:` assertion can catch.
 
+## 8.1 Pointers to handles and array pointers
+
+The declarator type-op rework gave `int (*p)[N]` and `int (*p)[]` their real shapes
+(pointer to array, not array). This stage made the rest of the pipeline agree:
+
+- An OPEN pointee (`int (*p)[]`, `typedef int h[]; h *p`) points at the one register
+  holding a packed handle, so the pointer is a one-word `byname` name pointer
+  (`wrapPointerType` normalises it; `isNamePointerType` drives the width and the
+  optimizer). It needs v150 (`read/write @this`). A FIXED pointee (`int (*p)[N]`)
+  stays a two-word block/offset pointer.
+- `NamePointerRet.fetch` returns an `ArrayHandleRet` for a handle pointee:
+  `(*p)[i]` indexes through the helper, `lenof(*p)` extracts the packed length,
+  `*p` is a handle value. `*p = src` rebinds the cell (`emitHandlePointerBind` packs
+  the RHS and writes one word through the name); `(*p)[i] = v` writes the element.
+  A fixed pointee's `*p = src` is the dialect's element copy (same as `a = b;`).
+- `&h` is a binding point for the never-bound rule; `&parameter` is allowed but
+  warned (the parameter is a copy). Slice offset and read-only flags propagate from
+  `&h` / `&q.data` and through `int (*)[]` arguments.
+- `&q.data` on a handle member of a register struct is a name pointer to that member
+  register (`X.data`); the struct stays in registers and conflicts with a later
+  `&q` (error). A struct already in memory refuses `&q.data` with the local-copy
+  workaround. `int *p = &q.data` stays refused as a type error.
+- Fixed-array pointer assign was already reachable through `veccpy(*p, b)`; `*p = b`
+  now takes the same copy path.
+- Tests: t405/t406 (parse shape, fixed pointers), t407–t415, nomem n19/n20, negative
+  cases for fixed-array target, memory-struct member, member/struct conflict and
+  v150.
+
 ## 9. Current baselines
 
 Reproduce from `testers/unit_tests`:

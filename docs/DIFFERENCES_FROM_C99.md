@@ -390,7 +390,8 @@ a = mem;          // 绑定；之后 a[2] 访问 mem[2]
 - **数组到数组的赋值**（两边都是真实数组存储）是逐元素复制，等价于 `veccpy`；不是 C 的“数组退化为指针”。
 - `vecalias(&a, b)` 是 `a = b;` 的绑定形式；`veccpy(a, b)` 是显式逐元素复制。
 - 句柄不能跨处理器直接传递（它打包的 helper 行号是本处理器的），`a = @this;` 会被拒绝。
-- 结构体也可以有句柄成员：`struct Q { int data[]; int n; };` 的 `data` 是 1 个 cell 的句柄，内存结构和寄存器结构都支持。成员必须在对象存在后绑定（`q.data = mem;`），之后 `q.data[i]`、`lenof(q.data)`、传给开放维度参数（`int s[]`）和条件绑定都可用；句柄成员本身也可以作为数组值/切片源：`int b[] = q.data;`、`slice(q.data, 1, 3)`、作为 `veccpy` 源和 `vecalias` 源都直接复用其打包单元。`&q.data`、以 `q.data` 作为 `vecalias`/`veccpy` 目标、初始化列表以及 union/remote/shared/const 句柄成员仍不支持。
+- 结构体也可以有句柄成员：`struct Q { int data[]; int n; };` 的 `data` 是 1 个 cell 的句柄，内存结构和寄存器结构都支持。成员必须在对象存在后绑定（`q.data = mem;`），之后 `q.data[i]`、`lenof(q.data)`、传给开放维度参数（`int s[]`）和条件绑定都可用；句柄成员本身也可以作为数组值/切片源：`int b[] = q.data;`、`slice(q.data, 1, 3)`、作为 `veccpy` 源和 `vecalias` 源都直接复用其打包单元。寄存器结构体的句柄成员可取地址：`int (*p)[] = &q.data;`（v150+；`q` 保持寄存器布局，之后对 `q` 取地址或把 `q` 推进内存会报冲突/拒绝），通过 `(*p)[i]`、`*p = src`（重绑定）和 `lenof(*p)` 使用；若 `q` 已在内存中，`&q.data` 被拒绝并提示先 `int h[] = q.data;` 再 `&h`。以 `q.data` 作为 `veccpy` 目标、初始化列表以及 union/remote/shared/const 句柄成员仍不支持。
+- **指向句柄的指针** `int (*p)[]`（以及 `typedef int h[]; h *p`）指向**装句柄的那一个寄存器**，是 1 字 `byname` 名字指针（v150+，不需要内存块）。`*p` 读出打包句柄（`ArrayHandleRet`）：`(*p)[i]` 通过 helper 取元素，`lenof(*p)` 运行时取长度，`(*p)[i] = v` 写入，`*p = src` **重绑定**该句柄单元（`bind(int (*dst)[], int src[]) { *dst = src; }` 的出参写法），`h = *p` 把句柄值拷给另一个句柄。指向定长数组的 `int (*p)[N]` 仍是 2 字内存指针：`(*p)[i]` 直接访问内存，`*p = b` 按方言既有数组赋值规则做**元素拷贝**（与 `int a[N]; a = b;` 一致；C 标准本身不允许数组赋值）。`int (*p)[]` 只能指向句柄单元（`&h`、`&q.data`）：`&定长数组` 会提示改用 `int (*p)[N]`；`int *p = &h` 类型不兼容并被拒绝（普通指针不能指向句柄单元，否则 `*p = 3` 会绕过句柄表示）。`&形参`（句柄形参或结构体形参的成员）允许但警告：形参是按值传入的副本，重绑定不会影响调用方。切片偏移和只读承诺会随 `&h` / 实参传给指针，`(*p)[i]` 自动加偏移，通过指向只读句柄的指针写入会被拒绝。
 - 结构体的**定长成员数组**是连续存储，同样可以作为数组元素序列：`int b[] = s.a;`、`slice(s.a, 1, 3)`、嵌套成员 `o.inner[1].row`、多维成员行 `o.grid[1]` 都以 runtime handle 表示，绑定时快照成员地址；写回、传参、重新绑定、`veccpy`/`vecalias` 都可用。`p->a` 也在绑定时快照指针所指地址，之后修改 `p` 不会改变已有视图。`const struct` 的成员数组只能绑定为 `const` 句柄或只读切片，写操作被拒绝。VLA 的整行视图（`int a[n][3]; int row[] = a[i];`）因运行期 stride 无法打包而明确拒绝；对 VLA 最内层连续元素做 `slice(a, ...)` 仍可用。
 
 ### 7.4 数组参数
@@ -443,6 +444,7 @@ const char* q = "hi";   // 只读字符数组；字面量被物化一次
 | `int *p` | 2 | 普通内存指针：块 + 偏移。 |
 | `int *byname p` | 1 | 名字指针：保存变量/成员的名字，访问时用 `write ... @this <name>`。 |
 | `int (*p)[4]`（数组指针） | 2 | 指向内存数组的块/偏移。 |
+| `int (*p)[]`（句柄指针） | 1 | 名字指针（v150+）：指向装句柄的那一个寄存器，见 §7.3。 |
 | `int *remote p` | 特殊 | 指针本身存储在另一个处理器，见 §9。 |
 
 `byname` 可以写在声明、参数、结构体成员上：
@@ -463,6 +465,7 @@ int *byname p = &w;
 | `&scalar`，开启 `byname`/`#pragma optimize(pointer)` 且变量可命名 | 1 字名字指针 |
 | `&array`，内存数组 | 2 字块/偏移 |
 | `&handle`，开放句柄/remote 数组/embedded 数组 | 1 字名字指针（指向句柄单元） |
+| `&q.data`，寄存器结构体的句柄成员 | 1 字名字指针（指向该成员寄存器；结构体不被推进内存） |
 | `&remoteVar` | 1 字名字指针（处理器 + 变量名） |
 
 `widthof(&x)` 和 `widthof(x)` 都可用于观察这些差异。
@@ -539,7 +542,7 @@ remote int *p = remote(processor1, qq);      // 指针本身在对端
 - 当复合字面量直接作为**数组声明的初始化器**时（`int a[3] = (int[]){...}`、`int a[] = (int[]){...}`），它初始化 `a` 自己的存储，不是 `a` 到隐藏对象的别名；元素类型、维度和长度会被校验。指针/表达式上下文仍保留隐藏对象。
 - cast 的抽象数组类型按“基类型 → 指针层级 → 数组维度”构造，因此 `(struct P[2][2])` 和 `(int *[2][2])` 保留真实形状。多维寄存器数组支持单 cell 元素和单寄存器叶子的 flat struct（含位域 storage、`byname` 成员）；普通指针/union/含数组的 struct 元素使用 memory 布局。
 - `handle` 是**一维 span**：多维数组可以传给 `int s[]`/`int s[N]` 并用行优先扁平下标访问；固定 `int s[2][3]` 参数保留形状，嵌套下标由编译器展平。handle 的 length 字段是 16 bit（最多 65535 个元素），set/get 行号和切片起点各 12 bit。memory 数组、`embedded` 数组和 `encoded` 常量表都可以切片（`g[i]`、`slice(x, s[, e])`），起点随句柄传递；`&a[i]` / `a + i` 是 memory 地址写法，embedded/encoded 上会被拒绝。`const` 句柄是只读值，常量表（encoded/packed）天生只读：它们能以只读句柄参与条件选择，也能被切片为只读视图，但写入、`veccpy`/`vecalias` 目标或传给可写参数都会被拒绝。
-- 嵌套 designator 和 union designator 暂不支持；多维数组指针 `int (*p)[3]` 暂不支持。
+- 嵌套 designator 和 union designator 暂不支持。（数组指针 `int (*p)[3]` 与句柄指针 `int (*p)[]` 已支持，见 §7.3。）
 - 前向声明：`struct P;`、`union P;`、`typedef struct P P;` 声明一个不完整类型；后续定义补全同一个类型对象。完成前只能通过指针使用它；按值声明变量/成员或 `sizeof` 会被拒绝。互指结构体和模板结构体（含 `auto` 成员）都可以这样写。
 - 函数原型：`int f(int);` 可以出现在定义之前，调用方不必先看到函数体。原型与定义按参数类型合并，重复原型合法；两个定义、返回类型不一致会报错。未调用的原型可以没有定义，调用了就会报 “declared but never defined”。`auto` 原型只加入模板条目，不自行展开版本。
 - 块作用域：块内允许函数原型、`struct`/`union` 定义或前向声明、typedef 和 enum。局部 tag/typedef 遮蔽外层同名类型，离开块后恢复；块内原型可以指向之后出现的全局定义。**不允许嵌套函数定义**。

@@ -826,6 +826,7 @@ export class Parser {
                 typeDeclarator.pointerDepth = declarator.pointerDepth;
                 typeDeclarator.pointerQualifiers = declarator.pointerQualifiers;
                 typeDeclarator.arrayDimensions = declarator.arrayDimensions;
+                typeDeclarator.derived = declarator.derived ?? [];
 				declarator.parent = typeDeclarator;
 				typeDeclarator.parent = typedefDecl;
                 declarators.push(typeDeclarator);
@@ -956,6 +957,7 @@ export class Parser {
         member.pointerDepth = declarator.pointerDepth;
         member.pointerQualifiers = declarator.pointerQualifiers;
         member.arrayDimensions = declarator.arrayDimensions;
+        member.derived = declarator.derived ?? [];
 		declarator.parent = member;
         return member;
     }
@@ -1179,6 +1181,7 @@ export class Parser {
             pointerDepth: declarator.pointerDepth,
             pointerQualifiers: declarator.pointerQualifiers,
             arrayDimensions: declarator.arrayDimensions,
+            derived: declarator.derived ?? [],
             location: declarator.location || paramType.location
         };
 
@@ -1190,6 +1193,7 @@ export class Parser {
         
         // 解析指针部分
         const pointerQualifiers = [];
+        const prefixPointerOps = [];
         let pointerDepth = 0;
         
         while (this.matchToken(TokenType.MULTIPLY)) {
@@ -1199,6 +1203,7 @@ export class Parser {
             // 解析指针限定符
             const qualifiers = this.parseTypeQualifiers();
             pointerQualifiers.push(qualifiers);
+            prefixPointerOps.push({ kind: 'pointer', qualifiers: [...qualifiers] });
         }
         
         // 解析直接声明符
@@ -1225,6 +1230,8 @@ export class Parser {
             }
             declarator.location = nameToken.location;
         }
+        if (!declarator) return null;
+        if (!Array.isArray(declarator.derived)) declarator.derived = [];
         
         // 解析数组和函数后缀
         while (true) {
@@ -1243,6 +1250,7 @@ export class Parser {
                 }
                 this.expectToken(TokenType.RIGHT_BRACKET);
                 declarator.arrayDimensions.push(dimension);
+                declarator.derived.push({ kind: 'array', dimension });
             }
             // 函数参数列表
             else if (this.matchToken(TokenType.LEFT_PAREN)) {
@@ -1262,16 +1270,48 @@ export class Parser {
 				
                 this.expectToken(TokenType.RIGHT_PAREN);
                 declarator.functionParams = params;
+                declarator.derived.push({ kind: 'function', params });
             }
             else {
                 break;
             }
 		}
-        
-		if (!declarator) return null;
-        // 设置指针信息
-        declarator.pointerDepth = pointerDepth;
-        declarator.pointerQualifiers = pointerQualifiers;
+
+        /*
+        Pointer prefixes are written before the direct declarator, so in the
+        C reading (identifier outwards) they come AFTER every suffix already
+        collected. `int * const * p` stores its pointers inner-to-outer in
+        `pointerQualifiers`, so replay them outer-to-inner here.
+        */
+        for (let i = prefixPointerOps.length - 1; i >= 0; i--) {
+            declarator.derived.push(prefixPointerOps[i]);
+        }
+
+        if (declarator.derived.some(op => op.kind === 'function')) {
+            // Function pointer typedef parsing still consumes the legacy
+            // fields directly; keep their historical shape.
+            declarator.pointerDepth = pointerDepth;
+            declarator.pointerQualifiers = pointerQualifiers;
+        } else {
+            /*
+            Legacy flat fields can only describe a type whose outermost shape
+            is arrays-of-pointers. Derive them from the ordered declarator so
+            `int (*a)[3]` is a POINTER (arrayDimensions empty), while every
+            legacy shape keeps the exact old fields.
+            */
+            const leadingArrays = [];
+            let index = 0;
+            while (index < declarator.derived.length
+                && declarator.derived[index].kind === 'array') {
+                leadingArrays.push(declarator.derived[index].dimension);
+                index++;
+            }
+            declarator.arrayDimensions = leadingArrays;
+            const pointerOps = declarator.derived.filter(op => op.kind === 'pointer');
+            declarator.pointerDepth = pointerOps.length;
+            declarator.pointerQualifiers = [...pointerOps].reverse()
+                .map(op => [...(op.qualifiers ?? [])]);
+        }
 
 		if (!isFunctionParam) {
 			if (this.matchToken(TokenType.ASSIGN)) {
@@ -1803,6 +1843,9 @@ export class Parser {
         varDeclarator.pointerDepth = declarator.pointerDepth;
         varDeclarator.pointerQualifiers = declarator.pointerQualifiers;
         varDeclarator.arrayDimensions = declarator.arrayDimensions;
+        varDeclarator.derived = Array.isArray(declarator.derived)
+            ? declarator.derived.map(op => ({ ...op, qualifiers: op.qualifiers ? [...op.qualifiers] : undefined }))
+            : [];
         varDeclarator.initializer = declarator.initializer;
         if (varDeclarator.initializer) {
             varDeclarator.initializer.parent = varDeclarator;
@@ -1812,11 +1855,23 @@ export class Parser {
             if (declarator.noInitLocation) varDeclarator.noInitLocation = declarator.noInitLocation;
         }
         if (first && type && type.pointerDepth > 0) {
+            /*
+            `parseTypeSpecifier` greedily takes leading `*`s; they are really
+            the innermost pointer levels of this declarator. In identifier-
+            outward order they come last, outer-to-inner.
+            */
+            for (let i = type.pointerDepth - 1; i >= 0; i--) {
+                varDeclarator.derived.push({
+                    kind: 'pointer',
+                    qualifiers: [...(type.pointerQualifiers?.[i] ?? [])]
+                });
+            }
             varDeclarator.pointerDepth += type.pointerDepth;
             type.pointerDepth = 0;
             varDeclarator.pointerQualifiers = varDeclarator.pointerQualifiers.concat(type.pointerQualifiers);
             type.pointerQualifiers = [];
         }
+        varDeclarator.derived = varDeclarator.derived ?? [];
         return varDeclarator;
     }
 

@@ -1768,8 +1768,9 @@ called `f` even when `a` was false.
   `sizeof`, file-scope literals); negatives for multiple scalar values, an
   over-long array and an unknown designated member.
 - Current limits: nested designators and union designators (also rejected for
-  declarations), and multidimensional array *pointers* (`int (*p)[3]`) are not
-  supported.
+  declarations). Multidimensional array pointers (`int (*p)[N]`) and pointers to
+  handle cells (`int (*p)[]`, including `&q.data` of register structs) are
+  supported since the declarator type-op rework (t405–t415).
 
 ### 7.33 Extern array representation and compound array initializers
 
