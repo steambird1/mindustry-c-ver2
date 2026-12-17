@@ -8933,8 +8933,13 @@ export class CodeGenerator extends ASTVisitor {
 			member), and `set()` writes through the member's name. Wrapping a
 			member that carries a name in a fresh NamePointerRet made reads work
 			but turned every assignment into a detached temporary.
+
+			For a handle member, `wantCell` asks for the writable name slot
+			(binding `p->data = arr`) while a read returns an ArrayHandleRet
+			whose packed word was read from the named register.
 			*/
-			return object.member(node.children[1].name, node.dataType);
+			return object.member(node.children[1].name, node.dataType,
+				wantCell, node.memberInfo ?? null);
 		}
 		/*
 		`p->m` on a remote struct pointer: one `read`/`write` of the member name
@@ -8948,7 +8953,8 @@ export class CodeGenerator extends ASTVisitor {
 		members are reached through the names the packet carries.
 		*/
 		if (object.getAttribute?.('isNameStructDeref') === true) {
-			return object.member(node.children[1].name, node.dataType);
+			return object.member(node.children[1].name, node.dataType,
+				wantCell, node.memberInfo ?? null);
 		}
 
 		/*

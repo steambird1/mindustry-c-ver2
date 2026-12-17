@@ -2588,7 +2588,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 					this.addError(
 						`Parameter '${paramSymbol.name}' is a byname pointer to '${pointee.name}', `
 						+ `which cannot be carried as a name packet: its members must be `
-						+ `single-register leaves, not arrays or memory aggregates`,
+						+ `single-register leaves, not fixed arrays or memory aggregates`,
 						param.location ?? gotType?.location ?? node.location);
 				} else {
 					paramSymbol.usesNamePointer = true;
@@ -4666,6 +4666,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 			const mt = m.type ?? m.memberType;
 			return mt && mt.isTypeInfo && (mt.kind === 'struct' || mt.kind === 'union');
 		})) return Infinity;
+		if (type.kind === 'array' && isHandleArrayType(type)) return 1;
 		if (type.kind === 'pointer' || type.kind === 'array') return 2;
 		if (type.kind !== 'struct' && type.kind !== 'union') return 1;
 		if (type.isPointerImpl?.()) return 2;
@@ -5236,7 +5237,7 @@ export class SemanticAnalyzer extends ASTVisitor {
 				|| !isNameableRegisterStruct(targetType))) {
 			this.addError(
 				`byname(&${inner.argument.name}) needs a register struct whose members are `
-				+ `single-register leaves; arrays and memory aggregates cannot be reached by name`,
+				+ `single-register leaves; fixed arrays and memory aggregates cannot be reached by name`,
 				node.location);
 			return true;
 		}

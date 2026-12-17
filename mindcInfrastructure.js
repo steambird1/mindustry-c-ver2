@@ -3235,6 +3235,20 @@ export class NameSlotRet extends VariableRet {
 				InstructionBuilder.write(operand, '@this', source)
 			], value.name, this.type, this.temporary);
 		}
+		if (isHandleArrayType(this.type)) {
+			const glob = this.glob;
+			/*
+			Binding through a name (`p->data = arr`) packs the handle into a
+			temporary and then writes that one word through the named cell.
+			`pointedSet` wants the packed-word view; wrap a bare one-word value
+			so both direct handles and the binder's temporary work.
+			*/
+			const value = other instanceof ArrayHandleRet
+				? other
+				: new ArrayHandleRet(glob, other.name, this.type, 0,
+					other.instructions ?? [], false);
+			return this.pointer.pointedSet(value);
+		}
 		return this.pointer.pointedSet(other);
 	}
 }
@@ -5629,11 +5643,12 @@ export const CATEGORY_ALIASES = {
 export function isFlatComponentType(type) {
 	if (!type || !type.isTypeInfo) return true;
 	/*
-	A handle member is one register, but it is not a plain value: the flat
-	"one member name = one scalar" representations (name-pointer structs,
-	packed single-cell structs) cannot reach the array behind it.
+	A handle member is ONE register holding the packed handle (helper entry
+	points, length, slice offset). It is a single flat component just like a
+	scalar: naming its register is enough, and element access goes through the
+	handle's own get/set helpers rather than naming each element.
 	*/
-	if (isHandleArrayType(type)) return false;
+	if (isHandleArrayType(type)) return true;
 	return type.kind !== 'struct' && type.kind !== 'union';
 }
 
@@ -5660,11 +5675,11 @@ export function isNameableRegisterStruct(type, depth = 0) {
 		const memberType = member.type ?? member.memberType;
 		if (!memberType || !memberType.isTypeInfo) return false;
 		/*
-		A handle member has a register of its own, but a name pointer can only
-		name values the caller can `read`; the array behind the handle is not
-		one of them.
+		A handle member is ONE register: the packed handle. Its register name is
+		exactly what a name packet stores for it; indexing that handle uses the
+		get/set helpers inside the packed word, not a name per element.
 		*/
-		if (isHandleArrayType(memberType)) return false;
+		if (isHandleArrayType(memberType)) continue;
 		if (memberType.kind === 'pointer') continue;
 		if (memberType.kind === 'struct') {
 			if (!isNameableRegisterStruct(memberType, depth + 1)) return false;
@@ -5842,9 +5857,28 @@ export class NameStructPointerRet extends PointerRet {
 	 * @param {TypeInfo?} memberType
 	 * @returns {VariableRet}
 	 */
-	member(memberName, memberType = null) {
+	member(memberName, memberType = null, wantCell = false, memberInfo = null) {
 		const glob = this.glob;
 		const type = memberType ?? memberTypeOf(glob, this.structType ?? this.type, memberName);
+		if (isHandleArrayType(type)) {
+			/*
+			`p.data` holds the NAME of the target's packed-handle register.
+			Reading it is one `read @this p.data` and the result is an
+			ArrayHandleRet; for a binding target (`wantCell`) the name slot is
+			returned so the packed word can be written back through it.
+			*/
+			const holder = new NamePointerRet(glob, [],
+				`${this.name}.${memberName}`, pointerTypeOf(glob, type), false);
+			if (memberInfo?.handleHasSliceOffset === true) {
+				holder.setAttribute('handleHasSliceOffset', true);
+			}
+			if (wantCell) return new NameSlotRet(glob, holder, type);
+			const value = holder.fetch(glob.tmp(type));
+			if (memberInfo?.handleHasSliceOffset === true && value instanceof ArrayHandleRet) {
+				value.hasOffset = true;
+			}
+			return value;
+		}
 		if (type?.kind === 'struct' && isNameableRegisterStruct(type)) {
 			return new NameStructPointerRet(glob, [], `${this.name}.${memberName}`,
 				pointerTypeOf(glob, type), false);
@@ -5986,9 +6020,26 @@ export class NameStructDerefRet extends StructRefRet {
 	 * @param {TypeInfo?} memberType
 	 * @returns {VariableRet}
 	 */
-	member(memberName, memberType = null) {
+	member(memberName, memberType = null, wantCell = false, memberInfo = null) {
 		const glob = this.glob;
 		const type = memberType ?? memberTypeOf(glob, this.structType, memberName);
+		if (isHandleArrayType(type)) {
+			const holder = new NamePointerRet(glob, [],
+				`${this.name}.${memberName}`, pointerTypeOf(glob, type), false);
+			if (memberInfo?.handleHasSliceOffset === true) {
+				holder.setAttribute('handleHasSliceOffset', true);
+			}
+			if (wantCell) {
+				const slot = new NameSlotRet(glob, holder, type);
+				slot.setAttribute('isSymbolic', true);
+				return slot;
+			}
+			const value = holder.fetch(glob.tmp(type));
+			if (memberInfo?.handleHasSliceOffset === true && value instanceof ArrayHandleRet) {
+				value.hasOffset = true;
+			}
+			return value;
+		}
 		if (type?.kind === 'struct' && isNameableRegisterStruct(type)) {
 			return new NameStructDerefRet(glob, [], `${this.name}.${memberName}`,
 				pointerTypeOf(glob, type), false);
@@ -6023,6 +6074,19 @@ export class NameStructDerefRet extends StructRefRet {
 		for (const m of members) {
 			const name = m.name ?? m.memberName;
 			const type = m.type ?? m.memberType;
+			if (isHandleArrayType(type)) {
+				/*
+				A handle member is one packed word: copy that word from the
+				source cell into the destination cell through their names.
+				*/
+				const dst = this.member(name, type, true, m);
+				const src = (typeof source.member === 'function')
+					? source.member(name, type, false, m) : source;
+				const value = src instanceof ArrayHandleRet
+					? src : src.get();
+				instructions.push(dst.set(value));
+				continue;
+			}
 			const dst = this.member(name, type);
 			const src = (typeof source.member === 'function') ? source.member(name, type) : source;
 			instructions.push(dst.set(src.get()));
