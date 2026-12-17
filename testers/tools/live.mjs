@@ -22,6 +22,14 @@ import { Compiler, defaultExtensions } from '../../mindc.js';
 import { AttributeClass } from '../../mindcBase.js';
 import { MemoryBlock } from '../../mindcGeneratorBase.js';
 import { annotationsOf, annotationText, hasBareAnnotation } from './annotations.mjs';
+import {
+	loadPresetForSource,
+	mergeNamed,
+	noMemoryRequested,
+	normalizePreset,
+	parseMemoryBlocks,
+	parseTargetVersion
+} from './presets.mjs';
 
 const TOOLS = import.meta.dirname ?? path.resolve('.');
 const ROOT = path.resolve(TOOLS, '..', '..');
@@ -169,6 +177,22 @@ function parseArray(value) {
 	return splitTokens(String(value).replace(/,/g, ' ')).map(parseScalar);
 }
 
+/** `copper:100,lead:20` -> `{ copper: 100, lead: 20 }`. */
+function parseAmounts(value) {
+	const out = {};
+	if (!value) return out;
+	for (const part of String(value).split(',')) {
+		const piece = part.trim();
+		if (!piece) continue;
+		const colon = piece.lastIndexOf(':');
+		const name = (colon >= 0 ? piece.slice(0, colon) : piece).trim().replace(/^@/, '');
+		const amount = colon >= 0 ? Number(piece.slice(colon + 1)) : 0;
+		if (!name) continue;
+		out[name] = Number.isFinite(amount) ? amount : 0;
+	}
+	return out;
+}
+
 /** Whether a source file carries any live-world annotation. */
 export function usesLiveAnnotations(source) {
 	if (annotationsOf(source, 'LIVE').length) return true;
@@ -206,6 +230,9 @@ function parseLiveTest(file, source) {
 		if (a.config !== undefined) device.config = parseScalar(a.config);
 		if (a.text !== undefined) device.text = a.text;
 		if (a.memory !== undefined) device.memory = parseArray(a.memory);
+		if (a.health !== undefined) device.health = Number(a.health);
+		if (a.items !== undefined) device.items = parseAmounts(a.items);
+		if (a.liquids !== undefined) device.liquids = parseAmounts(a.liquids);
 		devices.push(device);
 		deviceMap.set(device.name, device);
 	}
@@ -289,6 +316,10 @@ function parseLiveTest(file, source) {
 		file,
 		source,
 		deviceMap,
+		assignments,
+		explicitTicks: assignments.ticks !== undefined,
+		explicitGraphics: assignments.graphics !== undefined || hasBareAnnotation(source, 'LIVE-GRAPHICS'),
+		explicitLogicUpdate: assignments.logicUpdate !== undefined,
 		initialUnits: units.map(u => ({ ...u }))
 	};
 	return scenario;
@@ -313,14 +344,53 @@ function mainProcessor(overrides) {
 
 export async function buildLiveScenario(testPath) {
 	const source = fs.readFileSync(testPath, 'utf8');
+	const rawPreset = await loadPresetForSource(source);
+	const preset = rawPreset ? normalizePreset(rawPreset) : null;
 	const scenario = parseLiveTest(testPath, source);
 	const dir = path.dirname(testPath);
 
-	const overrides = {};
+	// Apply reusable `// WORLD: name` defaults; explicit annotations win.
+	if (preset) {
+		if (!scenario._meta.explicitTicks && preset.ticks !== undefined) {
+			scenario.ticks = Math.max(1, Number.parseInt(preset.ticks, 10) || 4);
+		}
+		if (!scenario._meta.explicitGraphics && preset.graphics !== undefined) {
+			scenario.graphics = parseBool(preset.graphics, scenario.graphics);
+		}
+		if (!scenario._meta.explicitLogicUpdate && preset.logicUpdate !== undefined) {
+			scenario.logicUpdate = parseBool(preset.logicUpdate, scenario.logicUpdate);
+		}
+		for (const key of ['width', 'height']) {
+			if (scenario.world[key] === undefined && preset.world?.[key] !== undefined) {
+				scenario.world[key] = Number.parseInt(preset.world[key], 10);
+			}
+		}
+		scenario.devices = mergeNamed(preset.devices, scenario.devices);
+		scenario.units = [...preset.units, ...scenario.units];
+		scenario.rules = { ...preset.rules, ...scenario.rules };
+		scenario.tiles = [...preset.tiles, ...scenario.tiles];
+		scenario.flags = [...new Set([...preset.flags, ...scenario.flags])];
+		scenario.observeRules = [...new Set([...preset.observeRules, ...scenario.observeRules])];
+		for (const [name, targets] of preset.links) {
+			if (!scenario.links.has(name)) scenario.links.set(name, [...targets]);
+		}
+		scenario._meta.initialUnits = scenario.units.map(u => ({ ...u }));
+	}
+
+	const sourceBlocks = parseMemoryBlocks(source);
+	const presetBlocks = preset?.memoryBlocks ?? [];
+	const noMemory = noMemoryRequested(source);
+	if (noMemory && (sourceBlocks.length || presetBlocks.length)) {
+		throw new Error('NO-MEMORY conflicts with MEMORY block configuration');
+	}
+	const blocks = noMemory ? [] : (sourceBlocks.length ? sourceBlocks : presetBlocks);
+	const targetVersion = parseTargetVersion(source);
+
+	const overrides = { ...(preset?.processor ?? {}) };
 	const procAssignments = annotationsOf(source, 'LIVE-PROCESSOR').join(' ');
 	if (procAssignments) Object.assign(overrides, parseAssignments(procAssignments));
 	const proc = mainProcessor(overrides);
-	proc.code = await compileLiveSource(source);
+	proc.code = await compileLiveSource(source, { targetVersion, memoryBlocks: blocks });
 
 	const processors = [];
 	const links = new Map();
@@ -332,13 +402,18 @@ export async function buildLiveScenario(testPath) {
 		if (!a.name || !a.file) throw new Error(`LIVE-PEER needs name and file: ${line}`);
 		const peerPath = path.resolve(dir, a.file);
 		const peerSource = fs.readFileSync(peerPath, 'utf8');
+		const peerSourceBlocks = annotationsOf(peerSource, 'MEMORY').length
+			? parseMemoryBlocks(peerSource) : blocks;
+		const peerNoMemory = noMemoryRequested(peerSource);
+		const peerBlocks = peerNoMemory ? [] : peerSourceBlocks;
+		const peerVersion = parseTargetVersion(peerSource, targetVersion);
 		const peer = {
 			name: a.name,
 			block: a.block ?? 'logic-processor',
 			x: Number.parseInt(a.x ?? '5', 10),
 			y: Number.parseInt(a.y ?? '5', 10),
 			team: a.team ?? 'sharded',
-			code: await compileLiveSource(peerSource)
+			code: await compileLiveSource(peerSource, { targetVersion: peerVersion, memoryBlocks: peerBlocks })
 		};
 		if (a.ipt !== undefined) peer.ipt = Number.parseInt(a.ipt, 10);
 		processors.push(peer);
@@ -366,6 +441,10 @@ export async function buildLiveScenario(testPath) {
 		processors,
 		observeRules: scenario.observeRules
 	};
+	scenario._meta.code = proc.code;
+	scenario._meta.memoryBlocks = blocks;
+	scenario._meta.targetVersion = targetVersion;
+	scenario._meta.initialUnits = scenario.units.map(u => ({ ...u }));
 	return { scenario: out, meta: scenario._meta };
 }
 
@@ -503,6 +582,37 @@ function selectorMatches(units, selector) {
 	return units.filter(u => u.type === selector || String(u.team) === selector);
 }
 
+/** Resolve `items.copper` style dotted paths against a snapshot object. */
+function propertyAt(object, path) {
+	let value = object;
+	for (const part of String(path ?? '').split('.')) {
+		if (value === null || value === undefined) return undefined;
+		value = value[part];
+	}
+	return value;
+}
+
+function evaluateCodeShapeAnnotations(source, code, fail) {
+	const lines = String(code ?? '').split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+	for (const pattern of annotationsOf(source, 'EMIT')) {
+		let re;
+		try { re = new RegExp(pattern); } catch {
+			fail(`bad EMIT regex: ${pattern}`);
+			continue;
+		}
+		if (!lines.some(line => re.test(line))) fail(`EMIT not found: /${pattern}/`);
+	}
+	for (const pattern of annotationsOf(source, 'EMIT-NOT')) {
+		let re;
+		try { re = new RegExp(pattern); } catch {
+			fail(`bad EMIT-NOT regex: ${pattern}`);
+			continue;
+		}
+		const hit = lines.find(line => re.test(line));
+		if (hit) fail(`EMIT-NOT matched: /${pattern}/ -> ${hit}`);
+	}
+}
+
 export function evaluateLiveAssertions(testPath, source, result, meta) {
 	const failures = [];
 	const fail = (message) => failures.push(message);
@@ -516,6 +626,33 @@ export function evaluateLiveAssertions(testPath, source, result, meta) {
 	const state = result.state ?? {};
 	const tiles = result.tiles ?? [];
 	const flags = result.flags ?? [];
+	const actions = Array.isArray(result.actions) ? result.actions.map(String) : [];
+
+	evaluateCodeShapeAnnotations(source, meta?.code ?? result.code ?? '', fail);
+
+	let actionCursor = 0;
+	for (const pattern of annotationsOf(source, 'ACTION')) {
+		let re;
+		try { re = new RegExp(pattern); } catch {
+			fail(`bad ACTION regex: ${pattern}`);
+			continue;
+		}
+		let found = -1;
+		for (let i = actionCursor; i < actions.length; i++) {
+			if (re.test(actions[i])) { found = i; break; }
+		}
+		if (found < 0) {
+			fail(`ACTION not found from index ${actionCursor}: /${pattern}/ in ${JSON.stringify(actions.slice(actionCursor))}`);
+		} else {
+			actionCursor = found + 1;
+		}
+	}
+	for (const line of annotationsOf(source, 'ACTION-COUNT')) {
+		const expected = Number.parseInt(splitTokens(line)[0], 10);
+		if (expected !== actions.length) {
+			fail(`ACTION-COUNT wanted ${expected} got ${actions.length}`);
+		}
+	}
 
 	for (const expected of annotationsOf(source, 'EXPECT')) {
 		const actual = result.message ?? '';
@@ -565,7 +702,7 @@ export function evaluateLiveAssertions(testPath, source, result, meta) {
 	for (const line of annotationsOf(source, 'DEVICE')) {
 		const [name, rawProp, rawExpected] = splitTokens(line);
 		const prop = String(rawProp ?? '').replace(/^@/, '');
-		const actual = resultDevices[name]?.[prop];
+		const actual = propertyAt(resultDevices[name], prop);
 		const expected = parseExpected(rawExpected);
 		if (!valueEquals(actual, expected)) {
 			fail(`DEVICE ${name}.${prop} wanted ${JSON.stringify(expected)} got ${JSON.stringify(actual)}`);
@@ -612,6 +749,30 @@ export function evaluateLiveAssertions(testPath, source, result, meta) {
 			}
 		}
 		if (!moved) fail(`UNIT-MOVED ${selector} expected a moved unit`);
+	}
+	for (const line of annotationsOf(source, 'UNIT')) {
+		const [selector, field, rawExpected] = splitTokens(line);
+		const expected = parseExpected(rawExpected);
+		const matching = selectorMatches(unitList, selector);
+		const values = matching.map(u => propertyAt(u, field));
+		if (!values.some(value => valueEquals(value, expected))) {
+			fail(`UNIT ${selector}.${field} wanted ${JSON.stringify(expected)} got ${JSON.stringify(values)}`);
+		}
+	}
+	for (const line of annotationsOf(source, 'UNIT-APPROX')) {
+		const [selector, field, toleranceText, rawExpected] = splitTokens(line);
+		const tolerance = Number(toleranceText);
+		const expected = Number(rawExpected);
+		const matching = selectorMatches(unitList, selector);
+		const values = matching.map(u => propertyAt(u, field));
+		if (!values.some(value => typeof value === 'number' && Number.isFinite(value) &&
+			Math.abs(value - expected) <= tolerance)) {
+			fail(`UNIT-APPROX ${selector}.${field} wanted ${expected}±${tolerance} got ${JSON.stringify(values)}`);
+		}
+	}
+	for (const line of annotationsOf(source, 'UNIT-COUNT')) {
+		const expected = Number.parseInt(splitTokens(line)[0], 10);
+		if (unitList.length !== expected) fail(`UNIT-COUNT wanted ${expected} got ${unitList.length}`);
 	}
 	for (const line of annotationsOf(source, 'DISPLAY')) {
 		const tokens = splitTokens(line);

@@ -263,6 +263,14 @@ export class Processor {
 		this.trap = null;
 		// Accurate execution model state (kept dormant in legacy mode)
 		this.world = options.world ?? null;
+		/*
+		When a single processor owns a world (the stdlib accurate runner),
+		the world clock advances once per processor tick. Callers that drive
+		several processors with one world can turn this off and advance the
+		world themselves.
+		*/
+		this.worldClockOwner = options.worldClockOwner ?? true;
+		this.actionLog = [];
 		this.seed = options.seed ?? 1;
 		this.rng = options.rng ?? new DeterministicRandom(this.seed);
 		const selfType = String(this.self?.type ?? '');
@@ -404,6 +412,10 @@ export class Processor {
 
 	writeRegister(name, value) {
 		this.regs.set(name, value);
+	}
+
+	recordAction(ins) {
+		this.actionLog.push(ins.text ?? ins.raw ?? '');
 	}
 
 	nameOfToken(token) {
@@ -726,10 +738,12 @@ export class Processor {
 						this.regs.set(raw, 0);
 					}
 				}
-				this.draws.push(this.instructions[this.pc].raw);
+				if (this.accurate) this.recordAction(ins);
+				this.draws.push(ins.text);
 				next(); return;
 			}
 			case 'drawflush': {
+				if (this.accurate) this.recordAction(ins);
 				this.draws.push(ins.text);
 				next(); return;
 			}
@@ -790,13 +804,32 @@ export class Processor {
 				}
 				next(); return;
 			}
-			/* ---------- acting on the world: recorded, not simulated ---------- */
+			/* ---------- acting on the world: recorded, and some state updated ---------- */
 			case 'control': {
 				(this.controls ??= []).push(ins.text);
+				if (this.accurate) {
+					this.recordAction(ins);
+					const action = args[0]?.string ?? args[0]?.raw ?? '';
+					const target = a(1);
+					if (target && typeof target === 'object') {
+						if (action === 'enabled') target.enabled = this.num(a(2)) !== 0;
+						else if (action === 'config') target.config = a(2);
+						else if (action === 'color') {
+							target.color = [this.num(a(2)), this.num(a(3)), this.num(a(4)), this.num(a(5))];
+						} else if (action === 'shoot') {
+							target.shootX = this.num(a(2));
+							target.shootY = this.num(a(3));
+							target.shooting = this.num(a(4)) !== 0;
+						} else if (action === 'shootp' && args.length > 5) {
+							target.shooting = this.num(a(5)) !== 0;
+						}
+					}
+				}
 				next(); return;
 			}
 			case 'radar':
 			case 'ubind': {
+				if (this.accurate) this.recordAction(ins);
 				// Nothing is modelled as being in range unless a caller says so
 				const binder = this.unitProvider;
 				const found = (typeof binder === 'function')
@@ -806,6 +839,7 @@ export class Processor {
 				next(); return;
 			}
 			case 'ulocate': {
+				if (this.accurate) this.recordAction(ins);
 				/*
 				`ulocate <category> ... outx outy found building` -- the last
 				four operands are OUTPUT parameters: the processor writes the
@@ -822,6 +856,7 @@ export class Processor {
 				next(); return;
 			}
 			case 'ucontrol': {
+				if (this.accurate) this.recordAction(ins);
 				const provider = this.ucontrolProvider;
 				if (typeof provider === 'function') {
 					const out = provider(this.nameOfToken(args[0]), args.slice(1).map(a => this.nameOfToken(a)));
@@ -842,12 +877,8 @@ export class Processor {
 			case 'setprop':
 			case 'setrule':
 			case 'flushmessage': {
+				if (this.accurate) this.recordAction(ins);
 				(this.effects ??= []).push(ins.text);
-				next(); return;
-			}
-			case 'setflag': {
-				(this.flags ??= new Map());
-				this.flags.set(args[0].raw, Math.trunc(this.toNumber(a(1))) !== 0);
 				next(); return;
 			}
 			/*
@@ -881,10 +912,22 @@ export class Processor {
 				(this.effects ??= []).push(ins.text);
 				next(); return;
 			}
+			case 'setflag': {
+				(this.flags ??= new Map());
+				this.flags.set(args[0].raw, Math.trunc(this.toNumber(a(1))) !== 0);
+				if (this.accurate && this.world?.flags) {
+					this.world.flags.set(args[0].raw, Math.trunc(this.toNumber(a(1))) !== 0);
+				}
+				next(); return;
+			}
 			case 'getflag': {
 				(this.flags ??= new Map());
 				const target = this.nameOfToken(args[0]);
-				this.writeRegister(target, this.flags.get(args[1] ? args[1].raw : '') ? 1 : 0);
+				const flagName = args[1] ? args[1].raw : '';
+				const value = this.accurate && this.world?.flags?.has(flagName)
+					? this.world.flags.get(flagName)
+					: this.flags.get(flagName);
+				this.writeRegister(target, value ? 1 : 0);
 				next(); return;
 			}
 			default:
@@ -1283,6 +1326,10 @@ export class Processor {
 		this.lastTickInstructions = count;
 		this.tickInstructions.push(count);
 		this.tick++;
+		if (this.world && this.worldClockOwner && typeof this.world.advanceTick === 'function') {
+			this.world.advanceTick();
+			if (this.world.tick !== this.tick) this.tick = this.world.tick;
+		}
 		return count;
 	}
 
