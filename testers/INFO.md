@@ -99,7 +99,7 @@
 | 注解 | 含义 |
 |---|---|
 | `LIVE: ticks=N graphics=true/false logicUpdate=true/false width=W height=H` | 场景参数；`graphics=true` 允许真实 `DrawI` 打包显示命令 |
-| `LIVE-DEVICE: name=message1 block=message x=10 y=10 [team=sharded] [enabled=false] [text=...] [memory=0,0]` | 放置真实建筑；`block` 支持标准内容名及 `memory`/`display`/`processor`/`switch` 等别名 |
+| `LIVE-DEVICE: name=message1 block=message x=10 y=10 [team=sharded] [enabled=false] [text=...] [memory=0,0] [health=30] [items=copper:100,lead:20] [liquids=water:5]` | 放置真实建筑；`block` 支持标准内容名及 `memory`/`display`/`processor`/`switch` 等别名；`health`/`items`/`liquids` 写入初值并导出快照（可用 `DEVICE: container1 items.copper 100` 点路径断言） |
 | `LIVE-PROCESSOR: name=proc1 block=world-processor x=5 y=5 [team=sharded] [ipt=8]` | 覆盖主处理器（默认 `logic-processor` @ 5,5） |
 | `LIVE-PEER: name=procA file=peers/a.c x=5 y=5 [block=logic-processor] [ipt=8]` | 增加一个由独立 `.c` 编译出来的 peer 处理器 |
 | `LIVE-LINK: proc1 message1 cell1` | 指定处理器的精确链接顺序；不写时自动链接场景中声明的全部设备 |
@@ -113,7 +113,10 @@
 | `DEVICE: <name> <property> <value>` | 检查 `devices[name]`（如 `enabled false`、`config ...`） |
 | `MEM: <block> <idx> <value>` / `SHARED: ...` | 检查 memory 槽值 |
 | `UNIT-FLAG: <selector> <value>` / `UNIT-CONTROLLED: <selector> <bool>` | `selector` 是单元下标或单位类型，至少一个匹配单位满足断言 |
+| `UNIT: <selector> <field> <value>` / `UNIT-APPROX: <selector> <field> <tol> <value>` / `UNIT-COUNT: N` | 通用单位快照字段断言（`flag`/`health`/`x`/`y`/`tileX`/`tileY`/`dead`/`controlled`/`controlTimer` 等）及单位总数 |
 | `UNIT-MOVED: <selector>` | 至少一个匹配单位离开 `LIVE-UNIT` 初始位置 |
+| `ACTION: <regex>` / `ACTION-COUNT: N` | 按序匹配 accurate 动作日志（live 请用 `DISPLAY`/`DEVICE`/程序输出观察真实状态） |
+| `EMIT: <regex>` / `EMIT-NOT: <regex>` | 生成指令逐行正则断言（stdlib 两后端和 live 同样生效） |
 | `DISPLAY: <name> count N` / `types 0,1,4` / `command <idx> <field> <value>` | 检查真实 `LogicDisplayBuild.commands` 队列 |
 | `RULE: <field> <value>` / `STATE: <field> <value>` | 检查 `Rules` 字段 / `GameState` 字段 |
 | `FLAG: <name> <bool>` / `TILE: <x> <y> <prop> <value>` | 检查 objective flag / tile 快照 |
@@ -124,10 +127,12 @@
 
 `stdlib/` 下的标准库测试由 `stdlib.mjs` 统一运行，细节见 `stdlib/README.md`：
 
-- `BACKEND: accurate`：走 JS `accurate` 后端，适合 timer/pid/control/math/text/collections 等纯算法测试；支持 `TICKS: N`、`MAX-STEPS: N`、`MEMORY: ...`、`MIN-VERSION: ...`。
-- `BACKEND: live`：走真实 Mindustry 后端；不写 `BACKEND` 时，含任意 `LIVE-*` 注解的测试自动归为 live。
-- 两后端共享 `live.mjs` 的断言解析器；因此 `EXPECT`/`EXPECT-BUFFER`/`EXPECT-APPROX`/`SIZE-MAX`/`MESSAGE`/`DEVICE`/`MEM`/`UNIT-*`/`DISPLAY`/`RULE`/`STATE`/`FLAG`/`TILE` 在两种后端写法一致。
+- `BACKEND: accurate`：走 JS `accurate` 后端，适合 timer/pid/control/math/text/collections 等纯算法测试；支持 `TICKS: N`、`MAX-STEPS: N`、`SEED: N`、`IPT: N`、`PROCESSOR: micro|logic|hyper|world`、`MEMORY: ...`、`NO-MEMORY`、`WORLD: name`、`VERSION: ...`、`EMIT`/`EMIT-NOT`、`ACTION`/`ACTION-COUNT`。模拟器接入了 `#include` 的 `MEMORY:` 内存块和 `auto device`/预设设备，能检查 `DEVICE`、`MEM`、`SHARED`、`UNIT-*`、`FLAG`、`STATE` 等快照。
+- `BACKEND: live`：走真实 Mindustry 后端；不写 `BACKEND` 时，含任意 `LIVE-*` 注解的测试自动归为 live。live 也会解析并传递主程序/peer 的 `MEMORY:`/`VERSION:` 配置（peer 未写 `MEMORY:` 时继承主程序配置），支持共享块场景与多处理器测试。
+- 两后端共享 `live.mjs` 的断言解析器；因此 `EXPECT`/`EXPECT-BUFFER`/`EXPECT-APPROX`/`SIZE-MAX`/`MESSAGE`/`DEVICE`/`MEM`/`UNIT-*`/`DISPLAY`/`RULE`/`STATE`/`FLAG`/`TILE`/`EMIT`/`EMIT-NOT`/`ACTION*` 在两种后端写法一致（`ACTION` 的实际日志由 accurate 提供，live 用真实 `DISPLAY`/设备状态/程序输出断言）。
+- `stdlib/worlds/` 放两后端都可用的 `// WORLD: name` 预设（`.mjs`/`.js`/`.json`），字段与 live 场景声明一致（`devices`/`units`/`rules`/`tiles`/`flags`/`memoryBlocks`/`links`/`ticks`/`graphics`/`processor`）；测试里的 `LIVE-*`/`MEMORY:` 等注解覆盖预设。
 - 无 Mindustry 运行环境时 live 用例默认显式 skipped；加 `--strict-live` 则视为失败。本地验收标准库应运行 live 后端。
+- 文档开销表用 `node ..\tools\docsize.mjs --write ..\..\docs\STANDARD_LIBRARY.md` 生成（测量 `stdlib/` 下用例的 normal 与 `#pragma noinline` 两种结果）。
 
 `check/` 的 pragma 不变性：每个用例都会被加上各种 `optimize(...)` 变体**重跑一遍**，
 输出必须完全一致。**任何 pragma 都不得改变程序输出。** 目前只有
@@ -166,7 +171,7 @@ t214、t216、t221 和 t353 声明 `NO-INVARIANT`：前三者固定用 148 编�
 | `stack/` | 3 | `runall.mjs`（`2dc683e` 起纳入；§3.3 修复后 3 个全部通过） |
 | `arr/` | 2 | `runall.mjs` |
 | `live/` | 8 | `live.mjs`（真实 Mindustry 后端；同时驱动 `live/peers/` 的 1 个对端） |
-| `stdlib/` | 2（+ `README.md`） | `stdlib.mjs`（按 `BACKEND:` 自动分派 accurate/live） |
+| `stdlib/` | 11（+ `README.md`、`worlds/` 预设、`peers/` 对端） | `stdlib.mjs`（按 `BACKEND:` 自动分派 accurate/live；基础设施回归用例覆盖内存块、时间 tick、seed/ipt、世界预设、动作/状态断言、共享内存和 live 设备/单位字段） |
 
 有 runner 不等于断言密：`check/` 每个用例都比对输出，而 `runall.mjs` 那 276 个的
 门槛只是「能编译、跑完不崩」，runall 目录里只有 6 个文件带 `EXPECT:`（`suite/04_struct`、`mem/d1`、`ptr2/p1`、`tests/compound` 是最近补的四个）。

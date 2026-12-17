@@ -117,11 +117,16 @@ node ..\tools\sim-selftest.mjs # 纯 JS accurate 模拟器语义自测
 node ..\tools\live.mjs         # 真实 Mindustry 引擎后端（需要外部 harness + 本地安装）
 node ..\tools\stdlib.mjs       # 标准库测试统一入口（自动分派 accurate/live）
 node ..\tools\size.mjs file.c  # 指令/字节/内存/栈/最低版本开销测量（--json 可脚本化）
+node ..\tools\docsize.mjs      # 从 stdlib 用例生成开销表（--write 更新文档标记块）
 ```
 
 标准库测试目录是 `testers/unit_tests/stdlib/`，用 `// BACKEND: accurate|live`
 选择后端；具体模板和注解约定见该目录的 `README.md`。`size.mjs` 测量默认与
-`#pragma noinline` 两种结果（可用 `--default-only`/`--noinline` 只测一种）。
+`#pragma noinline` 两种结果（可用 `--default-only`/`--noinline` 只测一种）；
+`docsize.mjs --write` 把实测表写入 `docs/STANDARD_LIBRARY.md` 的
+`SIZE-TABLE:BEGIN/END` 标记之间。accurate 后端支持 `MEMORY:`/`WORLD:` 场景、
+`SEED`/`IPT`/`NO-MEMORY`/`EMIT`/`ACTION` 和 `DEVICE`/`MEM`/`UNIT-*` 等快照断言；
+live 后端解析并传递主程序/peer 的 `MEMORY:`/`VERSION:`，并支持共享内存块和多处理器。
 
 用例的注解（`EXPECT:` / `EMIT:` / `MESSAGE:` …）由 `testers/tools/annotations.mjs`
 统一解析，各 runner 共用。**注解的值是整行**，可以含 `*`；它只从注释里读，
@@ -164,7 +169,9 @@ node ..\tools\size.mjs file.c  # 指令/字节/内存/栈/最低版本开销测�
 ## 模拟器的可注入行为
 
 `Processor` 实例（`testers/tools/sim.mjs`）上可以装这几个回调，用来自己建模世界。
-**默认什么都不建模**——`control` / `draw` / 单位指令一律只记录不执行。
+accurate 模式下的 `control enabled/config/color/shoot(shootp)` 会更新设备状态，`sensor`
+能读回；`draw`/`ucontrol`/`radar`/单位指令仍主要通过回调或动作日志（`proc.actionLog`）观察。
+**没有安装回调时**，`draw`/单位指令只记录文本，`control` 只更新常见状态。
 
 | 装什么 | 签名 | 什么时候被问 |
 |---|---|---|

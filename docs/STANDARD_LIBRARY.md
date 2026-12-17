@@ -559,13 +559,52 @@ JS 扩展函数可以在 `addinFunctionInfo` 中用 `nominalPointers: [i]` 声�
   单位、display、世界处理器或多处理器交互的测试用 `// BACKEND: live`（真实 Mindustry
   live 后端，场景用 `LIVE-*` 注释描述，坐标是 tile 坐标）。
 - 两后端统一使用 `live.mjs` 的断言解析器：`EXPECT`、`EXPECT-BUFFER`、`EXPECT-APPROX`、
-  `MESSAGE`、`DEVICE`、`MEM`/`SHARED`、`UNIT-*`、`DISPLAY`、`RULE`/`STATE`、`FLAG`/`TILE`、
-  `SIZE-MAX` 等。每个测试只断言一次同一事实，形状确认优先用行为/状态断言，`EMIT` 只用于
-  行为测试无法观察的表示事实；参数错误用 `negative/` 编写。
+  `MESSAGE`、`DEVICE`、`MEM`/`SHARED`、`UNIT-*`（含通用 `UNIT`/`UNIT-APPROX`/`UNIT-COUNT`）、
+  `DISPLAY`、`RULE`/`STATE`、`FLAG`/`TILE`、`SIZE-MAX`、`EMIT`/`EMIT-NOT`、`ACTION`/`ACTION-COUNT`
+  等。每个测试只断言一次同一事实，形状确认优先用行为/状态断言，`EMIT` 只用于行为测试无法观察
+  的表示事实；参数错误用 `negative/` 编写。accurate 还支持 `SEED`/`IPT`/`PROCESSOR`、`NO-MEMORY`
+  与 `// WORLD: name` 预设（`testers/unit_tests/stdlib/worlds/`）；live 解析并传递主程序/peer 的
+  `MEMORY:`/`VERSION:` 配置，可配置 `LIVE-DEVICE` 的物品/液体/血量初值。
 - 开销数字用 `node testers\tools\size.mjs <file.c>` 实测（默认同时测 normal 与
-  `#pragma noinline`；`--json` 供脚本生成表格，`--max-instructions`/`--max-heap` 可作回归门槛）。
-  文档中的指令数/内存占用不得手填或凭估计填写。
+  `#pragma noinline`；`--json` 可供脚本使用，`--max-instructions`/`--max-heap` 可作回归门槛）。
+  `node testers\tools\docsize.mjs --write docs\STANDARD_LIBRARY.md` 会把 `stdlib/` 用例的实测表
+  写入本文 §9 的标记块；文档中的指令数/内存占用不得手填或凭估计填写。
 - 无内存承诺用 `NO-MEMORY`/`nomem/` 验证；共享布局变更同时跑 `layout.mjs`；长驻程序必须有
   有界运行（`TICKS`/`live ticks`/`CYCLES`）或明确的停止条件。
 - 版本门槛：源码可用 `// MIN-VERSION: N` 标注最低支持版本；`size.mjs` 会报告该值，否则按
   已知指令推断（默认基础版本 140，`format`/`printchar`/`@bufferSize` 推断为 150）。
+
+---
+
+## 9. 标准库测试开销表（自动生成）
+
+下表由 `node testers\tools\docsize.mjs --write docs\STANDARD_LIBRARY.md` 从
+`testers/unit_tests/stdlib/` 的用例实际测量生成（normal 与 `#pragma noinline` 两列）。
+不要手改表格内容；修改用例或工具后重新生成并随提交更新。
+
+<!-- SIZE-TABLE:BEGIN -->
+| Test | Variant | Instr | Bytes | Heap cells | Stack | Min version | Target | Memory blocks |
+|---|---|---:|---:|---:|---:|---|---:|---|
+| `stdlib/accurate_memory_io.c` | default | 117 | 3337 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
+| `stdlib/accurate_memory_io.c` | noinline | 117 | 3337 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
+| `stdlib/accurate_nomem.c` | default | 11 | 243 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_nomem.c` | noinline | 11 | 243 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_numeric.c` | default | 14 | 343 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_numeric.c` | noinline | 14 | 343 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_seed_ipt.c` | default | 15 | 346 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_seed_ipt.c` | noinline | 15 | 346 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_time_tick.c` | default | 16 | 494 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_time_tick.c` | noinline | 16 | 494 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_world_action.c` | default | 14 | 416 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_world_action.c` | noinline | 14 | 416 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_device_state.c` | default | 21 | 599 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_device_state.c` | noinline | 21 | 599 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_initial_memory.c` | default | 12 | 285 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_initial_memory.c` | noinline | 12 | 285 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_shared_memory.c` | default | 52 | 1369 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
+| `stdlib/live_shared_memory.c` | noinline | 52 | 1369 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
+| `stdlib/live_unit_fields.c` | default | 17 | 440 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_unit_fields.c` | noinline | 17 | 440 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_world_preset.c` | default | 14 | 416 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_world_preset.c` | noinline | 14 | 416 | 0 | none | 140 | 154.3 | none |
+<!-- SIZE-TABLE:END -->
