@@ -2581,14 +2581,25 @@ export class SemanticAnalyzer extends ASTVisitor {
 			member NAMES, so it must not be treated as a block/offset pair.
 			*/
             if (this.hasByNameQualifier(param) || isNamePointerType(gotType)) {
-				paramSymbol.usesNamePointer = true;
-				paramSymbol.forcedNamePointer = true;
-				/*
-				A `byname` parameter asks for the representation here; the
-				variable it will name belongs to the CALLER, so the parameter is
-				what this program knows about.
-				*/
-				this.noteNamePointerRequest(paramSymbol);
+				const pointee = gotType?.kind === 'pointer' ? (gotType.pointerTo ?? null) : null;
+				const structPointee = !!pointee && pointee.isTypeInfo === true
+					&& ['struct', 'union'].includes(pointee.kind);
+				if (structPointee && !this.allowsStructNamePointer(pointee, true)) {
+					this.addError(
+						`Parameter '${paramSymbol.name}' is a byname pointer to '${pointee.name}', `
+						+ `which cannot be carried as a name packet: its members must be `
+						+ `single-register leaves, not arrays or memory aggregates`,
+						param.location ?? gotType?.location ?? node.location);
+				} else {
+					paramSymbol.usesNamePointer = true;
+					paramSymbol.forcedNamePointer = true;
+					/*
+					A `byname` parameter asks for the representation here; the
+					variable it will name belongs to the CALLER, so the parameter is
+					what this program knows about.
+					*/
+					this.noteNamePointerRequest(paramSymbol);
+				}
 			}
 			/*
 			An `auto` parameter of an instantiated version: the representation
@@ -3156,26 +3167,42 @@ export class SemanticAnalyzer extends ASTVisitor {
 			*/
 			const pointeeKind = finalType.kind === 'pointer'
 				? (finalType.pointerTo?.kind ?? null) : null;
+			const explicitPointerName = this.hasByNameQualifier(declarator)
+				|| isNamePointerType(finalType);
 			if (finalType.kind === 'pointer' && !varSymbol.isRemote
-				&& !['struct', 'union'].includes(pointeeKind)
-				&& (this.hasByNameQualifier(declarator) || isNamePointerType(finalType))) {
-				varSymbol.usesNamePointer = true;
-				varSymbol.forcedNamePointer = true;
-				/*
-				`int *byname p = &x` names a variable without going through
-				`byname()`, so nothing else would remember that this program
-				asked for a name. The target is recorded when the initializer
-				names one; otherwise the pointer stands in for the request.
-				*/
-				const init = declarator.initializer;
-				const target = (init?.type === 'UnaryExpression' && init.operator === '&'
-					&& init.argument?.type === 'Identifier')
-					? (this.currentScope?.lookup?.(init.argument.name) ?? null) : null;
-				if (target) {
-					target.forcedNamePointer = true;
-					this.noteNamePointerRequest(target);
+				&& explicitPointerName) {
+				if (['struct', 'union'].includes(pointeeKind)) {
+					/*
+					`struct pid *byname q;` already asks for the name-packet
+					representation; the declaration does not have to carry an
+					initializer for the pointer itself to be a packet. Only a
+					register struct with nameable leaves can be carried this way.
+					*/
+					if (this.allowsStructNamePointer(finalType.pointerTo, true)) {
+						varSymbol.usesNamePointer = true;
+						varSymbol.forcedNamePointer = true;
+						varSymbol.addressedByName = true;
+						this.noteNamePointerRequest(varSymbol);
+					}
 				} else {
-					this.noteNamePointerRequest(varSymbol);
+					varSymbol.usesNamePointer = true;
+					varSymbol.forcedNamePointer = true;
+					/*
+					`int *byname p = &x` names a variable without going through
+					`byname()`, so nothing else would remember that this program
+					asked for a name. The target is recorded when the initializer
+					names one; otherwise the pointer stands in for the request.
+					*/
+					const init = declarator.initializer;
+					const target = (init?.type === 'UnaryExpression' && init.operator === '&'
+						&& init.argument?.type === 'Identifier')
+						? (this.currentScope?.lookup?.(init.argument.name) ?? null) : null;
+					if (target) {
+						target.forcedNamePointer = true;
+						this.noteNamePointerRequest(target);
+					} else {
+						this.noteNamePointerRequest(varSymbol);
+					}
 				}
 			}
 			/*
@@ -3214,8 +3241,8 @@ export class SemanticAnalyzer extends ASTVisitor {
 				varSymbol.forcedNamePointer = true;
 			}
 			/*
-			`struct pt *p = &st;` where `st` is a `register` struct: the pointer
-			has to carry member names, since a register value has no address.
+			`struct pt *p = &st;` where `st` is a register struct: the pointer
+			carries member names, since a register value has no address.
 			*/
 			if (finalType.kind === 'pointer' && declarator.initializer
 				&& declarator.initializer.type === 'UnaryExpression'
@@ -3224,19 +3251,41 @@ export class SemanticAnalyzer extends ASTVisitor {
 				if (inner && inner.type === 'Identifier') {
 					const src = this.currentScope.lookup(inner.name) ?? null;
 					const srcType = src?.myType?.() ?? null;
+					const srcIsRegisterStruct = !!srcType
+						&& (srcType.kind === 'struct' || srcType.kind === 'union')
+						&& !srcType.isPointerImpl?.()
+						&& !srcType.isStrictPointerImpl?.()
+						&& isNameableRegisterStruct(srcType);
+					const explicit = varSymbol.forcedNamePointer === true
+						|| this.hasByNameQualifier(declarator)
+						|| isNamePointerType(finalType);
 					/*
-					Only when the struct really stays in registers: a nested struct,
-					one too wide for the threshold, or one compiled without the pragma
+					Only when the struct really stays in registers: a nested struct
+					on the pragma path, one too wide for the threshold, or one
+					compiled without the pragma and without an explicit `byname`
 					is degraded to memory instead, and then the pointer needs an
 					ADDRESS -- forcing a name packet here would make `p->m` step a
 					name pointer, which has no address to step.
 					*/
-					if (src?.addressedByName || (src?.isRegister && srcType
-						&& (srcType.kind === 'struct' || srcType.kind === 'union')
-						&& this.allowsStructNamePointer(srcType))) {
+					/*
+					An explicit `byname` works for any register struct, not only
+					one spelled `register`. The pragma's automatic path keeps
+					its old register-only rule so an ordinary global/aggregate
+					that needs a real address stays in memory as before.
+					*/
+					const canName = explicit
+						? (srcIsRegisterStruct && this.allowsStructNamePointer(srcType, true))
+						: (!!src?.isRegister && srcIsRegisterStruct
+							&& this.allowsStructNamePointer(srcType));
+					if (src?.addressedByName || canName) {
 						varSymbol.usesNamePointer = true;
 						varSymbol.forcedNamePointer = true;
 						varSymbol.addressedByName = true;
+						if (src && canName) {
+							src.addressedByName = true;
+							src.forcedNamePointer = true;
+							this.noteNamePointerRequest(src);
+						}
 					}
 				}
 			}
@@ -4627,12 +4676,23 @@ export class SemanticAnalyzer extends ASTVisitor {
 	}
 
 	/**
-	 * Whether `&st` may be taken for a struct kept in registers: the pragma
-	 * must be on and the packet must fit the threshold.
+	 * Whether a struct kept in registers may be reached by NAME.
+	 *
+	 * Explicit `struct T *byname` / `byname(&s)` asks for the name packet
+	 * itself, so it does not need `#pragma optimize(struct_pointer)` and
+	 * follows the same shape rule as the generator (nested register structs
+	 * included). The pragma path keeps the threshold and flat-field rule.
+	 *
 	 * @param {TypeInfo?} type
+	 * @param {boolean} [explicit=false]
 	 * @returns {boolean}
 	 */
-	allowsStructNamePointer(type) {
+	allowsStructNamePointer(type, explicit = false) {
+		if (explicit) {
+			return isNameableRegisterStruct(type)
+				&& !type?.isPointerImpl?.()
+				&& !type?.isStrictPointerImpl?.();
+		}
 		if (!this.supportsStructNamePointer()) return false;
 		/*
 		A member that is itself a struct has no single register name, so such a
@@ -4673,6 +4733,26 @@ export class SemanticAnalyzer extends ASTVisitor {
 			...(node?.type?.pointerQualifiers ?? [])
 		];
 		return levels.some(list => (list ?? []).includes('byname'));
+	}
+
+	/**
+	 * Whether `symbol` is a pointer to a struct carried as a NAME PACKET:
+	 * one register per member holding that member's register name.
+	 *
+	 * @param {SymbolEntry?} symbol
+	 * @returns {boolean}
+	 */
+	isStructNamePacketPointer(symbol) {
+		if (!symbol) return false;
+		const type = symbol.myType?.() ?? symbol.type?.type ?? null;
+		if (!type || type.isTypeInfo !== true || type.kind !== 'pointer') return false;
+		const pointee = type.pointerTo ?? null;
+		if (!pointee || pointee.isTypeInfo !== true
+			|| !['struct', 'union'].includes(pointee.kind)) return false;
+		return symbol.usesNamePointer === true
+			|| symbol.forcedNamePointer === true
+			|| symbol.addressedByName === true
+			|| isNamePointerType(type);
 	}
 
 	/**
@@ -5081,6 +5161,44 @@ export class SemanticAnalyzer extends ASTVisitor {
 		if (!isNameableRegisterStruct(type)) return;
 		symbol.addressedByName = true;
 		symbol.forcedNamePointer = true;
+	}
+
+	/**
+	 * `struct pid *byname p = &x;` / `f(&x)` where `f` takes a byname struct
+	 * pointer: the target is named by the pointer, so it must not be degraded
+	 * to its in-memory copy before the `&` is visited.
+	 *
+	 * `byname(&x)` does this in `prepareByNameTarget`; this handles the plain
+	 * `&x` spelling when the destination type (passed as `givenType` by a
+	 * declaration, assignment or call argument) already says the pointer is a
+	 * struct name packet.
+	 *
+	 * @param {any} argument The operand of `&`
+	 * @param {TypeInfo?} expectedType The type of the pointer receiving it
+	 */
+	prepareExpectedStructNameTarget(argument, expectedType) {
+		if (!argument || argument.type !== 'Identifier') return;
+		if (!expectedType || expectedType.isTypeInfo !== true
+			|| expectedType.kind !== 'pointer') return;
+		const pointee = expectedType.pointerTo ?? null;
+		if (!pointee || pointee.isTypeInfo !== true
+			|| !['struct', 'union'].includes(pointee.kind)) return;
+		const explicit = isNamePointerType(expectedType)
+			|| (expectedType.qualifiers ?? []).includes('byname')
+			|| (expectedType.qualifiers ?? []).includes('byvaluename');
+		if (!explicit) return;
+		if (!this.allowsStructNamePointer(pointee, true)) return;
+		const symbol = this.currentScope?.lookup?.(argument.name)
+			?? this.globalScope?.lookup?.(argument.name) ?? null;
+		if (!symbol) return;
+		const targetType = symbol.myType?.() ?? null;
+		if (!targetType || targetType.isTypeInfo !== true
+			|| !['struct', 'union'].includes(targetType.kind)) return;
+		if (targetType.isPointerImpl?.() || targetType.isStrictPointerImpl?.()) return;
+		if (!isNameableRegisterStruct(targetType)) return;
+		symbol.addressedByName = true;
+		symbol.forcedNamePointer = true;
+		this.noteNamePointerRequest(symbol);
 	}
 
 	/**
@@ -6197,6 +6315,16 @@ export class SemanticAnalyzer extends ASTVisitor {
         */
         if (node.operator === '+' || node.operator === '-') {
             for (const operand of [node.left, node.right]) {
+                if (operand?.type === 'Identifier') {
+                    const pointerSymbol = this.currentScope?.lookup?.(operand.name) ?? null;
+                    if (this.isStructNamePacketPointer(pointerSymbol)) {
+                        this.addError(
+                            `Cannot apply '${node.operator}' to '${pointerSymbol.name}': a `
+                            + `struct name pointer carries member names, not an address`,
+                            node.location);
+                        return;
+                    }
+                }
                 const type = this.getExpressionType(operand);
                 if (type?.kind !== 'array') continue;
                 const symbol = this.symbolOfArrayExpression(operand);
@@ -6229,7 +6357,7 @@ export class SemanticAnalyzer extends ASTVisitor {
         node.dataType = this.getResultType(node.operator, leftType, rightType);
     }
 
-    visitUnaryExpression(node) {
+    visitUnaryExpression(node, param = null) {
         /*
         `&(int){3}`: the scalar form normally produces no object at all, so
         tell the cast to allocate one before it is visited.
@@ -6237,6 +6365,15 @@ export class SemanticAnalyzer extends ASTVisitor {
         if (node.operator === '&'
             && node.argument?.getAttribute?.('isCompoundLiteral') === true) {
             node.argument.setAttribute('compoundNeedsStorage', true);
+        }
+        /*
+        `f(&p)` where f's parameter is `struct T *byname`, and the equivalent
+        declaration/assignment: mark the target as named BEFORE visiting it,
+        or markVariableAsAddressed() would move it into memory and the packet
+        would name registers that do not exist.
+        */
+        if (node.operator === '&') {
+            this.prepareExpectedStructNameTarget(node.argument, param?.givenType);
         }
         this.visit(node.argument);
 		const argType = this.getExpressionType(node.argument);
@@ -6451,6 +6588,16 @@ export class SemanticAnalyzer extends ASTVisitor {
 				break;
 				
 			case '++': case '--': // 递增递减
+				if (node.argument?.type === 'Identifier') {
+					const pointerSymbol = this.currentScope?.lookup?.(node.argument.name) ?? null;
+					if (this.isStructNamePacketPointer(pointerSymbol)) {
+						this.addError(
+							`Cannot apply '${operator}' to '${pointerSymbol.name}': a `
+							+ `struct name pointer carries member names, not an address`,
+							node.location);
+						return;
+					}
+				}
 				if (!this.isLValue(node.argument)) {
 					this.addError(`'${operator}' requires lvalue`, node.location);
 					return;
@@ -9104,6 +9251,16 @@ export class SemanticAnalyzer extends ASTVisitor {
         if (!leftType || !rightType) {
             return;
         }
+        if (node.operator !== '=' && node.left?.type === 'Identifier') {
+            const pointerSymbol = this.currentScope?.lookup?.(node.left.name) ?? null;
+            if (this.isStructNamePacketPointer(pointerSymbol)) {
+                this.addError(
+                    `Cannot apply '${node.operator}' to '${pointerSymbol.name}': a `
+                    + `struct name pointer carries member names, not an address`,
+                    node.location);
+                return;
+            }
+        }
         if (node.operator === '=' && node.left.type === 'Identifier') {
             const leftSymbol = node.left.symbol
                 ?? this.currentScope.lookup(node.left.name) ?? null;
@@ -9363,6 +9520,16 @@ export class SemanticAnalyzer extends ASTVisitor {
         // 数组下标访问 (Updated 8 Feb: also for strings now!)
 		// This should discard volatile qualifier
         if (computed) {
+            if (object?.type === 'Identifier') {
+                const pointerSymbol = this.currentScope?.lookup?.(object.name) ?? null;
+                if (this.isStructNamePacketPointer(pointerSymbol)) {
+                    this.addError(
+                        `Cannot subscript '${pointerSymbol.name}': a struct name pointer `
+                        + `carries member names, not an address`,
+                        node.location);
+                    return;
+                }
+            }
             if (objectType.kind !== 'array' && objectType.kind !== 'pointer') {
 				if (objectType.kind === 'basic' && objectType.name === 'string_t') {
 					if (this.targetVersion < 150) {

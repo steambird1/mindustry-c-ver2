@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 import { InstructionBuilder } from "./mindcGeneratorBase.js";
 
 import { SymbolEntry, Scope, TypeInfo, MemberInfo, SemanticAnalyzer, VariableLinker } from "./mindcSemantic.js";
-import { widthOfType, isNameableRegisterStruct, SPECIAL_CONTENT_TYPES } from "./mindcInfrastructure.js";
+import { widthOfType, isNameableRegisterStruct, isNamePointerType, SPECIAL_CONTENT_TYPES } from "./mindcInfrastructure.js";
 
 // Auxiliary type to handle break/continue
 class BreakException {
@@ -813,6 +813,24 @@ export class Optimizer extends ASTVisitor {
 
 		const isPointerSymbol = symbol => typeOfSymbol(symbol)?.kind === 'pointer';
 
+		/*
+		A pointer to a struct whose representation is a NAME PACKET is one
+		register per member, not a single-register name pointer. It is decided
+		by the struct/byname rules (isNameableRegisterStruct and the pointer's
+		own flags), so this pass must not judge it as an address pair.
+		*/
+		const isStructNamePacketSymbol = symbol => {
+			if (!isPointerSymbol(symbol)) return false;
+			const type = typeOfSymbol(symbol);
+			const pointee = type?.pointerTo ?? null;
+			if (!pointee || pointee.isTypeInfo !== true
+				|| !['struct', 'union'].includes(pointee.kind)) return false;
+			return symbol.usesNamePointer === true
+				|| symbol.forcedNamePointer === true
+				|| symbol.addressedByName === true
+				|| isNamePointerType(type);
+		};
+
 		const isArraySymbol = symbol => {
 			const type = typeOfSymbol(symbol);
 			return !!type && (type.kind === 'array');
@@ -1156,7 +1174,9 @@ export class Optimizer extends ASTVisitor {
 					const left = node.left;
 					if (left && left.type === 'Identifier') {
 						const symbol = scope?.lookup(left.name) ?? null;
-						if (isPointerSymbol(symbol)) {
+						if (isStructNamePacketSymbol(symbol)) {
+							// Packet assignment: names are copied member by member.
+						} else if (isPointerSymbol(symbol)) {
 							note(symbol, node.right, scope, node.operator !== '=',
 								node.operator !== '=' ? 'it is ' + node.operator + '=, which needs a real address' : null);
 						} else if (isArraySymbol(symbol)) {
@@ -1184,7 +1204,9 @@ export class Optimizer extends ASTVisitor {
 				case 'Declarator': {
 					if (node.name && node.initializer) {
 						const symbol = scope?.lookup(node.name) ?? null;
-						if (isPointerSymbol(symbol)) note(symbol, node.initializer, scope);
+						if (isPointerSymbol(symbol) && !isStructNamePacketSymbol(symbol)) {
+							note(symbol, node.initializer, scope);
+						}
 					}
 					break;
 				}
@@ -1203,7 +1225,9 @@ export class Optimizer extends ASTVisitor {
 							const name = parameter?.name?.name ?? parameter?.name ?? parameter;
 							const symbol = declaration.scope?.lookup?.(name)
 								?? declaration.body?.scope?.lookup?.(name) ?? null;
-							if (isPointerSymbol(symbol)) note(symbol, argument, scope);
+							if (isPointerSymbol(symbol) && !isStructNamePacketSymbol(symbol)) {
+								note(symbol, argument, scope);
+							}
 						});
 					}
 					break;
@@ -1221,7 +1245,7 @@ export class Optimizer extends ASTVisitor {
 						for (const side of [node.left, node.right]) {
 							if (!side || side.type !== 'Identifier') continue;
 							const symbol = scope?.lookup(side.name) ?? null;
-							if (!isPointerSymbol(symbol)) continue;
+							if (!isPointerSymbol(symbol) || isStructNamePacketSymbol(symbol)) continue;
 							const entry = register(symbol);
 							entry.used = true;
 							disqualify(entry, 'it takes part in pointer arithmetic ('
@@ -1238,7 +1262,7 @@ export class Optimizer extends ASTVisitor {
 						const left = node.left;
 						if (left && left.type === 'Identifier') {
 							const symbol = scope?.lookup(left.name) ?? null;
-							if (isPointerSymbol(symbol)) {
+							if (isPointerSymbol(symbol) && !isStructNamePacketSymbol(symbol)) {
 								const entry = register(symbol);
 								entry.used = true;
 								disqualify(entry, 'it is ' + node.operator + ', which walks memory');
@@ -1252,7 +1276,7 @@ export class Optimizer extends ASTVisitor {
 					const object = node.children?.[0] ?? node.object ?? null;
 					if (object && object.type === 'Identifier') {
 						const symbol = scope?.lookup(object.name) ?? null;
-						if (isPointerSymbol(symbol)) {
+						if (isPointerSymbol(symbol) && !isStructNamePacketSymbol(symbol)) {
 							const entry = register(symbol);
 							entry.used = true;
 							const pointee = typeOfSymbol(symbol)?.pointerTo ?? null;
@@ -1278,7 +1302,7 @@ export class Optimizer extends ASTVisitor {
 						const name = argument?.type === 'Identifier' ? argument.name : null;
 						if (name) {
 							const symbol = scope?.lookup(name) ?? null;
-							if (isPointerSymbol(symbol)) {
+							if (isPointerSymbol(symbol) && !isStructNamePacketSymbol(symbol)) {
 								const entry = register(symbol);
 								entry.used = true;
 								entry.dereferenced = true;
@@ -1288,7 +1312,7 @@ export class Optimizer extends ASTVisitor {
 					}
 					if ((node.operator === '++' || node.operator === '--') && node.argument) {
 						const symbol = scope?.lookup(node.argument.name) ?? null;
-						if (isPointerSymbol(symbol)) {
+						if (isPointerSymbol(symbol) && !isStructNamePacketSymbol(symbol)) {
 							const entry = register(symbol);
 							entry.used = true;
 							disqualify(entry, 'it is incremented, which walks memory');

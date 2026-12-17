@@ -9842,8 +9842,6 @@ export class CodeGenerator extends ASTVisitor {
 		}
 		if (value instanceof NameStructPointerRet
 			|| value.getAttribute?.('isNameStructPointer') === true) {
-			const members = (slotType?.pointerTo?.members ?? [])
-				.map(m => m.name ?? m.memberName);
 			const instructions = [value.instructions];
 			/*
 			`&s` written straight into a call: there is no pointer variable for
@@ -9868,14 +9866,34 @@ export class CodeGenerator extends ASTVisitor {
 				return new Instruction([]);
 			}
 			const from = value.sourceBase ?? null;
-			if (from) {
-				for (const m of members) {
-					instructions.push(InstructionBuilder.set(`${slotName}.${m}`, `"${from}.${m}"`));
+			const emitMember = (member, targetBase, sourceBase, literal) => {
+				const name = member.name ?? member.memberName;
+				const type = member.type ?? member.memberType;
+				const target = `${targetBase}.${name}`;
+				const source = `${sourceBase}.${name}`;
+				if (type?.kind === 'struct' && isNameableRegisterStruct(type)) {
+					for (const inner of type.members ?? []) {
+						emitMember(inner, target, source, literal);
+					}
+					return;
 				}
-			} else {
-				for (const m of members) {
-					instructions.push(InstructionBuilder.set(`${slotName}.${m}`, `${value.name}.${m}`));
+				/*
+				A pointer member is two registers (`_block` / `_pos`, or a
+				single name for `*byname`), so it has to be copied as its own
+				shape rather than as one field.
+				*/
+				if (type?.kind === 'pointer' && !isNamePointerType(type)) {
+					instructions.push(InstructionBuilder.set(`${target}_block`,
+						literal ? `"${source}_block"` : `${source}_block`));
+					instructions.push(InstructionBuilder.set(`${target}_pos`,
+						literal ? `"${source}_pos"` : `${source}_pos`));
+					return;
 				}
+				instructions.push(InstructionBuilder.set(target,
+					literal ? `"${source}"` : source));
+			};
+			for (const member of (slotType?.pointerTo?.members ?? [])) {
+				emitMember(member, slotName, from ?? value.name, from !== null);
 			}
 			return new NameStructPointerRet(glob, instructions, slotName, slotType, false);
 		}

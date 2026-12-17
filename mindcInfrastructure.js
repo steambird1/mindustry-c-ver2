@@ -5648,6 +5648,12 @@ export function isFlatComponentType(type) {
  */
 export function isNameableRegisterStruct(type, depth = 0) {
 	if (!type || !type.isTypeInfo || type.kind !== 'struct' || depth > 8) return false;
+	/*
+	A struct whose type was switched to the in-memory variant has no register
+	names to carry, even when its members are all scalars: taking its address
+	elsewhere forced it into memory.
+	*/
+	if (type.forceMemoryImpl === true || type.isPointerImpl?.() === true) return false;
 	const members = type.members ?? [];
 	if (members.length === 0) return false;
 	for (const member of members) {
