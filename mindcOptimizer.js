@@ -462,6 +462,8 @@ export class Optimizer extends ASTVisitor {
         
         // 5. 全局死代码消除
         this.globalDeadCodeElimination();
+        // 6. Collapse inlined `p = f(p, ...)` value-struct copy-in/copy-out pairs.
+        this.optimizeInlinedStructCopies();
     }
 
     // =============== 作用域分析 ===============
@@ -7566,6 +7568,450 @@ export class Optimizer extends ASTVisitor {
 		});
 	}
 
+	/**
+	 * Walk every AST node once, following the visitor fields and children.
+	 * `further` lists a node both as a named field and in `children`, so a
+	 * plain recursive walk without a `seen` set visits children more than once.
+	 */
+	walkAstUnique(node, callee) {
+		const seen = new Set();
+		const visit = n => {
+			if (!n || typeof n !== 'object' || seen.has(n)) return;
+			seen.add(n);
+			callee(n);
+			this.further(n, child => visit(child));
+		};
+		visit(node);
+	}
+
+	removeStatementFromCompound(compound, stmt) {
+		if (!compound?.statements || !stmt) return;
+		const index = compound.statements.indexOf(stmt);
+		if (index !== -1) compound.statements.splice(index, 1);
+		if (Array.isArray(compound.children)) {
+			const childIndex = compound.children.indexOf(stmt);
+			if (childIndex !== -1) compound.children.splice(childIndex, 1);
+		}
+		stmt.parent = null;
+		this.modified = true;
+	}
+
+	/**
+	 * Inlining a value-style function such as `p = pid_step(p, err)` leaves
+	 *
+	 *     struct pid alias = p;   // copy-in
+	 *     ... body writes alias.fields ...
+	 *     p = alias;              // copy-out
+	 *
+	 * When the caller variable `p` is a safe local register struct and appears
+	 * nowhere else in the inlined body, alias can be renamed to `p` and both
+	 * whole-struct copies removed. This preserves the same field reads/writes
+	 * in the same order; it just writes the caller variable directly.
+	 *
+	 * Kept deliberately narrow: simple identifier source/target, a flat
+	 * register struct, no direct source use in the body, and alias only used as
+	 * the base of a plain member access. Anything else keeps the copies.
+	 */
+	optimizeInlinedStructCopies() {
+		const compounds = [];
+		this.walkAstUnique(this.ast, node => {
+			if (node.type === 'CompoundStatement' && Array.isArray(node.statements)) {
+				compounds.push(node);
+			}
+		});
+		for (const compound of compounds) {
+			let changed = true;
+			while (changed) {
+				changed = false;
+				if (this.optimizeInlinedStructCompound(compound)) {
+					changed = true;
+					this.modified = true;
+				}
+				if (this.coalesceInlinedResultLocal(compound)) {
+					changed = true;
+					this.modified = true;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Collapse an inlined function's local result struct into the caller's
+	 * assignment target:
+	 *
+	 *     struct S r;          // local result declared in the body
+	 *     r.x = ...; r.y = ...;
+	 *     q = r;               // copy-out
+	 *
+	 * becomes direct writes to `q` when `q` is a safe local register struct
+	 * and the body does not also use `q`. Removes the whole-struct copy-out.
+	 */
+	coalesceInlinedResultLocal(compound) {
+		const statements = compound.statements;
+		if (!Array.isArray(statements) || !statements.length) return false;
+		if (!compound.getAttribute?.('throughInline')) return false;
+		let body = null;
+		for (const stmt of statements) {
+			if (stmt && stmt.type === 'CompoundStatement' && Array.isArray(stmt.statements)) {
+				body = stmt;
+			}
+		}
+		if (!body || !body.statements.length) return false;
+
+		const matchFinal = stmt => {
+			if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+			const expr = stmt.expression ?? stmt.children?.[0];
+			if (!expr || expr.type !== 'AssignmentExpression' || expr.operator !== '=') return null;
+			const target = expr.left;
+			const returned = expr.right;
+			if (!target || target.type !== 'Identifier' || !returned || returned.type !== 'Identifier') return null;
+			return { target, returned };
+		};
+
+		const findFinal = container => {
+			const list = container.statements;
+			if (!Array.isArray(list) || !list.length) return null;
+			const last = list[list.length - 1];
+			const match = matchFinal(last);
+			if (match) return { stmt: last, container, ...match };
+			if (last && last.type === 'CompoundStatement' && Array.isArray(last.statements)) {
+				return findFinal(last);
+			}
+			return null;
+		};
+
+		const found = findFinal(body) ?? findFinal(compound);
+		if (!found) return false;
+		const { stmt: finalStmt, container: finalContainer, target: finalTarget, returned: finalReturned } = found;
+		const resultName = finalReturned.name;
+		const resultSymbol = finalReturned.symbol;
+		const targetSymbol = finalTarget.symbol;
+		if (!resultSymbol || !targetSymbol || resultSymbol === targetSymbol) return false;
+		if (targetSymbol.isGlobal || targetSymbol.isStatic || targetSymbol.isPersistent
+			|| targetSymbol.isExtern || targetSymbol.isVolatile || targetSymbol.isAddressed
+			|| targetSymbol.isRemote || targetSymbol.isSharedStorage || targetSymbol.isSharedPointer
+			|| targetSymbol.needMemoryAllocation || targetSymbol.memoryLocation) return false;
+
+		let declStmt = null;
+		let declarator = null;
+		const searchDecls = container => {
+			if (!container?.statements) return;
+			for (const stmt of container.statements) {
+				if (stmt === finalStmt) continue;
+				if (Array.isArray(stmt.declarators)) {
+					for (const d of stmt.declarators) {
+						if (d.name === resultName) {
+							declStmt = stmt;
+							declarator = d;
+							break;
+						}
+					}
+					if (declStmt) return;
+				}
+			}
+		};
+		searchDecls(finalContainer);
+		if (!declStmt) searchDecls(body);
+		if (!declStmt || !declarator || declarator.initializer) return false;
+		if (declarator.pointerDepth || (declarator.arrayDimensions?.length ?? 0) > 0) return false;
+		const targetType = finalTarget.dataType ?? targetSymbol.myType?.() ?? null;
+		const resultType = finalReturned.dataType
+			?? (declarator.dataType ?? resultSymbol.myType?.() ?? null);
+		if (!this.isPlainScalarStruct(targetType) || !this.isPlainScalarStruct(resultType)) return false;
+		const sameType = this.semantic?.isSameType
+			? this.semantic.isSameType(targetType, resultType)
+			: targetType === resultType;
+		if (!sameType) return false;
+
+		// Scan the whole inlined block before the copy-out; target must not be
+		// touched there, and result is only addressed through member fields.
+		const scanRoots = [];
+		const collectScanRoots = stmt => {
+			if (!stmt || stmt === finalStmt || stmt === declStmt) return;
+			if (stmt.type === 'CompoundStatement' && Array.isArray(stmt.statements)) {
+				for (const inner of stmt.statements) collectScanRoots(inner);
+				return;
+			}
+			scanRoots.push(stmt);
+		};
+		for (const stmt of statements) collectScanRoots(stmt);
+		const toRewrite = [];
+		let valid = scanRoots.length > 0;
+		for (const stmt of scanRoots) {
+			if (!valid) break;
+			this.walkAstUnique(stmt, node => {
+				if (!valid || node.type !== 'Identifier') return;
+				if (node.symbol === targetSymbol) { valid = false; return; }
+				const isResult = node.symbol === resultSymbol
+					|| (!node.symbol && node.name === resultName);
+				if (!isResult) return;
+				const top = this.topMemberAccess(node);
+				if (!top) { valid = false; return; }
+				const owner = top.parent;
+				if (owner && owner.type === 'UnaryExpression'
+					&& ['++', '--', '&'].includes(owner.operator)) {
+					valid = false;
+					return;
+				}
+				toRewrite.push(node);
+			});
+		}
+		if (!valid || !toRewrite.length) return false;
+
+		for (const node of toRewrite) {
+			node.name = finalTarget.name;
+			node.symbol = targetSymbol;
+			node.scope = finalTarget.scope ?? targetSymbol.scope ?? node.scope;
+			node.dataType = finalTarget.dataType ?? node.dataType;
+		}
+		const declContainer = declStmt.parent?.type === 'CompoundStatement' ? declStmt.parent : finalContainer;
+		if (declStmt.declarators.length === 1) {
+			this.removeStatementFromCompound(declContainer, declStmt);
+		} else {
+			const di = declStmt.declarators.indexOf(declarator);
+			if (di !== -1) declStmt.declarators.splice(di, 1);
+			this.modified = true;
+		}
+		this.removeStatementFromCompound(finalContainer, finalStmt);
+		const resultScope = resultSymbol.scope;
+		if (resultScope?.symbols instanceof Map && resultScope.symbols.get(resultName) === resultSymbol) {
+			resultScope.symbols.delete(resultName);
+		}
+		return true;
+	}
+
+	/** A flat register struct whose leaves are single-cell scalar values. */
+	isPlainScalarStruct(type, depth = 0) {
+		if (!type || !type.isTypeInfo || type.kind !== 'struct' || depth > 8) return false;
+		if (type.forceMemoryImpl === true || type.isPointerImpl?.() === true) return false;
+		const members = type.members ?? [];
+		if (!members.length) return false;
+		for (const member of members) {
+			const memberType = member.type ?? member.memberType;
+			if (!memberType || !memberType.isTypeInfo) return false;
+			if (memberType.kind === 'struct') {
+				if (!this.isPlainScalarStruct(memberType, depth + 1)) return false;
+				continue;
+			}
+			if (!['basic', 'device', 'null', 'null_t'].includes(memberType.kind)) return false;
+			if (widthOfType(memberType) !== 1) return false;
+		}
+		return true;
+	}
+
+	/* Topmost member access for an identifier used as a member base, or null. */
+	topMemberAccess(identifier) {
+		const parent = identifier?.parent;
+		if (!parent || parent.type !== 'MemberExpression') return null;
+		if (!(parent.children?.[0] === identifier || parent.object === identifier)) return null;
+		if (parent.getAttribute?.('computed')) return null;
+		let top = parent;
+		while (top.parent && top.parent.type === 'MemberExpression'
+			&& (top.parent.children?.[0] === top || top.parent.object === top)) {
+			top = top.parent;
+		}
+		return top;
+	}
+
+	optimizeInlinedStructCompound(compound) {
+		const statements = compound.statements;
+		if (!Array.isArray(statements) || statements.length < 2) return false;
+
+		const isFinalFor = (stmt, aliasName) => {
+			if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+			const expr = stmt.expression ?? stmt.children?.[0];
+			if (!expr || expr.type !== 'AssignmentExpression' || expr.operator !== '=') return null;
+			const target = expr.left;
+			const returned = expr.right;
+			if (!target || target.type !== 'Identifier'
+				|| !returned || returned.type !== 'Identifier'
+				|| returned.name !== aliasName) return null;
+			return { target, returned };
+		};
+
+		// Candidate declarations: a plain struct local initialized from one identifier.
+		const candidates = [];
+		for (let i = 0; i < statements.length; i++) {
+			const stmt = statements[i];
+			if (!Array.isArray(stmt.declarators)) continue;
+			for (const d of stmt.declarators) {
+				if (!d.initializer || d.initializer.type !== 'Identifier') continue;
+				if (d.pointerDepth || (d.arrayDimensions?.length ?? 0) > 0) continue;
+				if (typeof d.name !== 'string') continue;
+				candidates.push({ stmt, declarator: d, index: i });
+			}
+		}
+		if (!candidates.length) return false;
+
+		const lastDirect = statements[statements.length - 1];
+		for (const candidate of candidates) {
+			const { stmt: declStmt, declarator, index: declIndex } = candidate;
+			const init = declarator.initializer;
+			const aliasName = declarator.name;
+			const sourceSymbol = init.symbol;
+			if (!sourceSymbol) continue;
+			if (sourceSymbol.isGlobal || sourceSymbol.isStatic || sourceSymbol.isPersistent
+				|| sourceSymbol.isExtern || sourceSymbol.isVolatile || sourceSymbol.isAddressed
+				|| sourceSymbol.isRemote || sourceSymbol.isSharedStorage || sourceSymbol.isSharedPointer
+				|| sourceSymbol.needMemoryAllocation || sourceSymbol.memoryLocation) continue;
+			const structType = init.dataType ?? declarator.dataType ?? sourceSymbol.myType?.() ?? null;
+			if (!this.isPlainScalarStruct(structType)) continue;
+
+			const allAfterDecl = statements.slice(declIndex + 1);
+
+			/*
+			Read-only parameter copy: the inlined body only reads alias.fields
+			and never touches the caller variable directly. Forward those reads
+			to the caller variable and drop the whole-struct copy-in.
+			*/
+			{
+				const toRewrite = [];
+				const aliasSymbols = new Set();
+				let valid = allAfterDecl.length > 0;
+				for (const stmt of allAfterDecl) {
+					if (!valid) break;
+					this.walkAstUnique(stmt, node => {
+						if (!valid || node.type !== 'Identifier') return;
+						const symbol = node.symbol;
+						if (symbol === sourceSymbol) { valid = false; return; }
+						const isAlias = symbol ? symbol.name === aliasName : node.name === aliasName;
+						if (!isAlias) return;
+						const top = this.topMemberAccess(node);
+						if (!top) { valid = false; return; }
+						const owner = top.parent;
+						if (owner && owner.type === 'AssignmentExpression' && owner.left === top) {
+							valid = false; return;
+						}
+						if (owner && owner.type === 'UnaryExpression'
+							&& ['++', '--', '&'].includes(owner.operator)) {
+							valid = false; return;
+						}
+						if (symbol) aliasSymbols.add(symbol);
+						toRewrite.push(node);
+					});
+				}
+				if (valid && toRewrite.length) {
+					for (const node of toRewrite) {
+						node.name = init.name;
+						node.symbol = sourceSymbol;
+						node.scope = init.scope ?? sourceSymbol.scope ?? node.scope;
+						node.dataType = init.dataType ?? node.dataType;
+					}
+					if (declStmt.declarators.length === 1) {
+						this.removeStatementFromCompound(compound, declStmt);
+					} else {
+						const di = declStmt.declarators.indexOf(declarator);
+						if (di !== -1) declStmt.declarators.splice(di, 1);
+						this.modified = true;
+					}
+					for (const aliasSym of aliasSymbols) {
+						const sc = aliasSym.scope;
+						if (sc?.symbols instanceof Map && sc.symbols.get(aliasName) === aliasSym) {
+							sc.symbols.delete(aliasName);
+						}
+					}
+					return true;
+				}
+			}
+
+			let finalStmt = null;
+			let finalContainer = compound;
+			let finalTarget = null;
+			let finalReturned = null;
+			let match = isFinalFor(lastDirect, aliasName);
+			if (match) {
+				finalStmt = lastDirect;
+				finalTarget = match.target;
+				finalReturned = match.returned;
+			} else if (lastDirect && lastDirect.type === 'CompoundStatement'
+				&& Array.isArray(lastDirect.statements)) {
+				const lastInner = lastDirect.statements[lastDirect.statements.length - 1];
+				match = isFinalFor(lastInner, aliasName);
+				if (match) {
+					finalStmt = lastInner;
+					finalContainer = lastDirect;
+					finalTarget = match.target;
+					finalReturned = match.returned;
+				}
+			}
+			if (!finalStmt || !finalTarget || !finalReturned) continue;
+			if (declStmt === finalStmt) continue;
+			if (finalContainer === compound) {
+				if (statements.indexOf(finalStmt) <= declIndex) continue;
+			} else {
+				if (lastDirect !== finalContainer || statements.indexOf(finalContainer) <= declIndex) continue;
+			}
+
+			const aliasSymbol = finalReturned.symbol;
+			if (!aliasSymbol || aliasSymbol === sourceSymbol) continue;
+			if (finalTarget.name !== init.name || finalTarget.symbol !== sourceSymbol) continue;
+			if (aliasSymbol.name && aliasSymbol.name !== aliasName) continue;
+
+			// All statements after the declaration, except the copy-out itself.
+			const middle = [];
+			for (let i = declIndex + 1; i < statements.length; i++) {
+				const stmt = statements[i];
+				if (stmt === finalStmt) continue;
+				if (stmt === finalContainer && finalContainer !== compound) {
+					for (const inner of stmt.statements) {
+						if (inner !== finalStmt) middle.push(inner);
+					}
+				} else {
+					middle.push(stmt);
+				}
+			}
+			if (!middle.length) continue;
+
+			const toRewrite = [];
+			let valid = true;
+			for (const stmt of middle) {
+				if (!valid) break;
+				this.walkAstUnique(stmt, node => {
+					if (!valid || node.type !== 'Identifier') return;
+					const symbol = node.symbol;
+					if (symbol === sourceSymbol) {
+						valid = false;
+						return;
+					}
+					const isAlias = symbol === aliasSymbol || (!symbol && node.name === aliasName);
+					if (!isAlias) return;
+					const top = this.topMemberAccess(node);
+					if (!top) { valid = false; return; }
+					const owner = top.parent;
+					if (owner && owner.type === 'UnaryExpression'
+						&& ['++', '--', '&'].includes(owner.operator)) {
+						valid = false;
+						return;
+					}
+					toRewrite.push(node);
+				});
+			}
+			if (!valid || toRewrite.length === 0) continue;
+
+			for (const node of toRewrite) {
+				node.name = finalTarget.name;
+				node.symbol = sourceSymbol;
+				node.scope = finalTarget.scope ?? sourceSymbol.scope ?? node.scope;
+				node.dataType = finalTarget.dataType ?? init.dataType ?? node.dataType;
+			}
+
+			if (declStmt.declarators.length === 1) {
+				this.removeStatementFromCompound(compound, declStmt);
+			} else {
+				const di = declStmt.declarators.indexOf(declarator);
+				if (di !== -1) declStmt.declarators.splice(di, 1);
+				this.modified = true;
+			}
+			this.removeStatementFromCompound(finalContainer, finalStmt);
+			const aliasScope = aliasSymbol.scope;
+			if (aliasScope?.symbols instanceof Map && aliasScope.symbols.get(aliasName) === aliasSymbol) {
+				aliasScope.symbols.delete(aliasName);
+			}
+			return true;
+		}
+		return false;
+	}
+
 	globalDeadCodeElimination() {
 		// 全局级别的死代码消除
 		// 例如：删除空的全局声明、无用类型定义等
@@ -9287,29 +9733,72 @@ export class Optimizer extends ASTVisitor {
 				newCompound.scope = tmpScope;
 				const params = changeParameter(tmpScope, newCompound);
 				const addedVariables = [...params].map(([key, val]) => val.name);
+				/*
+				For a value-returning call used in an expression statement
+				(`p = f(p);` or `r = f(p);`), the original statement can be placed
+				at the end of the inlined body scope and the call replaced by the
+				return expression directly. That avoids the return temporary
+				copy entirely, and keeps locals declared by the function in scope
+				for the return expression. Declarations or control-flow statements
+				containing the call stay outside (a declaration moved into the
+				inner scope would no longer be visible to later caller code), so
+				they still use the temporary path below.
+				*/
+				let directReturnExpr = null;
+				if (lvalOfReturn && parentNode && parentNode.type === 'ExpressionStatement') {
+					const bodyStmts = clonedBody.statements ?? [];
+					const lastStmt = bodyStmts[bodyStmts.length - 1];
+					if (lastStmt && lastStmt.type === 'ReturnStatement' && lastStmt.argument) {
+						/*
+						Moving the caller statement into the function-body scope
+						must not let one of the function's locals shadow a name the
+						caller statement uses (for example a function local `r`
+						and caller target `r`). If any top-level local in the body
+						has the same name, keep the old temporary path instead.
+						*/
+						const localNames = new Set();
+						for (const stmt of bodyStmts) {
+							if (!Array.isArray(stmt.declarators)) continue;
+							for (const declarator of stmt.declarators) {
+								if (typeof declarator.name === 'string') localNames.add(declarator.name);
+							}
+						}
+						let conflicts = false;
+						if (localNames.size) {
+							this.walkAstUnique(parentNode, node => {
+								if (node.type === 'Identifier' && localNames.has(node.name)) conflicts = true;
+							});
+						}
+						if (!conflicts) directReturnExpr = lastStmt.argument;
+					}
+				}
+				const directReturn = directReturnExpr !== null;
+
 				let returnerName, returnerDecl, returnerWrapper, returnerIdent;
 				// 删除原表达式语句，插入函数体内容
 				if (lvalOfReturn) {
 					// To prepare for returning, the corresponding content must be put elsewhere
 					targetNode.statements.splice(index, 1);
-					// For returning, create a special symbol
-					returnerName = `${funcNode.name}:@${this.inlineCounter++}:${this.inlinedScopeId}`;
-					const returnerSymbol = new SymbolEntry(returnerName, callNode.dataType, tmpScope, 'variable', null, callNode.dataType.size ?? 1);
-					tmpScope.parent.addSymbol(returnerSymbol);	// So that the code block can have access
-					/**
-					 * @todo Create an identifier for returning...
-					 */
-					returnerDecl = ASTBuilder.variableDeclarator(returnerName);
-					returnerWrapper = ASTBuilder.variableDeclaration(new TypeSpecifierNode(callNode.dataType));
-					returnerWrapper.declarators.push(returnerDecl);
-					returnerDecl.parent = returnerWrapper;
-					returnerIdent = ASTBuilder.identifier(returnerName);
-					returnerIdent.symbol = returnerSymbol;
-					returnerIdent.dataType = returnerSymbol.myType();
-					returnerIdent.parent = lvalOfReturn; // To be added somewhere!
-					newCompound.statements.push(returnerWrapper);
-					returnerWrapper.parent = newCompound;
-					addedVariables.push(returnerName);
+					if (!directReturn) {
+						// For returning, create a special symbol
+						returnerName = `${funcNode.name}:@${this.inlineCounter++}:${this.inlinedScopeId}`;
+						const returnerSymbol = new SymbolEntry(returnerName, callNode.dataType, tmpScope, 'variable', null, callNode.dataType.size ?? 1);
+						tmpScope.parent.addSymbol(returnerSymbol);	// So that the code block can have access
+						/**
+						 * @todo Create an identifier for returning...
+						 */
+						returnerDecl = ASTBuilder.variableDeclarator(returnerName);
+						returnerWrapper = ASTBuilder.variableDeclaration(new TypeSpecifierNode(callNode.dataType));
+						returnerWrapper.declarators.push(returnerDecl);
+						returnerDecl.parent = returnerWrapper;
+						returnerIdent = ASTBuilder.identifier(returnerName);
+						returnerIdent.symbol = returnerSymbol;
+						returnerIdent.dataType = returnerSymbol.myType();
+						returnerIdent.parent = lvalOfReturn; // To be added somewhere!
+						newCompound.statements.push(returnerWrapper);
+						returnerWrapper.parent = newCompound;
+						addedVariables.push(returnerName);
+					}
 				}
 
 				/**
@@ -9404,38 +9893,42 @@ export class Optimizer extends ASTVisitor {
 
 							actualStmt = null;
 							if (lvalOfReturn) {
+								const replacement = directReturn
+									? this.cloneAST(directReturnExpr)
+									: returnerIdent;
 								// The right value is the function call
 								//lvalOfReturn.right = stmt.argument;
 								if (lvalOfReturn.left && lvalOfReturn.left === callNode) {
 									//lvalOfReturn.left = compStmt;
-									this.replaceNode(lvalOfReturn.left, returnerIdent);
+									this.replaceNode(lvalOfReturn.left, replacement);
 								}
 								if (lvalOfReturn.right && lvalOfReturn.right === callNode) {
-									this.replaceNode(lvalOfReturn.right, returnerIdent);
+									this.replaceNode(lvalOfReturn.right, replacement);
 								}
 								if (lvalOfReturn.argument) {
 									if (lvalOfReturn.argument === callNode) {
-										this.replaceNode(lvalOfReturn.argument, returnerIdent);
+										this.replaceNode(lvalOfReturn.argument, replacement);
 									}
 								}
 								if (lvalOfReturn.arguments) {
-									this.replaceNode(lvalOfReturn.arguments[retIndex], returnerIdent);
+									this.replaceNode(lvalOfReturn.arguments[retIndex], replacement);
 								}
 								if (lvalOfReturn.initializer && lvalOfReturn.initializer === callNode) {
-									this.replaceNode(lvalOfReturn.initializer, returnerIdent);
+									this.replaceNode(lvalOfReturn.initializer, replacement);
 								}
 								//actualStmt = lvalOfReturn;	// There's no need to insert
-
-								// Add an assignment expression!
-								const returnAssignerIdent = ASTBuilder.identifier(returnerName);
-								const returnAssigner = ASTBuilder.assignmentExpression('=', returnAssignerIdent, stmt.argument);
-								stmt.argument.parent = returnAssigner;
-								returnAssignerIdent.parent = returnAssigner;
-								returnAssignerIdent.symbol = returnerIdent.symbol;
-								returnAssignerIdent.dataType = returnerIdent.symbol.extractType();
-								returnAssigner.symbol = returnerIdent.symbol;
-								returnAssigner.dataType = returnerIdent.symbol.extractType();
-								actualStmt = returnAssigner;
+								if (!directReturn) {
+									// Add an assignment expression!
+									const returnAssignerIdent = ASTBuilder.identifier(returnerName);
+									const returnAssigner = ASTBuilder.assignmentExpression('=', returnAssignerIdent, stmt.argument);
+									stmt.argument.parent = returnAssigner;
+									returnAssignerIdent.parent = returnAssigner;
+									returnAssignerIdent.symbol = returnerIdent.symbol;
+									returnAssignerIdent.dataType = returnerIdent.symbol.extractType();
+									returnAssigner.symbol = returnerIdent.symbol;
+									returnAssigner.dataType = returnerIdent.symbol.extractType();
+									actualStmt = returnAssigner;
+								}
 								
 								// Not that easy. In fact, you have to migrate the whole 'parentNode'...
 								//actualStmt = lvalOfReturn;	// Regard it as a part of new function
@@ -9473,8 +9966,13 @@ export class Optimizer extends ASTVisitor {
 				
 				newCompound.statements.push(originals);
 				if (lvalOfReturn) {	// Or there will be errors in further inlining!
-					newCompound.statements.push(parentNode);
-					parentNode.parent = newCompound;
+					if (directReturn) {
+						originals.statements.push(parentNode);
+						parentNode.parent = originals;
+					} else {
+						newCompound.statements.push(parentNode);
+						parentNode.parent = newCompound;
+					}
 				}
 				originals.parent = newCompound;
 				targetNode.statements.splice(index, 0, newCompound);
@@ -9528,11 +10026,12 @@ export class Optimizer extends ASTVisitor {
 				if (lvalOfReturn) {
 					// If its descendant has sth...
 					// Then that staff of parentNode must have its scope relocated
+					const parentScope = directReturn ? originals.scope : tmpScope;
 					const controller = sub => {
 						if (sub.type === 'CompoundStatement') {
 							throw `Internal Error: unexpected compound statement!`;
 						}
-						sub.scope = tmpScope;
+						sub.scope = parentScope;
 					};
 					this.further(parentNode, cont => {
 						// Only compound statements may own its scope, as functions can't be embedded
@@ -9543,7 +10042,7 @@ export class Optimizer extends ASTVisitor {
 							this.further(cont, controller);
 						}
 					});
-					lvalOfReturn.scope = tmpScope; // Used for side effect analyses
+					lvalOfReturn.scope = parentScope; // Used for side effect analyses
 				}
 				
 				/**
