@@ -2810,6 +2810,26 @@ export class Optimizer extends ASTVisitor {
 		*/
 		this.applyArrayWrite(node, info);
 
+		/*
+		A member/array-element write changes the value of the aggregate's base
+		variable without assigning to that identifier directly. That has to
+		break any "this variable is just an alias of another one" link (for
+		example the temporary alias an inlined function creates for a struct
+		parameter or a `struct T r = p;` copy). Otherwise a later read of the
+		modified value -- such as `return p;` after `p.x = 5;` -- is replaced
+		by the caller's unchanged variable.
+		*/
+		if (node.left && node.left.type === 'MemberExpression') {
+			let base = node.left;
+			while (base && base.type === 'MemberExpression') {
+				base = base.object ?? base.children?.[0] ?? null;
+			}
+			if (base && base.type === 'Identifier') {
+				const baseSymbol = this.currentScope.lookup(base.name) ?? base.symbol;
+				baseSymbol?.variableReferrer?.modify();
+			}
+		}
+
         // 分析右值
         this.analyzeNode(node.right, info);
 		

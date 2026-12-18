@@ -29,7 +29,7 @@ bool hasPressedDev(device buttonDevice, const bool buttonReset) {
 }
 
 bool hasPressed(button buttonObject) {
-    return hasPressedDev(buttonObject.buttonDevice, buttonObject.buttonReset));
+    return hasPressedDev(buttonObject.buttonDevice, buttonObject.buttonReset);
 }
 
 #endif

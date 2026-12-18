@@ -297,8 +297,7 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 | `typedef struct button button_t` | 别名。 |
 | `button_t createButton(const device d, const bool reset)` | 构造。 |
 | `bool hasPressedDev(device d, const bool reset)` | 读取 `@enabled`；`reset` 为真时用 `control("enabled", d, false)` 复位。 |
-
-**已知问题：** `button.h` 里的 `hasPressed(button)` 当前多了一个右括号，可能无法编译；在修复前请直接调用 `hasPressedDev(button.buttonDevice, button.buttonReset)`。
+| `bool hasPressed(button b)` | 读取 `b.buttonDevice` 的按下状态；`b.buttonReset` 为真时自动复位。 |
 
 ### 5.9 `merui.h` 与 `merui_simp.h`
 
@@ -505,6 +504,72 @@ JS 扩展函数可以在 `addinFunctionInfo` 中用 `nominalPointers: [i]` 声�
 
 这些是普通 cell 数组加访问器，不是原生 packed 数组类型：没有 `a[i]` 左值、`&a[i]` 或 packed 元素指针算术。访问器接受 `int w[]`，因此可用于 memory、register、remote 和 lookup 数组；lookup 的每个 content 名字对应一个 group。
 
+### 5.20 `timer.h`
+
+```c
+#include "timer.h"
+```
+
+毫秒时钟和周期调度辅助。状态值结构体由调用方持有，无内存块、无隐藏全局变量；时间与 Mindustry 的 `@time` 一致（毫秒，60 tick/秒）。
+
+| 签名 | 说明 |
+|---|---|
+| `long timer_now_ms()` | 当前时间（毫秒）。 |
+| `double timer_now_seconds()` | 当前时间（秒）。 |
+| `bool timer_reached(long deadline_ms, long now_ms)` | `now_ms >= deadline_ms`。 |
+| `long timer_next(long now_ms, long period_ms)` | 下一次时间；`period_ms <= 0` 时返回 `now_ms`。 |
+| `struct timer_periodic { long next_ms; long period_ms; }` | 周期调度状态。 |
+| `struct timer_periodic timer_periodic_start(long now_ms, long period_ms)` | 从 `now_ms + period_ms` 开始；非正周期永不触发。 |
+| `bool timer_periodic_due(struct timer_periodic p, long now_ms)` | 是否到期，不修改状态。 |
+| `struct timer_periodic_result { struct timer_periodic state; bool due; }` | 轮询结果：更新后的状态与是否到期。 |
+| `struct timer_periodic_result timer_periodic_poll(struct timer_periodic p, long now_ms)` | 到期时 `due=true`，`state.next_ms` 跳到下一个未来周期（跳过错过的周期，不用循环）。 |
+
+典型用法：
+
+```c
+struct timer_periodic p = timer_periodic_start(timer_now_ms(), 1000);
+struct timer_periodic_result r = timer_periodic_poll(p, timer_now_ms());
+p = r.state;
+if (r.due) { /* 每秒执行一次 */ }
+```
+
+### 5.21 `control.h`
+
+```c
+#include "control.h"
+```
+
+无状态标量控制辅助与去抖状态机。角度单位为度；所有状态用返回更新后结构体的值式 API。
+
+| 签名 | 说明 |
+|---|---|
+| `double ctl_clamp(double v, double lo, double hi)` | 限制到 `[lo, hi]`。 |
+| `double ctl_lerp(double a, double b, double t)` | 线性插值。 |
+| `double ctl_remap(double v, double in_lo, double in_hi, double out_lo, double out_hi)` | 区间映射；输入区间相等时返回 `out_lo`。 |
+| `double ctl_ramp_limit(double current, double target, double max_delta)` | 每步最多变化 `max_delta`（取绝对值）。 |
+| `double ctl_wrap_360(double deg)` | 角度归一化到 `[0, 360)`。 |
+| `double ctl_wrap_angle(double deg)` | 角度归一化到 `[-180, 180)`。 |
+| `bool ctl_hysteresis(double value, double low, double high, bool prev)` | 双阈值迟滞；`prev` 为旧输出，高于 `high` 打开、低于 `low` 关闭。 |
+| `double ctl_low_pass(double prev, double sample, double alpha)` | 一阶低通：`prev + (sample - prev) * alpha`。 |
+| `struct ctl_debounce { bool value; bool pending; long since_ms; }` | 去抖状态。 |
+| `struct ctl_debounce ctl_debounce_init(bool initial, long now_ms)` | 初始化稳定值为 `initial`。 |
+| `struct ctl_debounce ctl_debounce_update(struct ctl_debounce d, bool raw, long now_ms, long stable_ms)` | 输入必须稳定至少 `stable_ms` 才改变 `value`；非正 `stable_ms` 立即生效。 |
+
+### 5.22 `pid.h`
+
+```c
+#include "pid.h"
+```
+
+值式 PID 控制器。整个状态是扁平结构体，返回更新后的结构体并写回即可，不使用指针、内存块或全局状态。
+
+| 类型/签名 | 说明 |
+|---|---|
+| `struct pid { double kp; double ki; double kd; double integral; double prev_error; double out_min; double out_max; double out; }` | 控制器状态与最近输出（头文件按每字段一行声明）。 |
+| `struct pid pid_new(double kp, double ki, double kd, double out_min, double out_max)` | 初始化；上下限颠倒时自动交换，输出初值 0。 |
+| `struct pid pid_reset(struct pid p)` | 清零积分、上次误差与输出，保留参数和限幅。 |
+| `struct pid pid_step(struct pid p, double error, double dt)` | 以 `target - measured` 和 `dt`（秒）推进一步；输出限幅到 `[out_min, out_max]`；同方向饱和时跳过积分（条件积分抗饱和）；`dt <= 0` 时不更新积分/微分。调用方写回：`p = pid_step(p, err, dt);` 读取 `p.out`。 |
+
 ---
 
 ## 6. 与 C 标准库的关系
@@ -585,16 +650,26 @@ JS 扩展函数可以在 `addinFunctionInfo` 中用 `nominalPointers: [i]` 声�
 <!-- SIZE-TABLE:BEGIN -->
 | Test | Variant | Instr | Bytes | Heap cells | Stack | Min version | Target | Memory blocks |
 |---|---|---:|---:|---:|---:|---|---:|---|
+| `stdlib/accurate_button.c` | default | 46 | 2966 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_button.c` | noinline | 71 | 2930 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_control.c` | default | 377 | 15813 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_control.c` | noinline | 438 | 18068 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_memory_io.c` | default | 117 | 3337 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
 | `stdlib/accurate_memory_io.c` | noinline | 117 | 3337 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
 | `stdlib/accurate_nomem.c` | default | 11 | 243 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_nomem.c` | noinline | 11 | 243 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_numeric.c` | default | 14 | 343 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_numeric.c` | noinline | 14 | 343 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_pid.c` | default | 314 | 15402 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_pid.c` | noinline | 331 | 15636 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_seed_ipt.c` | default | 15 | 346 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_seed_ipt.c` | noinline | 15 | 346 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_time_tick.c` | default | 16 | 494 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_time_tick.c` | noinline | 16 | 494 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_timer.c` | default | 179 | 12021 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_timer.c` | noinline | 171 | 8284 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_timer_clock.c` | default | 34 | 1369 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_timer_clock.c` | noinline | 51 | 1865 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_world_action.c` | default | 14 | 416 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_world_action.c` | noinline | 14 | 416 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_device_state.c` | default | 21 | 599 | 0 | none | 140 | 154.3 | none |
