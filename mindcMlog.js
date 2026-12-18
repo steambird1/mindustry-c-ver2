@@ -345,6 +345,221 @@ function copyReadIndexes(tokens) {
 	}
 }
 
+function isCopyableSource(token) {
+	if (typeof token !== 'string' || !token) return false;
+	if (token.startsWith('@') || token.startsWith('"') || token.startsWith("'")) return false;
+	if (/^-?\d+(?:\.\d+)?$/.test(token)) return false;
+	return true;
+}
+
+function copyStateEqual(a, b) {
+	if (a === b) return true;
+	if (a === null || b === null) return false;
+	if (a.size !== b.size) return false;
+	for (const [key, value] of a) {
+		if (!b.has(key) || b.get(key) !== value) return false;
+	}
+	return true;
+}
+
+function meetCopyStates(a, b) {
+	if (a === null) return b;
+	if (b === null) return a;
+	if (a.size === 0 || b.size === 0) return new Map();
+	const out = new Map();
+	for (const [key, value] of a) {
+		if (b.has(key) && b.get(key) === value) out.set(key, value);
+	}
+	return out;
+}
+
+function resolveCopyToken(token, copies) {
+	let current = token;
+	for (let depth = 0; depth < 8; depth++) {
+		if (!copies.has(current)) break;
+		const next = copies.get(current);
+		if (!next || next === current) break;
+		current = next;
+	}
+	return current;
+}
+
+function invalidateCopyState(copies, name) {
+	if (!name) return;
+	copies.delete(name);
+	for (const [key, value] of copies) {
+		if (value === name) copies.delete(key);
+	}
+}
+
+/**
+ * Transfer copy facts through one instruction. `null` is the dataflow top
+ * (no path facts known yet); barriers clear the state conservatively.
+ *
+ * @param {Map<string, string>|null} inState
+ * @param {any} leaf
+ * @param {Set<any>} protectedNodes
+ * @returns {Map<string, string>|null}
+ */
+function transferCopyState(inState, leaf, protectedNodes) {
+	if (!leaf?.content) return inState;
+	const tokens = tokenize(leaf.content);
+	if (!tokens.length) return inState;
+	/*
+	Jumps can be marked line-sensitive/protected because a referrer patches
+	their placeholder, but they do not write registers: copies stay available
+	across a branch/loop edge.
+	*/
+	if (tokens[0] === 'jump') return inState;
+	if (protectedNodes.has(leaf)) return new Map();
+	if (!PURE.has(tokens[0]) || (tokens[0] === 'set' && tokens[1] === '@counter')) {
+		return new Map();
+	}
+	if (inState === null) return null;
+	const next = new Map(inState);
+	const targetPos = targetIndex(tokens);
+	const target = targetPos >= 0 ? tokens[targetPos] : null;
+	if (target) {
+		invalidateCopyState(next, target);
+		if (tokens[0] === 'set' && tokens.length >= 3
+			&& (isInlineAliasTarget(target) || target.includes('__tempsym'))) {
+			const source = resolveCopyToken(tokens[2], next);
+			if (isCopyableSource(source) && target !== source && !target.startsWith('@')) {
+				next.set(target, source);
+			}
+		}
+	}
+	return next;
+}
+
+/**
+ * Cross-basic-block copy propagation for compiler-generated copy destinations
+ * (inline parameter aliases and `__tempsym*` fields). Only copies whose
+ * destination is such a generated name are tracked, so user registers are
+ * never rewritten and their external visibility is unchanged.
+ *
+ * The CFG comes from the unresolved jump labels placed in the flattened leaf
+ * stream: an `InstructionReferrer` marker names the label at its position,
+ * and a jump's `{label}` placeholder resolves to the next real instruction.
+ * Branches (conditional/unconditional jumps) get target and fallthrough edges;
+ * computed jumps (`set @counter ...`) terminate a path because their target
+ * cannot be read from the linear text here.
+ *
+ * @param {any[]} leaves
+ * @param {Set<any>} protectedNodes
+ * @returns {void}
+ */
+function propagateCopiesAcrossBlocks(leaves, protectedNodes) {
+	const nodes = [];
+	const labelTargets = new Map();
+	const pendingLabels = [];
+	let hasCandidates = false;
+	for (const leaf of leaves) {
+		if (!leaf) continue;
+		if (leaf.isInstructionReferrer) {
+			if (typeof leaf.name === 'string') pendingLabels.push(leaf.name);
+			continue;
+		}
+		if (leaf.isInstructionGroup || typeof leaf.content !== 'string' || !leaf.content) continue;
+		const index = nodes.length;
+		nodes.push(leaf);
+		for (const label of pendingLabels) labelTargets.set(label, index);
+		pendingLabels.length = 0;
+		if (!protectedNodes.has(leaf)) {
+			const tokens = tokenize(leaf.content);
+			if (tokens[0] === 'set' && tokens.length >= 3
+				&& (isInlineAliasTarget(tokens[1]) || tokens[1].includes('__tempsym'))) {
+				hasCandidates = true;
+			}
+		}
+	}
+	if (!hasCandidates || nodes.length < 2) return;
+
+	const count = nodes.length;
+	const successors = Array.from({ length: count }, () => []);
+	const predecessors = Array.from({ length: count }, () => []);
+	const addEdge = (from, to) => {
+		if (to < 0 || to >= count || successors[from].includes(to)) return;
+		successors[from].push(to);
+		predecessors[to].push(from);
+	};
+	for (let i = 0; i < count; i++) {
+		const tokens = tokenize(nodes[i].content);
+		if (tokens[0] === 'jump') {
+			const targetToken = tokens[1] ?? '';
+			const match = /^\{(.+)\}$/.exec(targetToken);
+			const target = match && labelTargets.has(match[1]) ? labelTargets.get(match[1]) : -1;
+			if (target >= 0) addEdge(i, target);
+			if ((tokens[2] ?? 'always') !== 'always') addEdge(i, i + 1);
+		} else if (tokens[0] === 'stop' || tokens[0] === 'end') {
+			// no successors
+		} else if (tokens[0] === 'set' && tokens[1] === '@counter') {
+			// computed jump/return: no statically known successors
+		} else {
+			addEdge(i, i + 1);
+		}
+	}
+
+	const inStates = new Array(count).fill(null);
+	const outStates = new Array(count).fill(null);
+	const worklist = [];
+	const queued = new Set();
+	const enqueue = index => {
+		if (index < 0 || index >= count || queued.has(index)) return;
+		queued.add(index);
+		worklist.push(index);
+	};
+	for (let i = 0; i < count; i++) {
+		if (predecessors[i].length === 0 || i === 0) {
+			inStates[i] = new Map();
+			enqueue(i);
+		}
+	}
+	while (worklist.length) {
+		const index = worklist.shift();
+		queued.delete(index);
+		const out = transferCopyState(inStates[index], nodes[index], protectedNodes);
+		if (copyStateEqual(out, outStates[index])) continue;
+		outStates[index] = out;
+		if (out === null) continue;
+		for (const successor of successors[index]) {
+			if (successor === 0) continue;
+			const merged = meetCopyStates(inStates[successor], out);
+			if (!copyStateEqual(merged, inStates[successor])) {
+				inStates[successor] = merged;
+				enqueue(successor);
+			}
+		}
+	}
+
+	for (let i = 0; i < count; i++) {
+		const state = inStates[i];
+		if (!state || state.size === 0) continue;
+		const leaf = nodes[i];
+		if (protectedNodes.has(leaf)) continue;
+		const tokens = tokenize(leaf.content);
+		if (!tokens.length) continue;
+		let readIndexes = [];
+		if (tokens[0] === 'jump') {
+			readIndexes = tokens.slice(3).map((_, k) => k + 3);
+		} else if (PURE.has(tokens[0])) {
+			readIndexes = copyReadIndexes(tokens);
+		}
+		let changed = false;
+		for (const index of readIndexes) {
+			const token = tokens[index];
+			if (typeof token === 'string' && state.has(token)) {
+				const replacement = resolveCopyToken(token, state);
+				if (replacement !== token) {
+					tokens[index] = replacement;
+					changed = true;
+				}
+			}
+		}
+		if (changed) leaf.content = tokens.join(' ');
+	}
+}
+
 /**
  * Forward copy propagation inside one straight-line block.
  *
@@ -362,19 +577,7 @@ function copyReadIndexes(tokens) {
  */
 function propagateCopies(block, protectedNodes) {
 	const copies = new Map();
-	const invalidate = name => {
-		if (!name) return;
-		copies.delete(name);
-		for (const [key, value] of copies) {
-			if (value === name) copies.delete(key);
-		}
-	};
-	const isCopyableSource = token => {
-		if (typeof token !== 'string' || !token) return false;
-		if (token.startsWith('@') || token.startsWith('"') || token.startsWith("'")) return false;
-		if (/^-?\d+(?:\.\d+)?$/.test(token)) return false;
-		return true;
-	};
+	const invalidate = name => invalidateCopyState(copies, name);
 
 	for (const leaf of block) {
 		if (!leaf?.content) continue;
@@ -553,7 +756,7 @@ function foldCorrectionsIntoBranches(leaves, protectedNodes) {
  */
 function isInlineAliasTarget(target) {
 	if (!target || target.startsWith('@')) return false;
-	return /:[A-Za-z_]\w*:\d+\./.test(target) || /:@\d+:\d+\./.test(target);
+	return /:[A-Za-z_]\w*:\d+(?:\.|$)/.test(target) || /:@\d+:\d+(?:\.|$)/.test(target);
 }
 
 /**
@@ -762,10 +965,12 @@ export function optimizeMlog(root) {
 	foldCorrectionsIntoBranches(leaves, protectedNodes);
 
 	/*
-	Fold a definition-copy chain, then remove any temporaries that no
+	Cross-block copy propagation for generated aliases (branches/loops),
+	then fold a definition-copy chain, then remove any temporaries that no
 	instruction reads anymore. Dead overwritten alias stores were already
 	handled per block, where a straight-line lifetime is sound.
 	*/
+	propagateCopiesAcrossBlocks(leaves, protectedNodes);
 	coalesceCopiesToTarget(leaves, protectedNodes);
 	// `optimizeBlock` may blank an instruction; a second global pass sees the
 	// reads that disappeared with it.
