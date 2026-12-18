@@ -1,7 +1,7 @@
 /* EXPECT: 10 4 13 12 3 23 3 13 */
 // BACKEND: accurate
 // NO-MEMORY
-// SIZE-MAX: 60
+// SIZE-MAX: 45
 // EMIT-NOT: pid_step:p:0
 // EMIT-NOT: pair_inc:p:0
 // EMIT-NOT: pair_inc:r

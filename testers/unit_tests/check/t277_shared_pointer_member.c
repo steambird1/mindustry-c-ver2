@@ -6,7 +6,7 @@ index.
 */
 /* EXPECT: 2 5 3 3 7 7 */
 /* EMIT: set [^ ]*s\.p_block bank2 */
-/* EMIT: read [^ ]+ g:\.s\.p_block [^ ]+ */
+/* EMIT: read [^ ]+ bank2 [^ ]+ */
 /* EMIT: write 1 [^ ]+ [^ ]+ */
 auto device message1;
 struct S { shared int *p; int x; };

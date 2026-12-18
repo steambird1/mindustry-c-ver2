@@ -5,7 +5,7 @@ running it through getlink.
 */
 /* EXPECT: 3 9 */
 /* EMIT: set g:\.data_block bank2 */
-/* EMIT: set g:\.f:main\.b:2\.p_block g:\.f:main\.b:2\.__tempsym_ptr_0_block */
+/* EMIT: set g:\.f:main\.b:2\.p_block (?:__return_block|g:\.f:main\.b:2\.__tempsym_ptr_0_block) */
 /* EMIT-NOT: getlink __curb */
 #pragma noinline(get)
 auto device message1;

@@ -3,12 +3,11 @@
    The write stores one word (the name) and the read has to be one word too --
    when the qualifier was dropped, the read took a block/offset pair instead and
    the two never met. */
-/* The NAME of `q` is a string, so it is materialised into a temporary and then
-   stored into the member -- the two steps are separate, so the assertion is
-   written for both. What matters is the last line: the write goes out through
-   `@this` at the name, not through a block. */
-/* EMIT: set g:\S*__tempsym_ptr_0 "g:\S*q" */
-/* EMIT: set g:\S*n\.ptr g:\S*__tempsym_ptr_0 */
+/* The NAME of `q` is a string, materialised into a temporary and stored into
+   the member -- or, after copy propagation, stored directly. What matters is
+   the last line: the write goes out through `@this` at the name, not through
+   a block. */
+/* EMIT: set g:\S*n\.ptr (?:g:\S*__tempsym_ptr_0|"g:\S*q") */
 /* EMIT: write 2 @this g:\.f:main\.b:1\.n\.ptr */
 /* EMIT-NOT: write 2 __curb g:\.f:main\.b:1\.n\.ptr_pos */
 #pragma optimize(pointer)

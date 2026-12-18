@@ -17,7 +17,7 @@
 /* The version unpacks what the indirect call put in the argument registers. */
 /* EMIT: set g:\S*setp\.p_block __param_0_block */
 /* EMIT: set g:\S*setp\.p_pos __param_0_pos */
-/* EMIT: getlink __curb g:\S*setp\.p_block */
+/* EMIT: getlink __curb (?:g:\S*setp\.p_block|__param_0_block) */
 /* EMIT: write 7 __curb g:\S*setp\.p_pos */
 /* An address version, not a name one: nothing here reads `@this`. */
 /* EMIT-NOT: @this g:\S*setp\.p */

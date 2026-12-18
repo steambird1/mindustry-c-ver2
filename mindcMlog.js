@@ -322,6 +322,91 @@ function foldRedundantFloors(block, protectedNodes) {
 }
 
 /**
+ * Operand token positions that read values for copy propagation. The
+ * destination and fixed keywords (the operation in `op`, the condition kind in
+ * `select`, the table name in `lookup`) are not operands.
+ *
+ * @param {string[]} tokens
+ * @returns {number[]}
+ */
+function copyReadIndexes(tokens) {
+	const op = tokens[0];
+	switch (op) {
+		case 'set': return tokens.length > 2 ? [2] : [];
+		case 'op': return tokens.slice(3).map((_, i) => i + 3);
+		case 'select': return tokens.slice(3).map((_, i) => i + 3);
+		case 'read':
+		case 'sensor':
+		case 'getlink':
+		case 'packcolor':
+			return tokens.slice(2).map((_, i) => i + 2);
+		case 'lookup': return tokens.length > 3 ? [3] : [];
+		default: return [];
+	}
+}
+
+/**
+ * Forward copy propagation inside one straight-line block.
+ *
+ * A `set dst src` records that dst is a copy of src. Later reads of dst are
+ * replaced by src until either name is written again. The copy instruction
+ * itself is left in place for `eliminateDeadTemps` / the inline-alias cleanup
+ * to remove if nothing reads dst anymore.
+ *
+ * Only plain register operands are substituted; literals, `@` builtins,
+ * strings and protected instructions are left untouched.
+ *
+ * @param {any[]} block
+ * @param {Set<any>} protectedNodes
+ * @returns {void}
+ */
+function propagateCopies(block, protectedNodes) {
+	const copies = new Map();
+	const invalidate = name => {
+		if (!name) return;
+		copies.delete(name);
+		for (const [key, value] of copies) {
+			if (value === name) copies.delete(key);
+		}
+	};
+	const isCopyableSource = token => {
+		if (typeof token !== 'string' || !token) return false;
+		if (token.startsWith('@') || token.startsWith('"') || token.startsWith("'")) return false;
+		if (/^-?\d+(?:\.\d+)?$/.test(token)) return false;
+		return true;
+	};
+
+	for (const leaf of block) {
+		if (!leaf?.content) continue;
+		if (protectedNodes.has(leaf)) {
+			copies.clear();
+			continue;
+		}
+		const tokens = tokenize(leaf.content);
+		if (!tokens.length) continue;
+		for (const index of copyReadIndexes(tokens)) {
+			const token = tokens[index];
+			if (typeof token === 'string' && copies.has(token)) {
+				tokens[index] = copies.get(token);
+			}
+		}
+		const targetPos = targetIndex(tokens);
+		const target = targetPos >= 0 ? tokens[targetPos] : null;
+		if (tokens[0] === 'set' && tokens.length >= 3) {
+			const source = tokens[2];
+			invalidate(target);
+			if (isCopyableSource(source) && target !== source && !target.startsWith('@')) {
+				copies.set(target, source);
+			}
+			leaf.content = tokens.join(' ');
+			continue;
+		}
+		leaf.content = tokens.join(' ');
+		if (target) invalidate(target);
+	}
+}
+
+/**
  * Optimise one straight-line run.
  *
  * @param {any[]} block
@@ -331,6 +416,8 @@ function foldRedundantFloors(block, protectedNodes) {
  */
 function optimizeBlock(block, protectedNodes, leaves) {
 	foldRedundantFloors(block, protectedNodes);
+	propagateCopies(block, protectedNodes);
+	eliminateOverwrittenAliasStores(block, protectedNodes);
 	const versions = new Map();
 	const cse = new Map();
 	const versionOf = name => versions.get(name) ?? 0;
@@ -457,6 +544,143 @@ function foldCorrectionsIntoBranches(leaves, protectedNodes) {
 }
 
 /**
+ * Whether a register name is an inlined function's parameter/return alias.
+ * User variables never contain the extra `func:param:scope` or `:@scope`
+ * segments these generated names carry.
+ *
+ * @param {string?} target
+ * @returns {boolean}
+ */
+function isInlineAliasTarget(target) {
+	if (!target || target.startsWith('@')) return false;
+	return /:[A-Za-z_]\w*:\d+\./.test(target) || /:@\d+:\d+\./.test(target);
+}
+
+/**
+ * A pure instruction is dead for a generated local if a later instruction in
+ * the same straight-line block writes the same name before reading it. Limit
+ * this to generated inline aliases / temporary symbols: user registers and
+ * shared helper registers like `__return` are observable across calls and
+ * branches, and must not be removed by a block-local scan.
+ *
+ * @param {any[]} block
+ * @param {Set<any>} protectedNodes
+ * @returns {void}
+ */
+function eliminateOverwrittenAliasStores(block, protectedNodes) {
+	for (let i = 0; i < block.length; i++) {
+		const leaf = block[i];
+		if (!leaf?.content || protectedNodes.has(leaf)) continue;
+		if (isBarrier(leaf, protectedNodes)) continue;
+		const tokens = tokenize(leaf.content);
+		const index = targetIndex(tokens);
+		const target = index >= 0 ? tokens[index] : null;
+		const removable = target && (isInlineAliasTarget(target) || target.includes('__tempsym'));
+		if (!removable) continue;
+		let killed = false;
+		for (let j = i + 1; j < block.length; j++) {
+			const other = block[j];
+			if (!other?.content) continue;
+			if (protectedNodes.has(other)) break;
+			const otherTokens = tokenize(other.content);
+			const otherIndex = targetIndex(otherTokens);
+			const otherTarget = otherIndex >= 0 ? otherTokens[otherIndex] : null;
+			let readsTarget = false;
+			for (const readIndex of copyReadIndexes(otherTokens)) {
+				if (otherTokens[readIndex] === target) { readsTarget = true; break; }
+			}
+			if (readsTarget) break;
+			if (otherTarget === target) { killed = true; break; }
+		}
+		if (killed) leaf.content = '';
+	}
+}
+
+/**
+ * Fold a pure definition immediately followed by `set dst src` into a
+ * definition of `dst`, when `src` is a generated temporary that is dead after
+ * the copy. Example:
+ *
+ *     op add alias.x src.x 10
+ *     set out.x alias.x
+ *
+ * becomes `op add out.x src.x 10`. Only instructions in the same barrier-free
+ * run are considered.
+ *
+ * @param {any[]} leaves
+ * @param {Set<any>} protectedNodes
+ * @returns {void}
+ */
+function countAllReads(leaves) {
+	const counts = new Map();
+	for (const leaf of leaves) {
+		if (!leaf?.content) continue;
+		const tokens = tokenize(leaf.content);
+		if (!tokens.length) continue;
+		let readTokens;
+		if (PURE.has(tokens[0])) {
+			readTokens = copyReadIndexes(tokens).map(i => tokens[i]);
+		} else {
+			const index = targetIndex(tokens);
+			readTokens = tokens.filter((_, i) => i !== index);
+		}
+		for (const token of readTokens) {
+			if (typeof token !== 'string' || !token || token.startsWith('@')) continue;
+			counts.set(token, (counts.get(token) ?? 0) + 1);
+		}
+	}
+	return counts;
+}
+
+function coalesceCopiesToTarget(leaves, protectedNodes) {
+	let lastLiveIndex = null;
+	const readCounts = countAllReads(leaves);
+	/* Reads of variables named like opcode/condition keywords are not
+	   register reads in the token positions this helper knows. */
+	for (let i = 0; i < leaves.length; i++) {
+		const leaf = leaves[i];
+		if (!leaf) continue;
+		if (leaf.isInstructionReferrer) {
+			lastLiveIndex = null;
+			continue;
+		}
+		if (!leaf.content) continue;
+		if (protectedNodes.has(leaf) || isBarrier(leaf, protectedNodes)) {
+			lastLiveIndex = null;
+			continue;
+		}
+		const tokens = tokenize(leaf.content);
+		const index = targetIndex(tokens);
+		const target = index >= 0 ? tokens[index] : null;
+		if (tokens[0] === 'set' && tokens.length >= 3) {
+			const dst = target;
+			const src = tokens[2];
+			if ((isInlineAliasTarget(src) || src.includes('__tempsym'))
+				&& dst !== src && !dst.startsWith('@')) {
+				const prevIndex = lastLiveIndex;
+				const prev = prevIndex !== null ? leaves[prevIndex] : null;
+				if (prev?.content && !protectedNodes.has(prev)) {
+					const prevTokens = tokenize(prev.content);
+					const prevTargetPos = targetIndex(prevTokens);
+					const prevTarget = prevTargetPos >= 0 ? prevTokens[prevTargetPos] : null;
+					const prevReads = copyReadIndexes(prevTokens).map(i => prevTokens[i]);
+					if (prevTarget === src && !prevReads.includes(src) && !prevReads.includes(dst)
+						&& (readCounts.get(src) ?? 0) === 1) {
+						prevTokens[prevTargetPos] = dst;
+						prev.content = prevTokens.join(' ');
+						leaf.content = '';
+						readCounts.set(src, 0);
+						// `prev` now defines dst and stays the live instruction.
+						continue;
+					}
+				}
+			}
+		}
+		lastLiveIndex = i;
+	}
+}
+
+/**
  * Remove pure writes to generated temporaries that the whole program never
  * reads. `@` names are never touched; user variables and memory cells are left
  * alone even when they look dead.
@@ -482,7 +706,7 @@ function eliminateDeadTemps(leaves, protectedNodes, reads) {
 		that reports a stack overflow (or a bad `memsp` address).
 		*/
 		if (target === '__error') continue;
-		if (!target.startsWith('__') && !target.includes('__tempsym')) continue;
+		if (!target.startsWith('__') && !target.includes('__tempsym') && !isInlineAliasTarget(target)) continue;
 		if ((reads.get(target) ?? 0) > 0) continue;
 		leaf.content = '';
 	}
@@ -498,6 +722,20 @@ export function optimizeMlog(root) {
 	if (!root || !root.isInstructionGroup) return root;
 	const { leaves, lineLeaves, numeric, intrinsicProtected } = flatten(root);
 	const protectedNodes = collectProtected(leaves, numeric, lineLeaves, intrinsicProtected);
+	/*
+	Code generation can reuse the same mutable leaf object in more than one
+	place (a shared instruction fragment or duplicated template). Rewriting
+	one occurrence would silently rewrite all of them; treat such leaves as
+	immutable for the peephole passes.
+	*/
+	const leafReferences = new Map();
+	for (const leaf of leaves) {
+		if (!leaf || leaf.isInstructionReferrer || leaf.isInstructionGroup) continue;
+		leafReferences.set(leaf, (leafReferences.get(leaf) ?? 0) + 1);
+	}
+	for (const [leaf, count] of leafReferences) {
+		if (count > 1) protectedNodes.add(leaf);
+	}
 
 	/*
 	A sequence is optimised only while it stays inside one barrier-free run.
@@ -523,6 +761,12 @@ export function optimizeMlog(root) {
 	// over the flat sequence.
 	foldCorrectionsIntoBranches(leaves, protectedNodes);
 
+	/*
+	Fold a definition-copy chain, then remove any temporaries that no
+	instruction reads anymore. Dead overwritten alias stores were already
+	handled per block, where a straight-line lifetime is sound.
+	*/
+	coalesceCopiesToTarget(leaves, protectedNodes);
 	// `optimizeBlock` may blank an instruction; a second global pass sees the
 	// reads that disappeared with it.
 	eliminateDeadTemps(leaves, protectedNodes, countReads(leaves));

@@ -8,7 +8,7 @@ addressed a cell beyond the block instead of continuing in the next one.
 too, so the cross-block case is not replaced by a register layout.
 */
 /* EXPECT: 65 42 */
-/* EMIT: set __arrstep __arridx */
+/* EMIT: getlink __curb __ptrblock */
 // MEMORY: bank1=64:private, bank2=64:private
 auto device message1;
 
