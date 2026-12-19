@@ -676,7 +676,7 @@ if (r.due) { /* 每秒执行一次 */ }
 | `stdlib/accurate_value_opt.c` | noinline | 86 | 2797 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_branch.c` | default | 46 | 1767 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_branch.c` | noinline | 70 | 2524 | 0 | none | 140 | 154.3 | none |
-| `stdlib/accurate_value_opt_chain.c` | default | 22 | 878 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_chain.c` | default | 19 | 573 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_chain.c` | noinline | 45 | 1566 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_handle.c` | default | 142 | 4260 | 0 | 2 cell(s) | 140 | 154.3 | bank1:64 |
 | `stdlib/accurate_value_opt_handle.c` | noinline | 157 | 4767 | 0 | 2 cell(s) | 140 | 154.3 | bank1:64 |

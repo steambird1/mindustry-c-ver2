@@ -1,9 +1,13 @@
 /* EXPECT: 6 4 */
 // BACKEND: accurate
 // NO-MEMORY
-// SIZE-MAX: 32
+// SIZE-MAX: 19
 // EMIT-NOT: op add _pid_step
 // EMIT-NOT: set @counter _pid_step
+// EMIT-NOT: pid_step:p:
+// EMIT-NOT: :@[0-9]+:
+// EMIT-NOT: __tempsym
+// EMIT-NOT: set .*\.p\.(?:integral|out) .*:
 struct pid {
     double kp;
     double integral;

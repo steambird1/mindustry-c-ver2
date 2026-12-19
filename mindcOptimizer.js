@@ -7635,8 +7635,344 @@ export class Optimizer extends ASTVisitor {
 					changed = true;
 					this.modified = true;
 				}
+				if (this.coalesceChainedInlineStruct(compound)) {
+					changed = true;
+					this.modified = true;
+				}
 			}
 		}
+	}
+
+	/**
+	 * Collapse a nested chain of inlined value-struct calls back into one
+	 * in-place update of the caller target:
+	 *
+	 *     struct S a = T;
+	 *     a.x = ...;
+	 *     {
+	 *         struct S b = a;
+	 *         b.x = ...;
+	 *         T = b;
+	 *     }
+	 *
+	 * Every struct alias in the chain is unified with `T` only when the whole
+	 * chain starts from `T`, ends at `T`, and every alias is used solely as a
+	 * member base (plus the copy links being removed). Partial rewriting is
+	 * never done: an intermediate copy that cannot be resolved to `T` keeps
+	 * the entire chain unchanged.
+	 */
+	coalesceChainedInlineStruct(compound) {
+		if (!compound?.getAttribute?.('throughInline')) return false;
+		// Only the outermost inline wrapper sees the complete chain.
+		for (let p = compound.parent; p; p = p.parent) {
+			if (p.type === 'CompoundStatement' && p.getAttribute?.('throughInline')) return false;
+		}
+
+		const matchAssignment = stmt => {
+			if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+			const expr = stmt.expression ?? stmt.children?.[0];
+			if (!expr || expr.type !== 'AssignmentExpression' || expr.operator !== '=') return null;
+			const target = expr.left;
+			const returned = expr.right;
+			if (!target || !returned || returned.type !== 'Identifier') return null;
+			const targetPath = this.lvaluePathOf(target);
+			if (!targetPath) return null;
+			return { target, returned, targetPath };
+		};
+		const findTrailing = container => {
+			const list = container?.statements;
+			if (!Array.isArray(list) || !list.length) return null;
+			const last = list[list.length - 1];
+			const match = matchAssignment(last);
+			if (match) return { stmt: last, container, ...match };
+			if (last && last.type === 'CompoundStatement' && Array.isArray(last.statements)) {
+				return findTrailing(last);
+			}
+			return null;
+		};
+
+		const found = findTrailing(compound);
+		if (!found) return false;
+		const { stmt: finalStmt, container: finalContainer, target: finalTarget, returned: finalReturned, targetPath } = found;
+		const targetSymbol = targetPath.symbol;
+		const resultSymbol = finalReturned.symbol;
+		if (!targetSymbol || !resultSymbol || targetSymbol === resultSymbol) return false;
+		if (!this.isSafeInlinedStructTarget(targetSymbol)) return false;
+
+		const targetType = finalTarget.dataType ?? targetSymbol.myType?.() ?? null;
+		if (!this.isPlainScalarStruct(targetType)) return false;
+
+		// Every declaration inside this inline region, keyed by its symbol.
+		// Statement parents can be stale after inlining cloned a block, so the
+		// direct owning compound is recorded from the live statement lists.
+		const containerByStatement = new Map();
+		const declBySymbol = new Map();
+		this.walkAstUnique(compound, node => {
+			if (node.type === 'CompoundStatement' && Array.isArray(node.statements)) {
+				for (const stmt of node.statements) containerByStatement.set(stmt, node);
+				return;
+			}
+			if (!Array.isArray(node.declarators)) return;
+			for (const declarator of node.declarators) {
+				const symbol = declarator.scope?.symbols?.get(declarator.name)
+					?? declarator.scope?.lookupCurrent?.(declarator.name)
+					?? null;
+				if (!symbol) continue;
+				if (!declBySymbol.has(symbol)) {
+					declBySymbol.set(symbol, { declarator, declStmt: node, symbol });
+				}
+			}
+		});
+
+		const group = new Map();
+		const visiting = new Set();
+		const addAlias = symbol => {
+			if (!symbol) return false;
+			if (symbol === targetSymbol) return true;
+			if (group.has(symbol)) return true;
+			if (visiting.has(symbol)) return false;
+			if (!this.isSafeInlinedStructTarget(symbol)) return false;
+			const declInfo = declBySymbol.get(symbol);
+			if (!declInfo) return false;
+			const { declarator } = declInfo;
+			if (!declarator || declarator.initializer == null) return false;
+			if (declarator.pointerDepth || (declarator.arrayDimensions?.length ?? 0) > 0) return false;
+			const declaredType = declarator.dataType
+				?? declarator.initializer?.dataType ?? symbol.myType?.() ?? null;
+			if (!this.isPlainScalarStruct(declaredType)) return false;
+			const sameType = this.semantic?.isSameType
+				? this.semantic.isSameType(targetType, declaredType)
+				: targetType === declaredType;
+			if (!sameType) return false;
+
+			const sourcePath = this.lvaluePathOf(declarator.initializer);
+			if (!sourcePath || !sourcePath.symbol) return false;
+			visiting.add(symbol);
+			let sourceKind;
+			if (sourcePath.symbol === targetSymbol) {
+				if (!this.sameLvaluePath(sourcePath, targetPath)) {
+					visiting.delete(symbol);
+					return false;
+				}
+				sourceKind = 'target';
+			} else {
+				// A whole struct alias, never a member slice of one.
+				if (sourcePath.path.length !== 0) {
+					visiting.delete(symbol);
+					return false;
+				}
+				if (!addAlias(sourcePath.symbol)) {
+					visiting.delete(symbol);
+					return false;
+				}
+				sourceKind = 'alias';
+			}
+			visiting.delete(symbol);
+			group.set(symbol, {
+				...declInfo,
+				sourcePath,
+				sourceKind,
+				impliedByNode: sourcePath.root
+			});
+			return true;
+		};
+
+		if (!addAlias(resultSymbol) || !group.size) return false;
+		let hasTargetSeed = false;
+		for (const entry of group.values()) {
+			if (entry.sourceKind === 'target') hasTargetSeed = true;
+			if (entry.sourcePath.symbol !== targetSymbol && !group.has(entry.sourcePath.symbol)) return false;
+		}
+		if (!hasTargetSeed) return false;
+
+		// Allowed whole-struct copy links are only the declarations/copy-out
+		// that this pass removes.
+		const allowedAliasSourceUses = new Set();
+		for (const entry of group.values()) {
+			if (entry.sourceKind !== 'alias') continue;
+			const sourceEntry = group.get(entry.sourcePath.symbol);
+			if (!sourceEntry) return false;
+			// Remember the referenced alias Identifier node itself.
+			allowedAliasSourceUses.add(entry.impliedByNode);
+		}
+		const allowedTargetSourceUses = new Set();
+		for (const entry of group.values()) {
+			if (entry.sourceKind === 'target') allowedTargetSourceUses.add(entry.impliedByNode);
+		}
+		const finalTargetRoot = targetPath.root;
+		const toRewrite = [];
+		let valid = true;
+		this.walkAstUnique(compound, node => {
+			if (!valid || node.type !== 'Identifier') return;
+			const symbol = node.symbol;
+			if (symbol === targetSymbol) {
+				if (allowedTargetSourceUses.has(node) || node === finalTargetRoot) return;
+				valid = false;
+				return;
+			}
+			if (!group.has(symbol)) return;
+			if (allowedAliasSourceUses.has(node) || node === finalReturned) return;
+			const top = this.topMemberAccess(node);
+			if (!top) { valid = false; return; }
+			const owner = top.parent;
+			if (owner && owner.type === 'UnaryExpression'
+				&& ['++', '--', '&'].includes(owner.operator)) {
+				valid = false;
+				return;
+			}
+			toRewrite.push(node);
+		});
+		if (!valid || !toRewrite.length) return false;
+
+		const removals = [];
+		for (const entry of group.values()) {
+			const declContainer = containerByStatement.get(entry.declStmt) ?? null;
+			if (!declContainer) return false;
+			removals.push({ entry, declContainer });
+		}
+		if (!(finalContainer.statements ?? []).includes(finalStmt)) return false;
+
+		for (const node of toRewrite) {
+			this.replaceAliasBaseWithPath(node, finalTarget);
+		}
+
+		for (const { entry, declContainer } of removals) {
+			const { declarator, declStmt, symbol } = entry;
+			if (declStmt.declarators.length === 1) {
+				this.removeStatementFromCompound(declContainer, declStmt);
+			} else {
+				const di = declStmt.declarators.indexOf(declarator);
+				if (di !== -1) declStmt.declarators.splice(di, 1);
+				this.modified = true;
+			}
+			const scope = symbol.scope;
+			if (scope?.symbols instanceof Map && scope.symbols.get(declarator.name) === symbol) {
+				scope.symbols.delete(declarator.name);
+			}
+		}
+		this.removeStatementFromCompound(finalContainer, finalStmt);
+		this.removeDeadChainedStructWrites(compound, targetPath, targetType);
+		return true;
+	}
+
+	/**
+	 * Drop pure field writes inside a just-collapsed straight-line chain when a
+	 * later write to the same leaf happens before any read of it. Example:
+	 * `p.out = ...; p.out = ...;` where the first result is only an
+	 * intermediate value. Anything with control flow, non-leaf writes or
+	 * unknown reads is left untouched.
+	 */
+	removeDeadChainedStructWrites(compound, targetPath, targetType) {
+		const leaves = this.collectStructLeafPaths(targetType, [], []);
+		if (!leaves.length) return false;
+		const pathKey = path => path.join('.');
+		const leafKeys = new Set(leaves.map(pathKey));
+		const sequence = [];
+		let supported = true;
+		const collect = container => {
+			for (const stmt of container.statements ?? []) {
+				if (!stmt) continue;
+				if (stmt.type === 'CompoundStatement') {
+					collect(stmt);
+					continue;
+				}
+				if (['IfStatement', 'WhileStatement', 'ForStatement',
+					'DoWhileStatement', 'SwitchStatement', 'ReturnStatement'].includes(stmt.type)) {
+					supported = false;
+					return;
+				}
+				sequence.push({ stmt, container });
+			}
+		};
+		collect(compound);
+		if (!supported) return false;
+
+		const overwritten = new Set();
+		const toRemove = [];
+		const relativeLeaf = path => {
+			if (!path || path.symbol !== targetPath.symbol) return null;
+			if (!this.pathStartsWith(path.path, targetPath.path)) return null;
+			const suffix = path.path.slice(targetPath.path.length);
+			return leafKeys.has(pathKey(suffix)) ? suffix : null;
+		};
+		const invalidateOverlap = suffix => {
+			const key = pathKey(suffix);
+			const suffixPath = key.split('.');
+			for (const entry of [...overwritten]) {
+				if (this.pathsOverlap(entry.split('.'), suffixPath)) overwritten.delete(entry);
+			}
+		};
+		for (let i = sequence.length - 1; i >= 0; i--) {
+			const { stmt, container } = sequence[i];
+			const expr = stmt.type === 'ExpressionStatement'
+				? (stmt.expression ?? stmt.children?.[0]) : null;
+			if (expr?.type === 'AssignmentExpression' && expr.operator === '=') {
+				const writePath = this.lvaluePathOf(expr.left);
+				const suffix = relativeLeaf(writePath);
+				if (!suffix) {
+					// A whole-struct or non-target write could disturb every leaf;
+					// stop this peephole rather than reasoning past it.
+					let mentionsTarget = false;
+					this.walkAstUnique(stmt, node => {
+						if (node.type === 'Identifier' && node.symbol === targetPath.symbol) {
+							mentionsTarget = true;
+						}
+					});
+					if (mentionsTarget) return false;
+					if (this.hasFoldSideEffects(stmt)) overwritten.clear();
+					continue;
+				}
+				let wholeRead = false;
+				let sideEffect = this.hasFoldSideEffects(expr.right);
+				this.walkAstUnique(expr.right, node => {
+					if (node.type !== 'Identifier' || node.symbol !== targetPath.symbol) return;
+					const top = this.topMemberAccess(node);
+					if (!top) { wholeRead = true; return; }
+					const readSuffix = relativeLeaf(this.lvaluePathOf(top));
+					if (!readSuffix) { wholeRead = true; return; }
+					invalidateOverlap(readSuffix);
+				});
+				if (wholeRead || sideEffect) overwritten.clear();
+				const key = pathKey(suffix);
+				if (!wholeRead && !sideEffect && overwritten.has(key)) {
+					toRemove.push({ stmt, container });
+				}
+				overwritten.add(key);
+				continue;
+			}
+
+			// Declarations and other statements only matter if they mention the
+			// target; a read makes earlier values live, unknown effects clear all.
+			let mentionsTarget = false;
+			let wholeRead = false;
+			const reads = [];
+			this.walkAstUnique(stmt, node => {
+				if (node.type !== 'Identifier' || node.symbol !== targetPath.symbol) return;
+				mentionsTarget = true;
+				const top = this.topMemberAccess(node);
+				if (!top) { wholeRead = true; return; }
+				const readSuffix = relativeLeaf(this.lvaluePathOf(top));
+				if (!readSuffix) { wholeRead = true; return; }
+				reads.push(readSuffix);
+			});
+			if (!mentionsTarget) continue;
+			if (wholeRead || this.hasFoldSideEffects(stmt)) overwritten.clear();
+			else reads.forEach(invalidateOverlap);
+		}
+		if (!toRemove.length) return false;
+		for (const { stmt, container } of toRemove) {
+			this.removeStatementFromCompound(container, stmt);
+		}
+		return true;
+	}
+
+	/** Local non-escaping register-struct symbol safe to write in place. */
+	isSafeInlinedStructTarget(symbol) {
+		if (!symbol) return false;
+		return !(symbol.isGlobal || symbol.isStatic || symbol.isPersistent
+			|| symbol.isExtern || symbol.isVolatile || symbol.isAddressed
+			|| symbol.isRemote || symbol.isSharedStorage || symbol.isSharedPointer
+			|| symbol.needMemoryAllocation || symbol.memoryLocation);
 	}
 
 	/**
