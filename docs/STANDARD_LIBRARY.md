@@ -651,7 +651,7 @@ if (r.due) { /* 每秒执行一次 */ }
 | Test | Variant | Instr | Bytes | Heap cells | Stack | Min version | Target | Memory blocks |
 |---|---|---:|---:|---:|---:|---|---:|---|
 | `stdlib/accurate_button.c` | default | 36 | 1783 | 0 | none | 140 | 154.3 | none |
-| `stdlib/accurate_button.c` | noinline | 71 | 2934 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_button.c` | noinline | 69 | 2846 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_control.c` | default | 354 | 14202 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_control.c` | noinline | 420 | 16727 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_memory_io.c` | default | 115 | 3171 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
@@ -662,22 +662,30 @@ if (r.due) { /* 每秒执行一次 */ }
 | `stdlib/accurate_nomem.c` | noinline | 11 | 243 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_numeric.c` | default | 14 | 343 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_numeric.c` | noinline | 14 | 343 | 0 | none | 140 | 154.3 | none |
-| `stdlib/accurate_pid.c` | default | 250 | 10800 | 0 | none | 140 | 154.3 | none |
-| `stdlib/accurate_pid.c` | noinline | 283 | 12190 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_pid.c` | default | 249 | 10734 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_pid.c` | noinline | 282 | 12124 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_seed_ipt.c` | default | 15 | 346 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_seed_ipt.c` | noinline | 15 | 346 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_time_tick.c` | default | 16 | 494 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_time_tick.c` | noinline | 16 | 494 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_timer.c` | default | 157 | 9287 | 0 | none | 140 | 154.3 | none |
-| `stdlib/accurate_timer.c` | noinline | 162 | 7504 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_timer.c` | noinline | 160 | 7372 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_timer_clock.c` | default | 33 | 1333 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_timer_clock.c` | noinline | 48 | 1691 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt.c` | default | 37 | 1015 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt.c` | noinline | 86 | 2797 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_branch.c` | default | 46 | 1767 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_branch.c` | noinline | 70 | 2524 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_chain.c` | default | 22 | 878 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_chain.c` | noinline | 45 | 1566 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_handle.c` | default | 142 | 4260 | 0 | 2 cell(s) | 140 | 154.3 | bank1:64 |
+| `stdlib/accurate_value_opt_handle.c` | noinline | 157 | 4767 | 0 | 2 cell(s) | 140 | 154.3 | bank1:64 |
 | `stdlib/accurate_value_opt_loop.c` | default | 32 | 1117 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_loop.c` | noinline | 51 | 1825 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_member.c` | default | 27 | 838 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_member.c` | noinline | 61 | 2063 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_self_result.c` | default | 16 | 386 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_value_opt_self_result.c` | noinline | 32 | 908 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_world_action.c` | default | 14 | 416 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_world_action.c` | noinline | 14 | 416 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_device_state.c` | default | 21 | 599 | 0 | none | 140 | 154.3 | none |

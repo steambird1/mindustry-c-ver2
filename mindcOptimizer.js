@@ -11,7 +11,7 @@ import { ASTNodeType, AttributeClass, ASTNode, CompilationPhase,
 import { InstructionBuilder } from "./mindcGeneratorBase.js";
 
 import { SymbolEntry, Scope, TypeInfo, MemberInfo, SemanticAnalyzer, VariableLinker } from "./mindcSemantic.js";
-import { widthOfType, isNameableRegisterStruct, isNamePointerType, SPECIAL_CONTENT_TYPES } from "./mindcInfrastructure.js";
+import { widthOfType, isNameableRegisterStruct, isNamePointerType, isHandleArrayType, SPECIAL_CONTENT_TYPES } from "./mindcInfrastructure.js";
 
 // Auxiliary type to handle break/continue
 class BreakException {
@@ -7631,6 +7631,10 @@ export class Optimizer extends ASTVisitor {
 					changed = true;
 					this.modified = true;
 				}
+				if (this.coalesceResultIntoReadTarget(compound)) {
+					changed = true;
+					this.modified = true;
+				}
 			}
 		}
 	}
@@ -7664,8 +7668,10 @@ export class Optimizer extends ASTVisitor {
 			if (!expr || expr.type !== 'AssignmentExpression' || expr.operator !== '=') return null;
 			const target = expr.left;
 			const returned = expr.right;
-			if (!target || target.type !== 'Identifier' || !returned || returned.type !== 'Identifier') return null;
-			return { target, returned };
+			if (!target || !returned || returned.type !== 'Identifier') return null;
+			const targetPath = this.lvaluePathOf(target);
+			if (!targetPath) return null;
+			return { target, returned, targetPath };
 		};
 
 		const findFinal = container => {
@@ -7682,10 +7688,10 @@ export class Optimizer extends ASTVisitor {
 
 		const found = findFinal(body) ?? findFinal(compound);
 		if (!found) return false;
-		const { stmt: finalStmt, container: finalContainer, target: finalTarget, returned: finalReturned } = found;
+		const { stmt: finalStmt, container: finalContainer, target: finalTarget, returned: finalReturned, targetPath } = found;
 		const resultName = finalReturned.name;
 		const resultSymbol = finalReturned.symbol;
-		const targetSymbol = finalTarget.symbol;
+		const targetSymbol = targetPath.symbol;
 		if (!resultSymbol || !targetSymbol || resultSymbol === targetSymbol) return false;
 		if (targetSymbol.isGlobal || targetSymbol.isStatic || targetSymbol.isPersistent
 			|| targetSymbol.isExtern || targetSymbol.isVolatile || targetSymbol.isAddressed
@@ -7759,10 +7765,214 @@ export class Optimizer extends ASTVisitor {
 		if (!valid || !toRewrite.length) return false;
 
 		for (const node of toRewrite) {
-			node.name = finalTarget.name;
-			node.symbol = targetSymbol;
-			node.scope = finalTarget.scope ?? targetSymbol.scope ?? node.scope;
-			node.dataType = finalTarget.dataType ?? node.dataType;
+			this.replaceAliasBaseWithPath(node, finalTarget);
+		}
+		const declContainer = declStmt.parent?.type === 'CompoundStatement' ? declStmt.parent : finalContainer;
+		if (declStmt.declarators.length === 1) {
+			this.removeStatementFromCompound(declContainer, declStmt);
+		} else {
+			const di = declStmt.declarators.indexOf(declarator);
+			if (di !== -1) declStmt.declarators.splice(di, 1);
+			this.modified = true;
+		}
+		this.removeStatementFromCompound(finalContainer, finalStmt);
+		const resultScope = resultSymbol.scope;
+		if (resultScope?.symbols instanceof Map && resultScope.symbols.get(resultName) === resultSymbol) {
+			resultScope.symbols.delete(resultName);
+		}
+		return true;
+	}
+
+	/* All scalar leaf paths of a plain scalar register struct. */
+	collectStructLeafPaths(type, prefix = [], out = [], depth = 0) {
+		if (!type || depth > 8) return out;
+		for (const member of type.members ?? []) {
+			if (!member || typeof member.name !== 'string') continue;
+			const memberType = member.type ?? member.memberType;
+			if (!memberType) continue;
+			const next = [...prefix, member.name];
+			if (memberType.kind === 'struct') {
+				this.collectStructLeafPaths(memberType, next, out, depth + 1);
+			} else {
+				out.push(next);
+			}
+		}
+		return out;
+	}
+
+	pathStartsWith(path, prefix) {
+		if (prefix.length > path.length) return false;
+		for (let i = 0; i < prefix.length; i++) {
+			if (path[i] !== prefix[i]) return false;
+		}
+		return true;
+	}
+
+	pathsOverlap(a, b) {
+		return this.pathStartsWith(a, b) || this.pathStartsWith(b, a);
+	}
+
+	/**
+	 * A local result struct returned from an inlined function assigned back to
+	 * a caller target that the function also reads, e.g.
+	 *
+	 *     struct pair r;
+	 *     r.x = p.x + 1;
+	 *     r.y = p.y;
+	 *     p = r;
+	 *
+	 * When the body before the copy-out is only straight-line field assignments
+	 * to `r`, every leaf of r is written, and no read of a target field occurs
+	 * after the same field was written, r can be renamed directly to the target.
+	 * An untouched field (for example `p.y = p.y`) is later removed by the mlog
+	 * self-assignment peephole.
+	 */
+	coalesceResultIntoReadTarget(compound) {
+		const statements = compound.statements;
+		if (!Array.isArray(statements) || !statements.length) return false;
+		if (!compound.getAttribute?.('throughInline')) return false;
+		const matchFinal = stmt => {
+			if (!stmt || stmt.type !== 'ExpressionStatement') return null;
+			const expr = stmt.expression ?? stmt.children?.[0];
+			if (!expr || expr.type !== 'AssignmentExpression' || expr.operator !== '=') return null;
+			const target = expr.left;
+			const returned = expr.right;
+			if (!target || !returned || returned.type !== 'Identifier') return null;
+			const targetPath = this.lvaluePathOf(target);
+			if (!targetPath) return null;
+			return { target, returned, targetPath };
+		};
+		const findFinal = container => {
+			const last = container.statements?.[container.statements.length - 1];
+			const match = matchFinal(last);
+			if (match) return { stmt: last, container, ...match };
+			if (last && last.type === 'CompoundStatement' && Array.isArray(last.statements)) {
+				return findFinal(last);
+			}
+			return null;
+		};
+		const found = findFinal(compound);
+		if (!found) return false;
+		const { stmt: finalStmt, container: finalContainer, target: finalTarget, returned: finalReturned, targetPath } = found;
+		const targetBasePath = targetPath.path;
+		const resultName = finalReturned.name;
+		const resultSymbol = finalReturned.symbol;
+		const targetSymbol = targetPath.symbol;
+		if (!resultSymbol || !targetSymbol || resultSymbol === targetSymbol) return false;
+		if (targetSymbol.isGlobal || targetSymbol.isStatic || targetSymbol.isPersistent
+			|| targetSymbol.isExtern || targetSymbol.isVolatile || targetSymbol.isAddressed
+			|| targetSymbol.isRemote || targetSymbol.isSharedStorage || targetSymbol.isSharedPointer
+			|| targetSymbol.needMemoryAllocation || targetSymbol.memoryLocation) return false;
+
+		let declStmt = null;
+		let declarator = null;
+		for (const stmt of finalContainer.statements) {
+			if (stmt === finalStmt) continue;
+			if (!Array.isArray(stmt.declarators)) continue;
+			for (const d of stmt.declarators) {
+				if (d.name === resultName) {
+					declStmt = stmt;
+					declarator = d;
+					break;
+				}
+			}
+			if (declStmt) break;
+		}
+		if (!declStmt || !declarator || declarator.initializer) return false;
+		if (declarator.pointerDepth || (declarator.arrayDimensions?.length ?? 0) > 0) return false;
+		const targetType = finalTarget.dataType ?? targetSymbol.myType?.() ?? null;
+		const resultType = finalReturned.dataType ?? declarator.dataType ?? resultSymbol.myType?.() ?? null;
+		if (!this.isPlainScalarStruct(targetType) || !this.isPlainScalarStruct(resultType)) return false;
+		const sameType = this.semantic?.isSameType
+			? this.semantic.isSameType(targetType, resultType)
+			: targetType === resultType;
+		if (!sameType) return false;
+
+		// Only straight-line assignments to result fields are handled here; a
+		// branch/loop around the result needs the whole-struct coalescer.
+		const direct = [];
+		for (const stmt of finalContainer.statements) {
+			if (stmt === finalStmt || stmt === declStmt) continue;
+			if (!stmt || stmt.type !== 'ExpressionStatement') return false;
+			const expr = stmt.expression ?? stmt.children?.[0];
+			if (!expr || expr.type !== 'AssignmentExpression' || expr.operator !== '=') return false;
+			direct.push({ stmt, expr });
+		}
+		if (!direct.length) return false;
+
+		// No other part of the inlined block may mention target or result.
+		let valid = true;
+		for (const stmt of statements) {
+			if (stmt === finalContainer || stmt === finalStmt || stmt === declStmt) continue;
+			if (stmt && stmt.type === 'CompoundStatement') {
+				let touches = false;
+				this.walkAstUnique(stmt, node => {
+					if (node.type === 'Identifier'
+						&& (node.symbol === targetSymbol || node.symbol === resultSymbol)) {
+						touches = true;
+					}
+				});
+				if (touches) valid = false;
+			} else {
+				this.walkAstUnique(stmt, node => {
+					if (node.type === 'Identifier'
+						&& (node.symbol === targetSymbol || node.symbol === resultSymbol)) {
+						valid = false;
+					}
+				});
+			}
+			if (!valid) return false;
+		}
+
+		const toRewrite = [];
+		const writtenPaths = [];
+		const writtenTargetPaths = [];
+		for (const { stmt, expr } of direct) {
+			if (!valid) break;
+			const leftPath = this.lvaluePathOf(expr.left);
+			if (!leftPath || leftPath.symbol !== resultSymbol || leftPath.path.length === 0) {
+				valid = false;
+				break;
+			}
+			// RHS must not mention the result local or modify it; target reads
+			// must be field paths that do not overlap a previously written field.
+			this.walkAstUnique(expr.right, node => {
+				if (!valid || node.type !== 'Identifier') return;
+				if (node.symbol === resultSymbol) { valid = false; return; }
+				if (node.symbol !== targetSymbol) return;
+				const top = this.topMemberAccess(node);
+				if (!top) { valid = false; return; }
+				const readPath = this.lvaluePathOf(top);
+				if (!readPath || readPath.symbol !== targetSymbol) { valid = false; return; }
+				for (const written of writtenTargetPaths) {
+					if (this.pathsOverlap(written, readPath.path)) { valid = false; return; }
+				}
+			});
+			if (!valid) break;
+			// Reject nested assignments/updates in the RHS to keep evaluation
+			// order obviously unchanged.
+			this.walkAstUnique(expr.right, node => {
+				if (node.type === 'AssignmentExpression') valid = false;
+				if (node.type === 'UnaryExpression' && (node.operator === '++' || node.operator === '--')) valid = false;
+			});
+			if (!valid) break;
+			writtenPaths.push(leftPath.path);
+			writtenTargetPaths.push([...targetBasePath, ...leftPath.path]);
+			toRewrite.push(leftPath.root);
+		}
+		if (!valid || !toRewrite.length) return false;
+		const leaves = this.collectStructLeafPaths(resultType, [], []);
+		if (!leaves.length) return false;
+		for (const leaf of leaves) {
+			let covered = false;
+			for (const written of writtenPaths) {
+				if (this.pathStartsWith(leaf, written)) { covered = true; break; }
+			}
+			if (!covered) return false;
+		}
+
+		for (const node of toRewrite) {
+			this.replaceAliasBaseWithPath(node, finalTarget);
 		}
 		const declContainer = declStmt.parent?.type === 'CompoundStatement' ? declStmt.parent : finalContainer;
 		if (declStmt.declarators.length === 1) {
@@ -7793,6 +8003,13 @@ export class Optimizer extends ASTVisitor {
 				if (!this.isPlainScalarStruct(memberType, depth + 1)) return false;
 				continue;
 			}
+			/* A handle member is one packed register; both copies and same-object
+			   in-place updates preserve it. Fixed/VLA arrays and raw pointers are
+			   not single-leaf register values and are still excluded. */
+			if (memberType.kind === 'array') {
+				if (!isHandleArrayType(memberType) || widthOfType(memberType) !== 1) return false;
+				continue;
+			}
 			if (!['basic', 'device', 'null', 'null_t'].includes(memberType.kind)) return false;
 			if (widthOfType(memberType) !== 1) return false;
 		}
@@ -7813,48 +8030,132 @@ export class Optimizer extends ASTVisitor {
 		return top;
 	}
 
+	/**
+	 * Describe an assignable lvalue that is an identifier or a non-computed
+	 * field chain (`p`, `c.loop`, `state.inner.pid`).
+	 *
+	 * @param {any} node
+	 * @returns {{root: any, symbol: any, path: string[]}|null}
+	 */
+	lvaluePathOf(node) {
+		const path = [];
+		let current = node;
+		while (current && current.type === 'MemberExpression') {
+			if (current.getAttribute?.('computed')) return null;
+			const base = current.children?.[0] ?? current.object ?? null;
+			const property = current.children?.[1] ?? current.property ?? null;
+			if (!base || !property) return null;
+			const name = typeof property.name === 'string' ? property.name
+				: (typeof property.value === 'string' ? property.value : null);
+			if (name === null) return null;
+			path.push(name);
+			current = base;
+		}
+		if (!current || current.type !== 'Identifier') return null;
+		return { root: current, symbol: current.symbol ?? null, path: path.reverse() };
+	}
+
+	sameLvaluePath(a, b) {
+		if (!a || !b || !a.symbol || a.symbol !== b.symbol) return false;
+		if (a.path.length !== b.path.length) return false;
+		for (let i = 0; i < a.path.length; i++) {
+			if (a.path[i] !== b.path[i]) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Whether an identifier is the left target (identifier or member path) of
+	 * the trailing caller assignment that inlining placed at the end of the
+	 * inlined body. When `expectedPath` is given, the whole lvalue path must
+	 * match it.
+	 */
+	isFinalInlinedAssignmentTarget(identifier, expectedPath = null) {
+		const top = identifier?.parent?.type === 'MemberExpression'
+			? this.topMemberAccess(identifier) : identifier;
+		if (!top) return false;
+		if (expectedPath) {
+			const path = this.lvaluePathOf(top);
+			if (!path || !this.sameLvaluePath(path, expectedPath)) return false;
+		}
+		const assign = top.parent;
+		if (!assign || assign.type !== 'AssignmentExpression' || assign.operator !== '='
+			|| assign.left !== top) return false;
+		let statement = assign;
+		while (statement.parent && statement.parent.type !== 'CompoundStatement') {
+			statement = statement.parent;
+		}
+		const container = statement.parent;
+		if (!container || container.statements?.[container.statements.length - 1] !== statement) return false;
+		if (container.parent && container.parent.type === 'CompoundStatement') {
+			const outer = container.parent.statements;
+			if (outer[outer.length - 1] !== container) return false;
+		}
+		return true;
+	}
+
+	/** Replace an alias member-base identifier with a clone of an lvalue path. */
+	replaceAliasBaseWithPath(identifierNode, pathNode) {
+		const parent = identifierNode.parent;
+		if (!parent || parent.type !== 'MemberExpression') return false;
+		const replacement = this.cloneAST(pathNode);
+		replacement.parent = parent;
+		if (Array.isArray(parent.children)) {
+			const index = parent.children.indexOf(identifierNode);
+			if (index !== -1) parent.children[index] = replacement;
+			else if (parent.children[0] === identifierNode) parent.children[0] = replacement;
+		}
+		if ('object' in parent && parent.object === identifierNode) parent.object = replacement;
+		if (parent.children?.[0] === identifierNode) parent.children[0] = replacement;
+		identifierNode.parent = null;
+		return true;
+	}
+
 	optimizeInlinedStructCompound(compound) {
 		const statements = compound.statements;
 		if (!Array.isArray(statements) || statements.length < 2) return false;
 
-		const isFinalFor = (stmt, aliasName) => {
+		const isFinalFor = (stmt, aliasName, sourcePath) => {
 			if (!stmt || stmt.type !== 'ExpressionStatement') return null;
 			const expr = stmt.expression ?? stmt.children?.[0];
 			if (!expr || expr.type !== 'AssignmentExpression' || expr.operator !== '=') return null;
 			const target = expr.left;
 			const returned = expr.right;
-			if (!target || target.type !== 'Identifier'
-				|| !returned || returned.type !== 'Identifier'
-				|| returned.name !== aliasName) return null;
+			if (!returned || returned.type !== 'Identifier' || returned.name !== aliasName) return null;
+			const targetPath = this.lvaluePathOf(target);
+			if (!targetPath || !this.sameLvaluePath(targetPath, sourcePath)) return null;
 			return { target, returned };
 		};
 
-		// Candidate declarations: a plain struct local initialized from one identifier.
+		// Candidate declarations: a plain struct local initialized from an
+		// identifier or a non-computed member path.
 		const candidates = [];
 		for (let i = 0; i < statements.length; i++) {
 			const stmt = statements[i];
 			if (!Array.isArray(stmt.declarators)) continue;
 			for (const d of stmt.declarators) {
-				if (!d.initializer || d.initializer.type !== 'Identifier') continue;
+				if (!d.initializer) continue;
+				const path = this.lvaluePathOf(d.initializer);
+				if (!path) continue;
 				if (d.pointerDepth || (d.arrayDimensions?.length ?? 0) > 0) continue;
 				if (typeof d.name !== 'string') continue;
-				candidates.push({ stmt, declarator: d, index: i });
+				candidates.push({ stmt, declarator: d, index: i, sourcePath: path });
 			}
 		}
 		if (!candidates.length) return false;
 
 		const lastDirect = statements[statements.length - 1];
 		for (const candidate of candidates) {
-			const { stmt: declStmt, declarator, index: declIndex } = candidate;
+			const { stmt: declStmt, declarator, index: declIndex, sourcePath } = candidate;
 			const init = declarator.initializer;
 			const aliasName = declarator.name;
-			const sourceSymbol = init.symbol;
+			const sourceSymbol = sourcePath.symbol;
 			if (!sourceSymbol) continue;
 			if (sourceSymbol.isGlobal || sourceSymbol.isStatic || sourceSymbol.isPersistent
 				|| sourceSymbol.isExtern || sourceSymbol.isVolatile || sourceSymbol.isAddressed
 				|| sourceSymbol.isRemote || sourceSymbol.isSharedStorage || sourceSymbol.isSharedPointer
 				|| sourceSymbol.needMemoryAllocation || sourceSymbol.memoryLocation) continue;
-			const structType = init.dataType ?? declarator.dataType ?? sourceSymbol.myType?.() ?? null;
+			const structType = init.dataType ?? declarator.dataType ?? null;
 			if (!this.isPlainScalarStruct(structType)) continue;
 
 			const allAfterDecl = statements.slice(declIndex + 1);
@@ -7873,7 +8174,10 @@ export class Optimizer extends ASTVisitor {
 					this.walkAstUnique(stmt, node => {
 						if (!valid || node.type !== 'Identifier') return;
 						const symbol = node.symbol;
-						if (symbol === sourceSymbol) { valid = false; return; }
+						if (symbol === sourceSymbol) {
+							if (!this.isFinalInlinedAssignmentTarget(node, sourcePath)) valid = false;
+							return;
+						}
 						const isAlias = symbol ? symbol.name === aliasName : node.name === aliasName;
 						if (!isAlias) return;
 						const top = this.topMemberAccess(node);
@@ -7892,10 +8196,7 @@ export class Optimizer extends ASTVisitor {
 				}
 				if (valid && toRewrite.length) {
 					for (const node of toRewrite) {
-						node.name = init.name;
-						node.symbol = sourceSymbol;
-						node.scope = init.scope ?? sourceSymbol.scope ?? node.scope;
-						node.dataType = init.dataType ?? node.dataType;
+						this.replaceAliasBaseWithPath(node, init);
 					}
 					if (declStmt.declarators.length === 1) {
 						this.removeStatementFromCompound(compound, declStmt);
@@ -7918,7 +8219,7 @@ export class Optimizer extends ASTVisitor {
 			let finalContainer = compound;
 			let finalTarget = null;
 			let finalReturned = null;
-			let match = isFinalFor(lastDirect, aliasName);
+			let match = isFinalFor(lastDirect, aliasName, sourcePath);
 			if (match) {
 				finalStmt = lastDirect;
 				finalTarget = match.target;
@@ -7926,7 +8227,7 @@ export class Optimizer extends ASTVisitor {
 			} else if (lastDirect && lastDirect.type === 'CompoundStatement'
 				&& Array.isArray(lastDirect.statements)) {
 				const lastInner = lastDirect.statements[lastDirect.statements.length - 1];
-				match = isFinalFor(lastInner, aliasName);
+				match = isFinalFor(lastInner, aliasName, sourcePath);
 				if (match) {
 					finalStmt = lastInner;
 					finalContainer = lastDirect;
@@ -7944,7 +8245,6 @@ export class Optimizer extends ASTVisitor {
 
 			const aliasSymbol = finalReturned.symbol;
 			if (!aliasSymbol || aliasSymbol === sourceSymbol) continue;
-			if (finalTarget.name !== init.name || finalTarget.symbol !== sourceSymbol) continue;
 			if (aliasSymbol.name && aliasSymbol.name !== aliasName) continue;
 
 			// All statements after the declaration, except the copy-out itself.
@@ -7989,10 +8289,7 @@ export class Optimizer extends ASTVisitor {
 			if (!valid || toRewrite.length === 0) continue;
 
 			for (const node of toRewrite) {
-				node.name = finalTarget.name;
-				node.symbol = sourceSymbol;
-				node.scope = finalTarget.scope ?? sourceSymbol.scope ?? node.scope;
-				node.dataType = finalTarget.dataType ?? init.dataType ?? node.dataType;
+				this.replaceAliasBaseWithPath(node, finalTarget);
 			}
 
 			if (declStmt.declarators.length === 1) {
@@ -9225,6 +9522,18 @@ export class Optimizer extends ASTVisitor {
 		this.collectFunctionCallSites(this.ast, funcName, callSites);
 		
 		if (callSites.length === 0) return false;
+		/*
+		Inline innermost calls first. For a nested chain such as
+		`p = step(step(p, 1), 2)`, the inner call is an argument of the outer
+		call; after it is inlined the outer call becomes the only remaining
+		call in its containing expression.
+		*/
+		const callDepth = node => {
+			let depth = 0;
+			for (let current = node?.parent; current; current = current.parent) depth++;
+			return depth;
+		};
+		callSites.sort((a, b) => callDepth(b.callNode) - callDepth(a.callNode));
 
 		let inlined = false;
 		
@@ -10082,16 +10391,23 @@ export class Optimizer extends ASTVisitor {
 			if (noInlining.includes(parentNode.type)) return false;
 		}
 
-		// There should be only one call in the 'parent node'
-		/**
-		 * @type {number}
-		 */
+		/*
+		Sibling calls in one containing expression are still refused until the
+		nested ones have been inlined away. Starting from the target statement's
+		children (not the parent node itself) lets an inner call whose parent is
+		the outer call be inlined: its sibling scan sees only descendants.
+		*/
 		let totalCalls = 0;
+		const seenCallNodes = new Set();
+		const callName = node => node?.callee?.name ?? node?.name ?? null;
+		const targetCallName = callName(callNode);
 		const countTotalCalls = node => {
-			if (node.type === 'FunctionCall' && node.name === callNode.name) totalCalls++;
+			if (!node || seenCallNodes.has(node)) return;
+			seenCallNodes.add(node);
+			if (node.type === 'FunctionCall' && callName(node) === targetCallName) totalCalls++;
 			this.further(node, countTotalCalls, () => (totalCalls > 1));
 		};
-		countTotalCalls(parentNode);
+		this.further(directParent, countTotalCalls, () => (totalCalls > 1));
 		if (totalCalls > 1) {
 			console.log(`Internal Error: Unable to inline function ${funcNode.name} because of too many calls`);
 			return false;

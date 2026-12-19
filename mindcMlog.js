@@ -610,6 +610,26 @@ function propagateCopies(block, protectedNodes) {
 }
 
 /**
+ * Remove `set x x` self-assignments. Excludes `@` registers, placeholders and
+ * protected instructions (jump-target/layout-sensitive lines).
+ *
+ * @param {any[]} block
+ * @param {Set<any>} protectedNodes
+ * @returns {void}
+ */
+function eliminateSelfAssignments(block, protectedNodes) {
+	for (const leaf of block) {
+		if (!leaf?.content || protectedNodes.has(leaf)) continue;
+		const tokens = tokenize(leaf.content);
+		if (tokens.length !== 3 || tokens[0] !== 'set') continue;
+		const [, target, source] = tokens;
+		if (target !== source) continue;
+		if (target.startsWith('@') || target.includes('{') || target.includes('}')) continue;
+		leaf.content = '';
+	}
+}
+
+/**
  * Optimise one straight-line run.
  *
  * @param {any[]} block
@@ -620,6 +640,7 @@ function propagateCopies(block, protectedNodes) {
 function optimizeBlock(block, protectedNodes, leaves) {
 	foldRedundantFloors(block, protectedNodes);
 	propagateCopies(block, protectedNodes);
+	eliminateSelfAssignments(block, protectedNodes);
 	eliminateOverwrittenAliasStores(block, protectedNodes);
 	const versions = new Map();
 	const cse = new Map();
