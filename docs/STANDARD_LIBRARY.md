@@ -214,6 +214,8 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 |---|---|
 | `double distance(double x1, double y1, double x2, double y2)` | 两点距离。 |
 
+`math.h` 还提供角度/几何/向量/随机辅助函数，见 §5.26。
+
 ### 5.4 `memory.h`
 
 ```c
@@ -282,8 +284,14 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 | `color_t packcolorw(float r, float g, float b, float a)` | 用 `asm("packcolor ...")` 打包。 |
 | `color_t packcolor(colorinfo_t c)` | 打包结构体。 |
 | `colorinfo_t unpackcolor(color_t c)` | 用 `asm("unpackcolor ...")` 解包。 |
+| `colorinfo_t color_gray(double value)` | 归一化灰度色（分量限幅到 0..1）。 |
+| `colorinfo_t color_with_alpha(colorinfo_t c, double alpha)` / `color_alpha(...)` | 设置归一化 alpha。 |
+| `colorinfo_t color_lerp(colorinfo_t a, colorinfo_t b, double t)` | 归一化 RGBA 线性插值。 |
+| `colorinfo_t color_hsv(double h, double s, double v, double alpha)` | HSV（h 为度数，s/v/alpha 限幅 0..1）转 RGBA。 |
+| `color_white()` / `color_black()` / `color_red()` / `color_green()` / `color_blue()` / `color_yellow()` / `color_cyan()` / `color_magenta()` / `color_orange()` | 常用调色板（归一化 RGBA）。 |
+| `color_t color_pack_hsv(...)` / `color_t color_with_alpha_packed(color_t color, double alpha)` / `color_t color_lerp_packed(color_t a, color_t b, double t)` | 打包色版本，依赖 `packcolor`/`unpackcolor`。 |
 
-`unpackcolor` 依赖目标 Mindustry 版本的 `unpackcolor` 指令。
+`unpackcolor` 依赖目标 Mindustry 版本的 `unpackcolor` 指令。`colorinfo_t` 字段为 `float`，进入 `packcolor` 前按 0..1 处理；调色板与 HSV/alpha/lerp 辅助均为纯寄存器代码，无内存块依赖。
 
 ### 5.8 `button.h`
 
@@ -298,6 +306,11 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 | `button_t createButton(const device d, const bool reset)` | 构造。 |
 | `bool hasPressedDev(device d, const bool reset)` | 读取 `@enabled`；`reset` 为真时用 `control("enabled", d, false)` 复位。 |
 | `bool hasPressed(button b)` | 读取 `b.buttonDevice` 的按下状态；`b.buttonReset` 为真时自动复位。 |
+| `bool button_pressed(device d, bool reset)` | `hasPressedDev` 的 device-first 别名。 |
+| `struct button_edge { bool last; }` / `button_edge_init(bool initial)` | 边沿检测状态（1 个 bool，调用方持有）。 |
+| `struct button_edge_result { struct button_edge state; bool value, pressed, released; }` / `button_edge_update(edge, device d, bool reset)` | 读一次开关并报告当前值、上升沿/下降沿；把返回的 `state` 写回。 |
+| `struct button_debounce { struct ctl_debounce debounce; bool raw; }` / `button_debounce_init(bool initial, long now_ms)` | 去抖状态（使用 `control.h` 的 `ctl_debounce`）。 |
+| `struct button_debounce_result { ...; bool value, pressed, released; }` / `button_debounce_update(state, device d, bool reset, long now_ms, long stable_ms)` | 采样开关并推进去抖；`pressed`/`released` 是稳定值本次变化的单次边沿。`reset=true` 会消费开关，适合边沿检测，不适合配合 `stable_ms>0` 的去抖。 |
 
 ### 5.9 `merui.h` 与 `merui_simp.h`
 
@@ -311,7 +324,10 @@ Mindustry 的 `float`/`double` 都是单个逻辑值；没有完整的 `libm`，
 | 类型/签名 | 说明 |
 |---|---|
 | `struct mOpRet_t { bool success; int operation_id; int err_code; }` | 操作结果。 |
-| `device get_core(bool combat)` | 循环寻找核心/敌方核心；直到找到才返回。 |
+| `struct mCoreRet { bool found; device core; }` | 核心查找结果。 |
+| `mCoreRet get_core_once(bool combat)` | 非阻塞单次扫描所有单位类型；找到核心返回 `found=true`，否则 `found=false`。 |
+| `device get_core_wait(bool combat)` | 显式命名的阻塞搜索：循环直到找到核心。 |
+| `device get_core(bool combat)` | 兼容包装，等价于 `get_core_wait`。 |
 | `device get_player()` | 用 `radar` 找玩家。 |
 | `mOpRet_t unit_bind(content_t type, bool rebind)` | 绑定单位；`rebind` 为假时先检查当前绑定。 |
 | `mOpRet_t go_to(float x, float y, float radius)` | 移动到目标；`within` 成功返回，否则 `pathfind`。 |
@@ -337,7 +353,7 @@ ERR_IN_PROGRESS ERR_OK ERR_MINE_NOT_FOUND
 | `sync(x)` | `wait_for_succ(x)` 的别名（`merui_simp.h`）。 |
 | `async(x)` | `exit_or_succ_with(x)` 的别名（`merui_simp.h`）。 |
 
-`get_core` 是死循环直到找到目标；不要在无法找到核心的地图里直接调用。
+`get_core`/`get_core_wait` 是死循环直到找到目标；不要在无法找到核心的地图里直接调用，优先使用 `get_core_once` 分帧扫描。`merui.h` 定位为短动作组合/兼容层，归属、flag 租约与单步校验以 `unit.h` 为准。
 
 ### 5.10 `error.h`
 
@@ -670,6 +686,215 @@ if (r.due) { /* 每秒执行一次 */ }
 
 对齐常量：`DISPLAY_ALIGN_BOTTOM_LEFT`=0、`DISPLAY_ALIGN_BOTTOM_RIGHT`=1、`DISPLAY_ALIGN_TOP_LEFT`=2、`DISPLAY_ALIGN_TOP_RIGHT`=3。
 
+### 5.26 `math.h` 的几何/向量扩展
+
+在保留 `distance` 与 C 数学兼容名的同时，`math.h` 增加纯数值辅助；角度统一为**度数**，与内置 `sin`/`cos`/`tan`/`adiff` 一致，无内存块、无隐藏状态、无版本依赖。
+
+| 签名 | 说明 |
+|---|---|
+| `double math_dist2(double x1, double y1, double x2, double y2)` | 平方距离，避免开方。 |
+| `double math_len(double x, double y)` | 用内置 `op len` 求向量长度。 |
+| `double math_angle_to(double x1, double y1, double x2, double y2)` | 从 (x1,y1) 指向 (x2,y2) 的角度（度），使用 `op angle`。 |
+| `double math_clamp(double v, double lo, double hi)` | 限幅到 `[lo, hi]`。 |
+| `double math_lerp(double a, double b, double t)` | 线性插值。 |
+| `double math_smoothstep(double edge0, double edge1, double x)` | Hermite smoothstep；零宽区间在 `x < edge0` 返回 0，否则返回 1。 |
+| `double math_wrap_360(double deg)` / `double math_wrap_angle(double deg)` | 角度归一化到 `[0,360)` / `[-180,180)`。 |
+| `double math_deg_to_rad(double degrees)` / `double math_rad_to_deg(double radians)` | 弧度/角度换算（另有 `deg_to_rad`/`rad_to_deg` 短别名）。 |
+| `double math_rand_range(double lo, double hi)` | 基于内置 `rand` 的 `[lo, hi)` 随机值；上下界颠倒会自动交换，相等时不消耗随机数。 |
+| `struct math_vec2 { double x, y; }` / `typedef ... vec2` | 寄存器值向量；`math_vec2_make/add/sub/dot/len/dist` 提供基础运算。 |
+
+`math_len`/`math_angle_to` 使用函数级 `#pragma noinline` 的小型 asm 原语，公共包装仍可内联。库不做隐式浮点容差比较；阈值判断由调用方选择 `==` 或显式 epsilon。
+
+### 5.27 `format.h` 与 `text.h`
+
+```c
+#include "format.h"   // 数字 -> char[] 缓冲
+#include "text.h"     // print / printchar 展示层（包含 format.h、string.h）
+```
+
+`format.h` 把数字写入调用方的可写 `char` 数组/切片句柄，不占内存块（调用方可用 memory 或 `embedded_divided` 数组），不经过打印缓冲。容量语义类似 `snprintf`：返回**不含结尾 NUL** 的所需长度；`cap <= 0` 不写，`cap > 0` 总是补 NUL，超长截断到 `cap-1` 个字符。
+
+| 签名 | 说明 |
+|---|---|
+| `int fmt_to_chars(char dst[], int cap, double value, int decimals)` | 定点格式，四舍五入（半离零）；`decimals` 限幅到 `[0,9]`。 |
+| `int fmt_int_to_chars(char dst[], int cap, long value)` / `int fmt_uint_to_chars(char dst[], int cap, unsigned long value)` | 十进制整数；负数按格式输出。 |
+| `int fmt_hex_to_chars(char dst[], int cap, unsigned long value, int digits, bool upper)` | 十六进制，至少 `digits` 位零填充，大小写可选。 |
+| `int fmt_int_len(long value)` / `int fmt_fixed_len(double value, int decimals)` | 对应格式化结果的长度，不写缓冲。 |
+
+非有限值输出 `nan`/`inf`/`-inf`；所有版本可用。`decimals` 超过 9 会被夹到 9，避免 53-bit 标量精度歧义。
+
+`text.h` 是输出层：
+
+| 签名 | 说明 |
+|---|---|
+| `void text_print_char(char c)` | v150+ 使用 `printchar`；低版本用内置 ASCII 字符表（数字、常用标点与格式器用到的字母）回退到多条 `print`。 |
+| `void text_print_fixed(double value, int decimals)` | 按定点输出（同 `fmt_to_chars` 舍入规则）。 |
+| `void text_print_int(long value)` | 十进制整数输出。 |
+| `void text_print_pad_left(double value, int decimals, int width, char pad)` / `text_print_pad_left(double value, int width, char pad)` | 左补 `pad` 到最少 `width` 字符；3 参数版按 `decimals=0`。 |
+| `void text_print_time(long seconds)` | `MM:SS`（分钟/秒至少两位，支持超过 99 分钟）；负数前加 `-`。 |
+| `void text_print_hex(unsigned long value, int digits)` / `text_print_hex_upper(...)` | 十六进制输出，零填充到 `digits` 位。 |
+| `void text_print_percent(double ratio, int decimals)` | 输出 `ratio*100` 加 `%`。 |
+| `void text_print_kv(string_t key, double value)` / `text_print_kv_fixed(string_t key, double value, int decimals)` | 输出 `key: value`。 |
+| `int text_format_to_chars(char dst[], int cap, double value, int decimals)` | `fmt_to_chars` 的 text_ 包装。 |
+| `string_view text_concat_message(device msg, string_t a, string_t b)`（v150+） | `concat_to_message` 包装：写入并 flush message，返回活视图。 |
+| `void text_print_view(string_view v)` / `int text_view_len(string_view v)`（v150+） | `sv_print`/`sv_len` 包装。 |
+
+打印缓冲上限仍为 400 字符；`text_print_*` 不吞错误，也不添加换行。原生 `string_t` 运行时拼接请使用 message 视图（v150+，覆盖后旧视图失效）或 `char[]` 缓冲。
+
+### 5.28 `collections.h`
+
+全部算法以**数组句柄**为一等参数，支持 memory、`embedded_divided`/`embedded_lookup`、`encoded`（只读）、寄存器数组和 `slice`；不递归、不分配内存、不依赖布局。数量参数 `n` 会被夹到实际可用长度。
+
+**单 cell 任意值层 `col_cell_*`（`null_t[]` / `const null_t[]`）**：只做表示无关的 cell 搬运，适用于数值、内容 id、寄存器 `device`/`content_t`/`string_t` 等单 cell 元素；多 cell 结构体数组会被编译器按连续 cell 暴露，不应以“元素语义”使用这一层。
+
+| 签名 | 说明 |
+|---|---|
+| `void col_cell_copy(null_t dst[], const null_t src[], int n)` | 复制 `min(n, lenof(dst), lenof(src))` 个 cell。 |
+| `void col_cell_fill(null_t a[], int n, null_t value)` | 填充前 `n` 个 cell。 |
+| `void col_cell_swap(null_t a[], int i, int j)` | 交换两个 cell；越界忽略。 |
+| `void col_cell_reverse(null_t a[], int n)` | 前 `n` 个 cell 原地反转。 |
+| `void col_cell_rotate(null_t a[], int n, int shift)` | 左旋转 `shift`（负值右旋），用三次反转实现、无额外缓冲。 |
+| `int col_cell_find(const null_t a[], null_t value, int n)` | 用 `stricteq` 找第一个严格相同 cell，未找到返回 -1。 |
+
+**数值算法层 `col_num_*`（`double[]` / `const double[]`，可直接传 `int[]`）**：
+
+| 签名 | 说明 |
+|---|---|
+| `double col_num_sum/min/max(const double a[], int n)` | 求和/最小/最大；空数组返回 0。 |
+| `int col_num_find(const double a[], double value, int n)` | 方言数值相等比较，未找到返回 -1。 |
+| `int col_num_find_eps(const double a[], double value, int n, double eps)` | 显式绝对误差查找。 |
+| `void col_num_sort(double a[], int n)` | 原地升序选择排序。 |
+| `int col_num_bsearch(const double a[], double key, int n)` | 升序数组二分查找，未找到返回 -1。 |
+
+**值式容器/记录/位集合**：
+
+| 类型/签名 | 说明 |
+|---|---|
+| `struct col_ring { double data[]; int head, size, cap; }` | 调用方数组上的环形缓冲状态（寄存器结构体）。 |
+| `col_ring_bind(double buf[])` / `col_ring_clear(r)` | 绑定数组（容量取 `lenof(buf)`）/ 清空状态。 |
+| `col_ring_empty/full/size/capacity(r)` | 查询状态。 |
+| `col_ring_push(r, double v)` | 返回 `{state, ok}`；满或容量 0 时失败且状态不变。 |
+| `col_ring_pop(r)` / `col_ring_peek(r)` / `col_ring_get(r, offset)` | 返回 `{value, ok}`；`offset=0` 为最旧元素。 |
+| `void col_record_copy(double dst[], const double src[], int count, int width)` / `col_record_fill(...)` | 复制/填充 `count * width` 个 cell（按可用长度截断）。 |
+| `void col_record_reverse(double cells[], int count, int width)` | 以 `width` 为单位反转记录，不反转记录内部字段。 |
+| `int col_bitset_word_count(int bits)` | 32-bit cell 所需的字数。 |
+| `col_bitset_clear/set/reset/toggle/test/count(...)` | 以 32-bit word 存储在 `int words[]` 中；`test` 对越界返回 false。 |
+
+`const`/`encoded` 句柄传给可写算法会被编译器拒绝；`null_t[]` 视图保持只读承诺。
+
+### 5.29 `ui.h`
+
+轻量值式 UI 状态与绘制辅助。无隐藏全局状态；输入来自链接的开关/按钮（读取后消费复位），绘制写入普通 draw 缓冲，调用方负责 `display_flush` 和 256 条绘制缓冲上限。列表状态/导航/图绘制全版本可用；文本相关绘制需要 v150+（`string_view`、`printchar`、`draw print`）。
+
+| 类型/签名 | 说明 |
+|---|---|
+| `struct ui_list { int selected; int top; int page_size; }` | 分页列表状态。 |
+| `ui_list_init(int page_size)` | 初始化；`page_size < 1` 夹到 1。 |
+| `ui_list_clamp(s, count)` / `ui_list_select(s, index, count)` / `ui_list_move(s, delta, count)` / `ui_list_page(s, pages, count)` | 限幅选择/滚动窗口、选择、按项移动、按页移动（返回新状态）。 |
+| `struct ui_list_input_result { struct ui_list state; int action; }` | 输入结果；动作码为 `UI_LIST_NONE`(0)、`UI_LIST_UP`(1)、`UI_LIST_DOWN`(2)、`UI_LIST_CONFIRM`(3)。 |
+| `ui_list_input(s, device up, device down, device ok, int count)` | 采样三个开关（空设备忽略）并复位；上/下移动选择，ok 只报告确认不改选择。 |
+| `int ui_list_input_inplace(struct ui_list *byname s, device up, device down, device ok, int count)`（v150+） | 通过 byname 指针原地更新列表并返回动作码。 |
+| `struct ui_style { colorinfo_t bg, fg, selected_bg, selected_fg; }` / `ui_style_make(...)` / `ui_style_default()` | 列表配色（归一化 RGBA）。 |
+| `void ui_list_draw(device display, double x, double y, double w, double row_h, struct ui_list s, const string_view items[], struct ui_style style)`（v150+） | 绘制可见行：每行背景/前景颜色 + 矩形 + `sv_print` 后用 `display_print_buffer` 显示；不调用 `drawflush`。 |
+| `void ui_graph_draw(double x, double y, double w, double h, const double values[])` | 将 `[0,1]` 值序列画成折线（高值靠上），至少 2 个值，越界限幅；使用当前 draw 颜色。 |
+| `void ui_graph_draw_range(double x, double y, double w, double h, const double values[], double min_value, double max_value)` | 将 `[min_value,max_value]` 线性映射到图框；零区间映射到中线。 |
+
+### 5.30 `sync.h` 与 `shared_queue.h`
+
+共享内存协议辅助。库不分配共享对象：应用在文件作用域声明 `shared` 对象，两个处理器必须使用相同的共享块配置/`stableId` 和相同的声明顺序（用 `layout.mjs` 或 `--check-layout` 验证）。`shared_queue.h` 也可单独包含；`sync.h` 包含它。共享内存无原子性/顺序保证，下列算法依赖各处理器顺序执行读写；多字段协议请配合 seq/ack 或锁使用。
+
+建议的共享声明模板（两端一致，`= noinit` 或非 owner 使用 `shared extern` 以避免重置）：
+
+```c
+struct sync_mailbox { int seq, ack, state; double value; };
+struct sync_ring { int head, tail, count, cap; };
+struct sync_heartbeat { int value; long last_ms; };
+
+shared struct sync_mailbox mb = noinit;
+shared double ring_data[8] = noinit;
+shared struct sync_ring ring = noinit;
+shared int flags[2] = noinit;
+shared int turn = noinit;
+shared int levels[4] = noinit;   // Filter：长度 = total
+shared int turns[4] = noinit;    // Filter：turn[0] 不用，turn[1..total-1] 为各层 victim
+shared struct sync_heartbeat hb = noinit;
+```
+
+内存配置示例：`shared1=64:shared:1, priv1=64:private`（shared 块需要 `stableId`；`shared` 对象放在 shared 块，私有栈/临时量放 private 块）。
+
+| 类型/签名 | 说明 |
+|---|---|
+| `void sync_mailbox_init(shared struct sync_mailbox *mb)` | 清零 seq/ack/state/value。 |
+| `bool sync_mailbox_send(shared struct sync_mailbox *mb, double value)` | 上一消息未确认时返回 false 且不改状态；否则先写 value/state 再递增 seq，返回 true。 |
+| `struct sync_recv_result { double value; bool ok; }` / `sync_mailbox_recv(mb)` | 无消息返回 ok=false；有消息时读取 value、返回 ok=true 并更新 ack/state。 |
+| `sync_mailbox_peek(mb)` / `sync_mailbox_empty(mb)` / `sync_mailbox_full(mb)` | 查看/查询状态。 |
+| `void sync_ring_init(shared struct sync_ring *r, int cap)` | 初始化；负容量夹到 0。 |
+| `struct sync_ring_push_result { bool ok; }` / `sync_ring_push(r, shared double *data, double value)` | 非阻塞入队；满或容量 0 返回 ok=false。 |
+| `struct sync_double_result { double value; bool ok; }` / `sync_ring_pop(r, data)` | 非阻塞出队；空返回 `{0,false}`。 |
+| `sync_ring_peek(r, data)` / `sync_ring_get(r, data, offset)` / `sync_ring_empty/full/size(r)` | 查看队首/按逻辑偏移读取/查询状态。 |
+| `void sync_peterson_init(shared int *flag, shared int *turn)` | 两进程 Peterson 初始化（flag[2]、turn[1]）。 |
+| `bool sync_peterson_trylock(flag, turn, int me)` | 非阻塞尝试；失败会清除自己的 flag。`me` 为 0/1。 |
+| `void sync_peterson_lock_wait(flag, turn, int me)` | 显式阻塞版，自旋用 `wait(0)`。 |
+| `void sync_peterson_unlock(shared int *flag, int me)` | 释放。 |
+| `void sync_filter_init(shared int *level, shared int *turn, int total)` | N 进程 Filter 初始化；两个数组各需 `total` 项。 |
+| `void sync_filter_lock_wait(level, turn, int me, int total)` | 阻塞 Filter 锁；`level[me]=total` 表示临界区。 |
+| `void sync_filter_unlock(shared int *level, int me)` | 解锁（level[me]=0）。 |
+| `void sync_heartbeat_init(shared struct sync_heartbeat *h)` | value=0、last_ms=`@time`。 |
+| `void sync_heartbeat_beat(h, long now_ms)` / `sync_heartbeat_read(h)` | 递增计数并记录时间 / 读成值结构体。 |
+| `bool sync_watchdog_expired(struct sync_heartbeat h, long now_ms, long timeout_ms)` | `timeout_ms <= 0` 视为过期；否则 `now_ms - last_ms >= timeout_ms`。 |
+| `bool sync_watchdog_shared_expired(shared struct sync_heartbeat *h, long now_ms, long timeout_ms)` | 上者加共享读取。 |
+
+### 5.31 `world.h`
+
+世界处理器高层地图脚本包装。**仅世界处理器/编辑器特权环境可用**，普通逻辑处理器执行会被目标游戏按特权指令处理。全部为固定字面量 token 的 `asm` 包装（函数级 `noinline`，不开启全局 pragma），不依赖 `archon.js` 扩展注册，可与 `archon.js` 共存；需要任意字面量 status/rule/marker/effect 名时直接使用 `archon.js`。坐标使用 tile 坐标。函数不阻塞（`_wait` 消息变体除外）。
+
+| 签名 | 说明 |
+|---|---|
+| `content_t world_get_floor/ore/block(int x, int y)` / `device world_get_building(int x, int y)` | `getblock` 四层查询，返回内容句柄/建筑句柄。 |
+| `void world_set_block(content_t block, int x, int y, content_t team, double rotation)` | `setblock block ...`。参数类型是内容句柄（如 `@router` 或 getblock 结果），不是数值 `block_t` id。 |
+| `void world_set_floor(content_t floor_block, int x, int y)` / `world_set_ore(content_t ore_block, int x, int y)` | `setblock floor/ore`。 |
+| `void world_fill_block(content_t block, int x, int y, int width, int height, content_t team, double rotation)` / `world_fill_floor(...)` / `world_fill_ore(...)` | 矩形区域循环填充。 |
+| `void world_replace_block(content_t from_block, content_t to_block, int x, int y, int width, int height, content_t team, double rotation)` | 扫描矩形并把匹配 `from_block` 的方块替换为 `to_block`（用 `stricteq`）。 |
+| `void world_query_rect_units/buildings(content_t team, double x, double y, double width, double height)` / `world_query_circle_units/buildings(team, x, y, radius)` | `query` 固定 shape/type 包装；结果存游戏 `@queries`。 |
+| `null_t world_query_at(int index)` | 从 `@queries` 读取第 `index` 项（越界返回 null）。 |
+| `device world_spawn(content_t unit, double x, double y, double rotation, content_t team)` | `spawn` 并返回单位设备句柄。 |
+| `void world_spawn_wave(int x, int y, bool natural)` / `world_spawn_natural_wave()` | `spawnwave`；永久自然波次使用 `natural=true`。 |
+| `bool world_weather_active(content_t weather)` / `void world_set_weather(content_t weather, bool active)` | `weathersense`/`weatherset`。 |
+| `void world_status_apply_burning/freezing/wet/sapped/electrified/tarred/overdrive/shielded(device unit, double seconds)` 与对应 `world_status_clear_*(device unit)` | 固定 status 名包装（`status false/true <name>`）。 |
+| `void world_rule_wave(int)` / `world_rule_wave_timer(bool)` / `world_rule_waves(bool)` / `world_rule_wave_sending(bool)` / `world_rule_wave_spacing(double seconds)` / `world_rule_current_wave_time(double seconds)` / `world_rule_attack_mode(bool)` / `world_rule_enemy_core_build_radius(double tiles)` / `world_rule_drop_zone_radius(double tiles)` / `world_rule_unit_cap(int)` / `world_rule_lighting(bool)` / `world_rule_can_game_over(bool)` / `world_rule_pause_disabled(bool)` / `world_rule_ambient_light(double)` / `world_rule_solar_multiplier(double)` / `world_rule_drag_multiplier(double)` | 全局 `setrule` 包装。 |
+| `void world_rule_map_area(int x, int y, int width, int height)` / `world_rule_ban(content_t)` / `world_rule_unban(content_t)` | 地图区域限制与内容禁用/解禁。 |
+| `void world_rule_team_build_speed/unit_health/unit_build_speed/unit_mine_speed/unit_cost/unit_damage/block_health/block_damage(content_t team, double value)` | 队伍专属规则（值在前、team 在 `p1`）。 |
+| `bool world_message_notify()` / `world_message_announce(double duration)` / `world_message_toast(double duration)` / `world_message_mission()` | `message` 非阻塞变体，返回成功标志；文本来自当前打印缓冲。 |
+| `void world_message_announce_wait(double duration)` / `world_message_toast_wait(double duration)` / `world_message_notify_wait()` | 使用 `@wait` 的阻塞变体。 |
+| `void world_locale_print(string_t key)` | `localeprint`，把本地化文本追加到打印缓冲。 |
+| `void world_cutscene_pan(double x, double y, double speed)` / `world_cutscene_zoom(double level)` / `world_cutscene_stop()` | `cutscene` 包装。 |
+| `void world_explosion(content_t team, int x, int y, double radius, double damage, bool air, bool ground, bool pierce, bool show_effect)` | `explosion`。 |
+| `void world_effect_warn/spawn(double x, double y)` / `world_effect_place_block/break_block(double x, double y, double size)` | 常用 `effect` 固定包装。 |
+| `void world_play_sound_global(int sound, double volume, double pitch, double pan, bool limit)` / `world_play_sound_positional(int sound, double volume, double pitch, double x, double y, bool limit)` | `playsound`；`sound` 为数值 id（如 `@sfx-shoot` 的数值）。 |
+| `void world_make_marker_shape/point/text(int id, double x, double y, bool replace)` / `world_marker_remove(int id)` / `world_marker_move/end_pos(int id, double x, double y)` / `world_marker_radius(int id, double radius)` / `world_marker_flush_text(int id, bool fetch)` | 固定 marker 类型/控制包装。 |
+| `bool world_get_flag(string_t name)` / `void world_set_flag(string_t name, bool value)` | 目标 flag 读写，返回布尔。 |
+| `void world_set_prop(content_t property, device target, null_t value)` | `setprop`。 |
+
+### 5.32 `debug.h`
+
+可观测性/调试辅助；状态全部由调用方持有，无隐藏全局状态/内存块。HUD 部分依赖 v150+ 的 `display.h` 文本绘制并写入当前显示缓冲（调用方 flush）。
+
+| 类型/签名 | 说明 |
+|---|---|
+| `long debug_now_ms()` / `int debug_ipt()` | `@time`/`@ipt` 读取。 |
+| `struct debug_timer { long start_ms; }` / `debug_timer_start()` / `debug_timer_start_at(long now_ms)` | 计时状态。 |
+| `long debug_timer_elapsed(t, long now_ms)` / `double debug_timer_elapsed_seconds(...)` | 经过毫秒/秒。 |
+| `struct debug_heartbeat { int value; long last_ms; }` / `debug_heartbeat_init(now_ms)` / `debug_heartbeat_beat(h, now_ms)` | 值式心跳计数。 |
+| `bool debug_watchdog_expired(h, long now_ms, long timeout_ms)` | 看门狗超时判断（非正超时立即过期）。 |
+| `struct debug_log { double data[]; int head, count, cap; }` / `debug_log_bind(double buf[])` / `debug_log_clear(log)` | 调用方数组上的环形日志。 |
+| `debug_log_write(log, double value)` / `debug_log_count(log)` / `debug_log_capacity(log)` / `debug_log_at(log, int index)` / `debug_log_dump(log)` | 写入（满时覆盖最旧）、查询、按 0=最旧读取（返回 `{value, ok}`）、以空格分隔打印全部。 |
+| `void debug_print_value(string_t label, double value)` / `debug_print_bool(string_t label, bool value)` | 输出 `label=value` / `label=true/false`。 |
+| `void debug_warn(string_t message)` | 输出 `[debug] message`。 |
+| `void debug_fail(string_t message, int line)` | 输出 `[debug] fail at line N: message` 并 `stop()`。 |
+| `#define debug_assert(condition, message)` | 条件假时调用 `debug_fail(message, __LINE__)`；定义 `NDEBUG` 时整个宏（含 message 表达式）为空。 |
+| `struct debug_hud { double x, y, line_height; int line, align; }` / `debug_hud_start(x, y, line_height, align)`（v150+） | HUD 行游标。 |
+| `debug_hud_text(device display, hud, string_t text)` / `debug_hud_value(device display, hud, string_t label, double value)`（v150+） | 在当前行显示字符串/`label=value` 并推进 `line`；仍由调用方 `display_flush`。 |
+
 ---
 
 ## 6. 与 C 标准库的关系
@@ -708,6 +933,13 @@ if (r.due) { /* 每秒执行一次 */ }
 - `display.h` 的打包颜色/`display_bar(color_t,...)` 依赖目标版本的 `packcolor`/`unpackcolor` 指令；`display_text` 依赖 v150+ 的打印缓冲语义（无头测试环境中字体资源可能不可用，此时只在 accurate 动作断言中验证生成的 `draw print`）。
 - `archon.h`/`archon.js` 生成的指令依赖目标 Mindustry 版本；不同版本支持的动作/参数可能不同。
 - `format`、`unpackcolor` 等较新的指令需要相应版本；`format` 和字符级的字符串操作要求 v150+，默认目标版本是 `154.3`。
+- `math.h` 的角度辅助统一用度数；`math_len`/`math_angle_to` 依赖 `op len`/`op angle`；`math_rand_range` 使用内置 `rand`，其序列由目标游戏/测试种子决定。
+- `format.h` 的 `decimals` 限幅到 0..9（53-bit 标量精度），超长输出按 `cap` 截断；`text.h` 的低版本字符回退只覆盖内置 ASCII 表，v150+ 才支持任意 `printchar` 字符；`text_concat_message` 返回的 message 视图会被后续写 message 覆盖。
+- `collections.h` 的 `col_cell_*` 层只做单 cell 搬运；把多 cell 结构体数组传给 `null_t[]` 会按连续 cell 暴露而非元素语义。`col_num_*`/`col_record_*`/`col_bitset_*` 不做浮点容差隐藏比较，`col_record_*` 需要调用方保证 `count/width` 与数据布局一致。
+- `ui.h` 的 `ui_list_draw`、`ui_list_input_inplace` 和文本绘制需要 v150+；`ui_list_draw` 不自动 `display_flush`，每行会消耗打印缓冲并由 `draw print` 清空（真实游戏语义），draw 指令数量受 256 条缓冲限制；输入函数会消费开关的 `@enabled` 状态。
+- `sync.h`/`shared_queue.h` 只提供协议与值结构体，不声明/初始化共享对象；两端必须使用相同共享块配置、`stableId` 和声明顺序，非 owner 用 `shared extern` 或双方 `= noinit`。共享内存**无原子性/内存序保证**，多处理器访问需按文档的 seq/ack、锁或握手约定使用；Filter 的 `level`/`turn` 数组长度必须为 `total`（`turn[0]` 不使用）。共享协议函数使用函数级 `noinline`。
+- `world.h` 的指令只能在世界处理器/特权环境执行，且依赖目标 Mindustry 版本支持；所有 action/layer/rule/status/marker 名是头文件内的固定字面量，任意名称请使用 `archon.js`。`world_set_block/floor/ore` 接收内容句柄（`content_t`），不是数值 `block_t` id；大范围 fill/replace 循环的指令/时间开销由调用方评估。
+- `debug_assert` 在定义 `NDEBUG` 时消失；`debug_fail` 会 `stop()`。`debug.h` 的 HUD 函数需要 v150+，写入当前显示缓冲而不自动 flush。
 - 没有动态内存分配；数组大小、结构体布局和句柄表示在编译期确定。
 - `printf` 的格式串必须是字面量；`%d/%i/%u/%f/%s/%%` 已支持。常量参数在编译期格式化；运行时整数宽度、显式精度浮点和 v150+ 的字符串宽度/精度都有对应处理。`%f` 只有宽度没有精度、v150 以下的运行时 `%s` 宽度/精度会明确报错。
 - 低于 v150 时 `printf` 逐段生成 `print`；`assert`、`stdbool`、`char*` 字符串函数和 `concat_print` 可用，`string_view`/`concat_to_message`/`printchar`/`format`/字符串索引/`@size` 仍要求 v150+。
@@ -750,18 +982,40 @@ if (r.due) { /* 每秒执行一次 */ }
 <!-- SIZE-TABLE:BEGIN -->
 | Test | Variant | Instr | Bytes | Heap cells | Stack | Min version | Target | Memory blocks |
 |---|---|---:|---:|---:|---:|---|---:|---|
-| `stdlib/accurate_button.c` | default | 36 | 1783 | 0 | none | 140 | 154.3 | none |
-| `stdlib/accurate_button.c` | noinline | 69 | 2846 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_button.c` | default | 36 | 1845 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_button.c` | noinline | 69 | 2866 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_button_edges.c` | default | 385 | 22301 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_button_edges.c` | noinline | 425 | 23589 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_collections_bitset.c` | default | 361 | 19220 | 0 | 3 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_collections_bitset.c` | noinline | 361 | 19220 | 0 | 3 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_collections_cells.c` | default | 596 | 32626 | 0 | 26 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_collections_cells.c` | noinline | 596 | 32626 | 0 | 26 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_collections_containers.c` | default | 619 | 31927 | 0 | 18 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_collections_containers.c` | noinline | 651 | 33033 | 0 | 14 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_collections_memory.c` | default | 605 | 28696 | 4 | 8 cell(s) | 140 | 154.3 | bank1:64 |
+| `stdlib/accurate_collections_memory.c` | noinline | 605 | 28696 | 4 | 8 cell(s) | 140 | 154.3 | bank1:64 |
+| `stdlib/accurate_collections_num.c` | default | 395 | 18396 | 0 | 6 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_collections_num.c` | noinline | 395 | 18396 | 0 | 6 cell(s) | 140 | 154.3 | none |
 | `stdlib/accurate_control.c` | default | 354 | 14202 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_control.c` | noinline | 420 | 16727 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_debug.c` | default | 310 | 14561 | 0 | 6 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_debug.c` | noinline | 454 | 20452 | 0 | 3 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_debug_hud.c` | default | 57 | 3617 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_debug_hud.c` | noinline | 152 | 7118 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_display.c` | default | 34 | 1054 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_display.c` | noinline | 92 | 3368 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_display_text.c` | default | 11 | 248 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_display_text.c` | noinline | 23 | 743 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_link_block.c` | default | 339 | 13843 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_link_block.c` | noinline | 364 | 14814 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_math_ext.c` | default | 302 | 12441 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_math_ext.c` | noinline | 465 | 18039 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_mcolor.c` | default | 358 | 12923 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_mcolor.c` | noinline | 383 | 13697 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_memory_io.c` | default | 115 | 3171 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
 | `stdlib/accurate_memory_io.c` | noinline | 115 | 3171 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
+| `stdlib/accurate_merui_core.c` | default | 54 | 2603 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_merui_core.c` | noinline | 54 | 2603 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_noinline_opt.c` | default | 36 | 1284 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_noinline_opt.c` | noinline | 36 | 1284 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_nomem.c` | default | 11 | 243 | 0 | none | 140 | 154.3 | none |
@@ -772,12 +1026,24 @@ if (r.due) { /* 每秒执行一次 */ }
 | `stdlib/accurate_pid.c` | noinline | 282 | 12124 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_seed_ipt.c` | default | 15 | 346 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_seed_ipt.c` | noinline | 15 | 346 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_text_format.c` | default | 517 | 26266 | 0 | 32 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_text_format.c` | noinline | 517 | 26266 | 0 | 32 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_text_low_version.c` | default | 344 | 19567 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_text_low_version.c` | noinline | 424 | 21521 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_text_print.c` | default | 436 | 25142 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_text_print.c` | noinline | 542 | 27762 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_text_view.c` | default | 99 | 5099 | 0 | none | 150 | 154.3 | none |
+| `stdlib/accurate_text_view.c` | noinline | 172 | 7474 | 0 | none | 150 | 154.3 | none |
 | `stdlib/accurate_time_tick.c` | default | 16 | 494 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_time_tick.c` | noinline | 16 | 494 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_timer.c` | default | 157 | 9287 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_timer.c` | noinline | 160 | 7372 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_timer_clock.c` | default | 33 | 1333 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_timer_clock.c` | noinline | 48 | 1691 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_ui.c` | default | 761 | 39732 | 0 | 12 cell(s) | 150 | 154.3 | none |
+| `stdlib/accurate_ui.c` | noinline | 867 | 42560 | 0 | 12 cell(s) | 150 | 154.3 | none |
+| `stdlib/accurate_ui_low_version.c` | default | 166 | 8516 | 0 | 2 cell(s) | 140 | 154.3 | none |
+| `stdlib/accurate_ui_low_version.c` | noinline | 200 | 9807 | 0 | 2 cell(s) | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt.c` | default | 37 | 1015 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt.c` | noinline | 86 | 2797 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_value_opt_branch.c` | default | 46 | 1767 | 0 | none | 140 | 154.3 | none |
@@ -802,14 +1068,24 @@ if (r.due) { /* 每秒执行一次 */ }
 | `stdlib/live_display_api.c` | noinline | 118 | 4371 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_initial_memory.c` | default | 12 | 285 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_initial_memory.c` | noinline | 12 | 285 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_mcolor_packed.c` | default | 353 | 14360 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_mcolor_packed.c` | noinline | 390 | 15645 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_shared_memory.c` | default | 52 | 1369 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
 | `stdlib/live_shared_memory.c` | noinline | 52 | 1369 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
+| `stdlib/live_sync_shared.c` | default | 622 | 27629 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
+| `stdlib/live_sync_shared.c` | noinline | 622 | 27629 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
+| `stdlib/live_ui_display.c` | default | 91 | 4774 | 0 | 3 cell(s) | 140 | 154.3 | none |
+| `stdlib/live_ui_display.c` | noinline | 111 | 5603 | 0 | 3 cell(s) | 140 | 154.3 | none |
 | `stdlib/live_unit_fields.c` | default | 17 | 440 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_unit_fields.c` | noinline | 17 | 440 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_unit_motion.c` | default | 174 | 6915 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_unit_motion.c` | noinline | 174 | 6915 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_unit_ownership.c` | default | 329 | 14563 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_unit_ownership.c` | noinline | 339 | 14896 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_world_api.c` | default | 295 | 13323 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_world_api.c` | noinline | 320 | 14651 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_world_preset.c` | default | 14 | 416 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_world_preset.c` | noinline | 14 | 416 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_world_query.c` | default | 67 | 2875 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_world_query.c` | noinline | 67 | 2875 | 0 | none | 140 | 154.3 | none |
 <!-- SIZE-TABLE:END -->

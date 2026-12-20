@@ -9983,14 +9983,19 @@ export class CodeGenerator extends ASTVisitor {
 		array keeps the numeric block id in `_block` even when its fixed storage
 		building is known, so hand the building over explicitly -- otherwise
 		the callee maps a local link id that means nothing (or a different
-		building) on another processor.
+		building) on another processor. `materialize()` drops `buildingAlias`
+		from the temporary, so remember the original value's alias too.
 		*/
+		const sharedAlias = (value instanceof PointerRet)
+			? (value.buildingAlias
+				?? (rawValue instanceof PointerRet ? rawValue.buildingAlias : null))
+			: null;
 		if (isSharedPointerType(slotType) && value instanceof PointerRet
-			&& !value.blockIsBuilding && value.buildingAlias) {
+			&& sharedAlias) {
 			delivery = new RefPointerRet(glob, [
 				delivery.instructions,
-				InstructionBuilder.set(`${slotName}_block`, value.buildingAlias)
-			], slotName, slotType, false, value.buildingAlias, true);
+				InstructionBuilder.set(`${slotName}_block`, sharedAlias)
+			], slotName, slotType, false, sharedAlias, true);
 		}
 		return delivery;
 	}

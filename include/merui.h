@@ -13,24 +13,49 @@ struct mOpRet_t {
     int err_code;
 };
 
-device get_core(bool combat) {
-    // This will bind ANY unit (but hopefully will not affect execution)
+struct mCoreRet {
+    bool found;
+    device core;
+};
+
+/*
+Non-blocking single pass over the unit type list: returns found=true with the
+first reachable core, or found=false when no core was found this pass.
+*/
+mCoreRet get_core_once(bool combat) {
     int i, coreX, coreY;
     bool coreFound;
     device coreDevice;
-    while (true) {
-        for (i = 0; i < @unitCount; i++) {
-            ubind((unit_t)i);
-            if ((bool)sensor(@unit, @controlled)) continue;
-            if (!((bool)sensor(@unit, @dead))) {
-                ulocate("building", "core", combat, &coreX, &coreY, &coreFound, &coreDevice);
-                if (coreFound) {
-                    ucontrol("unbind");
-                    return coreDevice;
-                }
+    for (i = 0; i < @unitCount; i++) {
+        ubind((unit_t)i);
+        if ((bool)sensor(@unit, @controlled)) continue;
+        if (!((bool)sensor(@unit, @dead))) {
+            ulocate("building", "core", combat, &coreX, &coreY, &coreFound, &coreDevice);
+            if (coreFound) {
+                ucontrol("unbind");
+                return (mCoreRet)({true, coreDevice});
             }
         }
     }
+    return (mCoreRet)({false, (device)null});
+}
+
+/*
+Blocking search: keeps cycling unit types until a core is found. The explicit
+name makes the potentially infinite loop obvious; use get_core_once() when
+the map may not contain a reachable core.
+*/
+device get_core_wait(bool combat) {
+    // This will bind ANY unit (but hopefully will not affect execution)
+    while (true) {
+        mCoreRet scan = get_core_once(combat);
+        if (scan.found) return scan.core;
+    }
+}
+
+/* Compatibility wrapper for the original blocking name. */
+device get_core(bool combat) {
+    return get_core_wait(combat);
 }
 
 device get_player() {
