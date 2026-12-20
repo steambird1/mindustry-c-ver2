@@ -570,6 +570,106 @@ if (r.due) { /* 每秒执行一次 */ }
 | `struct pid pid_reset(struct pid p)` | 清零积分、上次误差与输出，保留参数和限幅。 |
 | `struct pid pid_step(struct pid p, double error, double dt)` | 以 `target - measured` 和 `dt`（秒）推进一步；输出限幅到 `[out_min, out_max]`；同方向饱和时跳过积分（条件积分抗饱和）；`dt <= 0` 时不更新积分/微分。调用方写回：`p = pid_step(p, err, dt);` 读取 `p.out`。 |
 
+### 5.23 `link.h` 与 `block.h`
+
+```c
+#include "link.h"
+#include "block.h"
+```
+
+按 `@links` 索引访问处理器链接，并提供类型化建筑感知/控制包装；无内存块、无隐藏状态、无阻塞循环。设备返回值是 `device` 句柄，越界/找不到返回 `null`。
+
+`link.h`：
+
+| 签名 | 说明 |
+|---|---|
+| `int link_count()` | 链接数量（`@links`）。 |
+| `device link_at(int index)` | 取第 `index` 个链接；越界返回 `null`。 |
+| `device link_find(block_t type)` | 按 `@type` 严格比较查找第一个匹配建筑；找不到返回 `null`。 |
+| `struct link_scan { int index; device found; bool done; }` | 值式分帧扫描状态。 |
+| `struct link_scan link_scan_start()` | 初始化扫描；无链接时 `done=true`。 |
+| `struct link_scan link_scan_step(struct link_scan s, block_t type)` | 每次最多检查一个链接；匹配时写入 `found` 并结束，扫描到末尾也置 `done=true`。 |
+
+`block.h`（`turret_shoot_at`/`turret_shoot_unit` 为兼容别名）：
+
+| 签名 | 说明 |
+|---|---|
+| `block_t block_type(device b)` | 建筑类型数值 id（`@type` 经 `@id` 转回）；`null` 返回 0。 |
+| `bool block_alive(device b)` | 非空、`@dead` 为假且 `@health > 0`。 |
+| `bool block_enabled(device b)` / `void block_set_enabled(device b, bool on)` | 读取/设置 `@enabled`。 |
+| `double block_health(device b)` / `double block_max_health(device b)` | 当前/最大血量；`null` 返回 0。 |
+| `int block_item_count(device b, item_t item)` | 某物品数量；不存在/不适用/`null` 返回 0。 |
+| `double block_liquid(device b, liquid_t liquid)` | 某液体数量；不存在/不适用/`null` 返回 0。 |
+| `content_t block_config(device b)` / `void block_configure(device b, content_t value)` | 读取/设置配置；发送字面量 `"configure"`（Mindustry 逻辑解析器会规范化为 `config`）。 |
+| `void block_color(device b, double r, double g, double b_)` | 设置颜色三通道（0..255，编译器允许的 `control color` 参数形式）。 |
+| `void block_shoot_at(device turret, double x, double y, bool shoot)` | `control shoot`；坐标为 tile 坐标。 |
+| `void block_shoot_unit(device turret, device target, bool shoot)` | `control shootp`。 |
+| `device radar_nearest_enemy(device from, bool reverse)` / `device block_radar_nearest_enemy(...)` | 固定字面量 `radar("enemy","any","any","distance",from,reverse?1:0)`，`reverse=false` 最近、`true` 最远。 |
+
+### 5.24 `unit.h`
+
+```c
+#include "unit.h"
+```
+
+单位发现、flag 归属、绑定与单步动作。默认无内存、无隐藏全局状态，非阻塞；扫描函数会改变当前绑定的 `@unit`。
+
+| 签名 | 说明 |
+|---|---|
+| `typedef int unit_tag_t` | 单位 flag 标签类型。 |
+| `bool unit_alive(device u)` | 非空、未死亡且 `@health > 0`。 |
+| `bool unit_bind_device(device u)` | 把指定单位绑定为 `@unit` 并核对身份；死亡/不可绑定返回 false。 |
+| `bool unit_owned(device u, int tag)` | 严格比较 `@flag` 与 `tag`；`tag == 0` 永不匹配。 |
+| `bool unit_is_free(device u)` | 存活、未被逻辑控制、`@flag` 严格等于 0。 |
+| `int unit_type_count()` / `unit_t unit_type_at(int index)` | `@unitCount` 与 `lookup("unit", index)`（经 `@id` 转数值 id）。 |
+| `int unit_scan_count(unit_t type)` | 通过 `ubind(type)` 绕一圈统计单位数量；需要单位集合稳定。 |
+| `device unit_find_free(unit_t type, int tag)` | 轮询 `ubind(type)`，找到空闲单位后 `ucontrol("flag", tag)` 并返回；`tag == 0` 返回 `null`。 |
+| `device unit_find_by_tag(unit_t type, int tag)` | 轮询查找存活且标签等于 `tag` 的单位。 |
+| `void unit_release(device u, int tag)` | 仅当当前标签仍等于 `tag` 时绑定并清 flag 为 0。 |
+| `int unit_make_tag()` | 基于处理器 `@thisx/@thisy` 的稳定非零标签基。 |
+| `bool unit_within(device u, double x, double y, double radius)` | 用 `sensor @x/@y` 平方距离判断，不调用 `ucontrol("within")`，避免夺控。 |
+| `void unit_move(device u, double x, double y)` | 绑定后发送 `ucontrol("move", x, y)`。 |
+| `bool unit_arrive(device u, double x, double y, double radius)` | 到达返回 true；否则发送 move 并返回 false，配合主循环轮询。 |
+| `bool unit_take(device u, device from, item_t item, int amount)` | 发送 `itemTake` 并返回单位是否已持有至少 `amount`；已足够时直接返回 true。 |
+| `bool unit_drop(device u, device to, item_t item, int amount)` | 发送 `itemDrop(to, amount)` 并返回单位是否已不再持有该物品；没有该物品时返回 true。 |
+| `bool unit_mine(device u, item_t ore)` | 绑定后 `ulocate("ore", ore, ...)`；找到矿就发送 `ucontrol("mine", x, y)`，进入 2 tile 内返回 true。 |
+| `int unit_payload_count(device u)` / `content_t unit_payload_type(device u)` | 读取 `@payloadCount`/`@payloadType`。 |
+| `bool unit_payload_take(device u)` / `bool unit_payload_take_unit(device u)` | `payTake(0)` 拿建筑载荷 / `payTake(1)` 拿单位载荷；已有载荷或完成后返回 true。 |
+| `bool unit_payload_drop(device u)` / `bool unit_payload_enter(device u)` | `payDrop` / `payEnter`。 |
+
+归属约定：处理器用非零 flag 作为租约；`unit_find_free` 只占用存活、无控制且 flag 为 0 的单位；`unit_release` 只清自己的标签。`ucontrol` 控制约 10 秒失效，需要周期性重发动作命令。`unit_find_by_tag`/`unit_find_free`/`unit_scan_count` 都会使用 `ubind(type)` 的轮询游标并改变 `@unit`。
+
+### 5.25 `display.h`
+
+```c
+#include "display.h"
+```
+
+固定字面量 `draw` 包装、颜色条、文字和显示屏尺寸辅助；`color_t`/`colorinfo_t` 来自 `mcolor.h`。`colorinfo_t` 分量按 0..1 归一化，原始 `display_color`/`display_bar_raw` 分量按 draw 指令的 0..255。`display_text`/`display_print_buffer`/`draw_text` 需要 v150+，低版本不声明。绘制命令受 256 条图形缓冲和 1024 条显示缓冲限制，调用方负责 `display_flush` 与分帧。
+
+| 签名 | 说明 |
+|---|---|
+| `void display_clear(double r, double g, double b)` | `draw clear`。 |
+| `void display_color(double r, double g, double b, double a)` | `draw color`，0..255。 |
+| `void display_color_info(colorinfo_t c)` / `void display_color_packed(color_t color)` | 从归一化结构体/打包色设置颜色（需要 `packcolor`/`unpackcolor` 指令支持）。 |
+| `void display_stroke(double width)` | `draw stroke`。 |
+| `void display_line(double x1, double y1, double x2, double y2)` | `draw line`。 |
+| `void display_rect(double x, double y, double w, double h)` / `void display_line_rect(...)` | `draw rect` / `draw lineRect`。 |
+| `void display_poly(...)` / `void display_line_poly(...)` / `void display_triangle(...)` | 多边形/三角形绘制。 |
+| `void display_image(double x, double y, content_t image, double size, double rotation)` | `draw image`。 |
+| `void display_translate(double x, double y)` / `void display_scale(double sx, double sy)` / `void display_rotate(double degrees)` | `draw translate/scale/rotate`。 |
+| `void display_flip_x()` / `void display_flip_y()` / `void display_flip(bool x, bool y)` | 用负 `scale` 实现翻转。 |
+| `void display_reset()` / `void display_flush(device display)` | `draw reset` / `drawflush`。 |
+| `void display_bar(double x, double y, double w, double h, double frac, color_t bg, color_t fg)`（另有 `colorinfo_t` 重载） | 背景矩形 + `frac` 限幅到 `[0,1]` 的前景填充条。 |
+| `void display_bar_raw(double x, double y, double w, double h, double frac, double bg_r, double bg_g, double bg_b, double bg_a, double fg_r, double fg_g, double fg_b, double fg_a)` | 同上，但颜色直接使用 0..255 的 draw 分量。 |
+| `color_t display_pack_color(double r, double g, double b, double a)` | 把 0..1 RGBA 打包为 `color_t`。 |
+| `void display_text(double x, double y, string_t text, int align)`（v150+） | `print(text)` 后 `draw print x y align`；会使用并清空打印文本缓冲。 |
+| `void display_print_buffer(double x, double y, int align)`（v150+） | 直接绘制当前打印文本缓冲。 |
+| `int display_width(device display)` / `int display_height(device display)` / `int display_size(device display)` | 读取 `@displayWidth/@displayHeight`（80 或 176）；`display_size` 返回宽度。 |
+| `draw_clear` / `draw_color` / `draw_stroke` / `draw_line` / `draw_rect` / `draw_line_rect` / `draw_poly` / `draw_line_poly` / `draw_triangle` / `draw_image` / `draw_translate` / `draw_scale` / `draw_rotate` / `draw_reset` / `draw_text` / `draw_bar` | 固定字面量包装的短别名（`draw_text` 仅 v150+）。 |
+
+对齐常量：`DISPLAY_ALIGN_BOTTOM_LEFT`=0、`DISPLAY_ALIGN_BOTTOM_RIGHT`=1、`DISPLAY_ALIGN_TOP_LEFT`=2、`DISPLAY_ALIGN_TOP_RIGHT`=3。
+
 ---
 
 ## 6. 与 C 标准库的关系
@@ -605,7 +705,7 @@ if (r.due) { /* 每秒执行一次 */ }
 - `#pragma id` 会覆盖内容 id，并关闭基于内置 lookup 表的数组选择；跨处理器时两边要使用一致的布局/id。
 - `remote`/`sdlist` 需要真实存在的对端处理器和稳定的 `extern` 变量。
 - `pdcreate`/`sdcreate` 的 size/id 当前要求整数常量。
-- `button.h` 的 `hasPressed` 有语法错误；用 `hasPressedDev`。
+- `display.h` 的打包颜色/`display_bar(color_t,...)` 依赖目标版本的 `packcolor`/`unpackcolor` 指令；`display_text` 依赖 v150+ 的打印缓冲语义（无头测试环境中字体资源可能不可用，此时只在 accurate 动作断言中验证生成的 `draw print`）。
 - `archon.h`/`archon.js` 生成的指令依赖目标 Mindustry 版本；不同版本支持的动作/参数可能不同。
 - `format`、`unpackcolor` 等较新的指令需要相应版本；`format` 和字符级的字符串操作要求 v150+，默认目标版本是 `154.3`。
 - 没有动态内存分配；数组大小、结构体布局和句柄表示在编译期确定。
@@ -654,6 +754,12 @@ if (r.due) { /* 每秒执行一次 */ }
 | `stdlib/accurate_button.c` | noinline | 69 | 2846 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_control.c` | default | 354 | 14202 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_control.c` | noinline | 420 | 16727 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_display.c` | default | 34 | 1054 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_display.c` | noinline | 92 | 3368 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_display_text.c` | default | 11 | 248 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_display_text.c` | noinline | 23 | 743 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_link_block.c` | default | 339 | 13843 | 0 | none | 140 | 154.3 | none |
+| `stdlib/accurate_link_block.c` | noinline | 364 | 14814 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_memory_io.c` | default | 115 | 3171 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
 | `stdlib/accurate_memory_io.c` | noinline | 115 | 3171 | 4 | 4 cell(s) | 140 | 154.3 | bank1:64 |
 | `stdlib/accurate_noinline_opt.c` | default | 36 | 1284 | 0 | none | 140 | 154.3 | none |
@@ -688,14 +794,22 @@ if (r.due) { /* 每秒执行一次 */ }
 | `stdlib/accurate_value_opt_self_result.c` | noinline | 32 | 908 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_world_action.c` | default | 14 | 416 | 0 | none | 140 | 154.3 | none |
 | `stdlib/accurate_world_action.c` | noinline | 14 | 416 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_block_api.c` | default | 174 | 6826 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_block_api.c` | noinline | 202 | 7876 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_device_state.c` | default | 21 | 599 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_device_state.c` | noinline | 21 | 599 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_display_api.c` | default | 42 | 1377 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_display_api.c` | noinline | 118 | 4371 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_initial_memory.c` | default | 12 | 285 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_initial_memory.c` | noinline | 12 | 285 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_shared_memory.c` | default | 52 | 1369 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
 | `stdlib/live_shared_memory.c` | noinline | 52 | 1369 | 60 | none | 140 | 154.3 | shared1:64:shared, priv1:64 |
 | `stdlib/live_unit_fields.c` | default | 17 | 440 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_unit_fields.c` | noinline | 17 | 440 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_unit_motion.c` | default | 174 | 6915 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_unit_motion.c` | noinline | 174 | 6915 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_unit_ownership.c` | default | 329 | 14563 | 0 | none | 140 | 154.3 | none |
+| `stdlib/live_unit_ownership.c` | noinline | 339 | 14896 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_world_preset.c` | default | 14 | 416 | 0 | none | 140 | 154.3 | none |
 | `stdlib/live_world_preset.c` | noinline | 14 | 416 | 0 | none | 140 | 154.3 | none |
 <!-- SIZE-TABLE:END -->
